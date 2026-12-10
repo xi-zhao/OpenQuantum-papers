@@ -1,0 +1,731 @@
+import React, { useRef, useState } from 'react';
+import type {
+  APDReadout,
+  BeamSegment,
+  BenchState,
+  CanvasOverlays,
+  ComponentSpec,
+  ComponentType,
+  ManufacturabilityReport,
+} from '../types';
+
+const CELL = 56;
+const PAD_X = 34;
+const PAD_Y = 28;
+
+interface OpticalBenchCanvasProps {
+  bench: BenchState;
+  beams: BeamSegment[];
+  apds: APDReadout[];
+  selectedId: string | null;
+  armedType: ComponentType | null;
+  photonFlow: boolean;
+  readOnly?: boolean;
+  manufacturability?: ManufacturabilityReport | null;
+  overlays?: CanvasOverlays;
+  highlightIds?: Set<string> | null;
+  onSelect: (id: string | null) => void;
+  onPlaceAt: (type: ComponentType, x: number, y: number) => void;
+  onMoveComponent: (id: string, x: number, y: number) => void;
+  onHoverCell?: (cell: { x: number; y: number } | null) => void;
+}
+
+function beamColor(pol: BeamSegment['pol_label']): string {
+  switch (pol) {
+    case 'PUMP':
+      return '#a855f7';
+    case 'H':
+      return '#38bdf8';
+    case 'V':
+      return '#fb7185';
+    default:
+      return '#fbbf24';
+  }
+}
+
+function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout) {
+  const p = comp.params || {};
+  switch (comp.type) {
+    case 'PPKTP':
+      return (
+        <g>
+          <rect x={-20} y={-13} width={40} height={26} rx={4} fill="#1f1232" stroke="#a855f7" strokeWidth={1.6} />
+          <line x1={-10} y1={-12} x2={-10} y2={12} stroke="#c084fc" strokeWidth={1} opacity={0.65} />
+          <line x1={0} y1={-12} x2={0} y2={12} stroke="#c084fc" strokeWidth={1} opacity={0.65} />
+          <line x1={10} y1={-12} x2={10} y2={12} stroke="#c084fc" strokeWidth={1} opacity={0.65} />
+          <text y={4} textAnchor="middle" fill="#e9d5ff" fontSize={8.5} fontWeight={700} fontFamily="var(--font-mono)">
+            PPKTP
+          </text>
+        </g>
+      );
+    case 'DM': {
+      const slash = String(p.orientation ?? '/') === '/';
+      return (
+        <g>
+          <line
+            x1={slash ? -14 : -14}
+            y1={slash ? 14 : -14}
+            x2={slash ? 14 : 14}
+            y2={slash ? -14 : 14}
+            stroke="#a855f7"
+            strokeWidth={3}
+            strokeLinecap="round"
+          />
+          <line
+            x1={slash ? -11 : -11}
+            y1={slash ? 14 : -11}
+            x2={slash ? 14 : 11}
+            y2={slash ? -11 : 14}
+            stroke="#38bdf8"
+            strokeWidth={1.2}
+            strokeDasharray="2.5 2.5"
+          />
+          <text y={-17} textAnchor="middle" fill="#c084fc" fontSize={8} fontFamily="var(--font-mono)">
+            DM
+          </text>
+        </g>
+      );
+    }
+    case 'IF':
+      return (
+        <g>
+          <rect x={-5} y={-17} width={10} height={34} rx={2} fill="rgba(52,211,153,0.18)" stroke="#34d399" strokeWidth={1.5} />
+          <line x1={0} y1={-16} x2={0} y2={16} stroke="#6ee7b7" strokeWidth={0.9} opacity={0.7} />
+          <text y={-20} textAnchor="middle" fill="#6ee7b7" fontSize={8} fontFamily="var(--font-mono)">
+            IF
+          </text>
+        </g>
+      );
+    case 'BD': {
+      const dir = Number(p.displacement_dir ?? 1);
+      const pts = dir >= 0 ? '-14,-15 8,-15 14,15 -8,15' : '-8,-15 14,-15 8,15 -14,15';
+      return (
+        <g>
+          <polygon points={pts} fill="rgba(56,189,248,0.12)" stroke="#38bdf8" strokeWidth={1.5} />
+          <text y={3} textAnchor="middle" fill="#bae6fd" fontSize={8.5} fontWeight={600} fontFamily="var(--font-mono)">
+            BD{dir >= 0 ? '↓' : '↑'}
+          </text>
+        </g>
+      );
+    }
+    case 'HWP': {
+      const ang = Number(p.angle_deg ?? 0);
+      return (
+        <g>
+          <rect x={-5} y={-18} width={10} height={36} rx={2} fill="rgba(251,191,36,0.16)" stroke="#fbbf24" strokeWidth={1.5} />
+          <line x1={-8} y1={0} x2={8} y2={0} stroke="#fde68a" strokeWidth={1.3} transform={`rotate(${ang})`} />
+          <text y={-21} textAnchor="middle" fill="#fde68a" fontSize={8} fontFamily="var(--font-mono)">
+            {ang.toFixed(1)}°
+          </text>
+        </g>
+      );
+    }
+    case 'QWP': {
+      const ang = Number(p.angle_deg ?? 0);
+      return (
+        <g>
+          <rect x={-4.5} y={-17} width={9} height={34} rx={2} fill="rgba(251,146,60,0.16)" stroke="#fb923c" strokeWidth={1.5} />
+          <circle r={3.5} fill="none" stroke="#fed7aa" strokeWidth={1.1} />
+          <text y={-20} textAnchor="middle" fill="#fdba74" fontSize={8} fontFamily="var(--font-mono)">
+            Q {ang.toFixed(0)}°
+          </text>
+        </g>
+      );
+    }
+    case 'PBS': {
+      const slash = String(p.orientation ?? '/') === '/';
+      return (
+        <g>
+          <rect x={-14} y={-14} width={28} height={28} rx={2.5} fill="rgba(96,165,250,0.13)" stroke="#60a5fa" strokeWidth={1.5} />
+          <line
+            x1={-13}
+            y1={slash ? 13 : -13}
+            x2={13}
+            y2={slash ? -13 : 13}
+            stroke="#93c5fd"
+            strokeWidth={1.6}
+          />
+          <text y={-17} textAnchor="middle" fill="#93c5fd" fontSize={8} fontFamily="var(--font-mono)">
+            PBS
+          </text>
+        </g>
+      );
+    }
+    case 'BS': {
+      const slash = String(p.orientation ?? '/') === '/';
+      return (
+        <g>
+          <rect x={-14} y={-14} width={28} height={28} rx={2.5} fill="rgba(148,163,184,0.12)" stroke="#94a3b8" strokeWidth={1.5} />
+          <line
+            x1={-13}
+            y1={slash ? 13 : -13}
+            x2={13}
+            y2={slash ? -13 : 13}
+            stroke="#e2e8f0"
+            strokeWidth={1.5}
+            strokeDasharray="3 2.5"
+          />
+          <text y={-17} textAnchor="middle" fill="#cbd5e1" fontSize={8} fontFamily="var(--font-mono)">
+            BS
+          </text>
+        </g>
+      );
+    }
+    case 'MIRROR': {
+      const slash = String(p.orientation ?? '/') === '/';
+      return (
+        <g>
+          <line
+            x1={-15}
+            y1={slash ? 15 : -15}
+            x2={15}
+            y2={slash ? -15 : 15}
+            stroke="#e2e8f0"
+            strokeWidth={3.2}
+            strokeLinecap="round"
+          />
+          <line
+            x1={slash ? -11 : -15}
+            y1={slash ? 16 : -11}
+            x2={slash ? 16 : 11}
+            y2={slash ? -11 : 15}
+            stroke="#64748b"
+            strokeWidth={1.4}
+            strokeDasharray="2 2.5"
+          />
+          <text y={-18} textAnchor="middle" fill="#cbd5e1" fontSize={7.8} fontFamily="var(--font-mono)">
+            M
+          </text>
+        </g>
+      );
+    }
+    case 'LENS':
+      return (
+        <g>
+          <path d="M0,-18 C6.5,-10 6.5,10 0,18 C-6.5,10 -6.5,-10 0,-18 Z" fill="rgba(56,189,248,0.14)" stroke="#38bdf8" strokeWidth={1.4} />
+          <text y={-21} textAnchor="middle" fill="#7dd3fc" fontSize={7.8} fontFamily="var(--font-mono)">
+            L
+          </text>
+        </g>
+      );
+    case 'FC':
+      return (
+        <g>
+          <polygon points="-14,-10 5,-10 14,-5 14,5 5,10 -14,10" fill="rgba(148,163,184,0.16)" stroke="#94a3b8" strokeWidth={1.4} />
+          <line x1={-5} y1={-10} x2={-5} y2={10} stroke="#64748b" strokeWidth={1.2} />
+          <text y={-14} textAnchor="middle" fill="#94a3b8" fontSize={7.8} fontFamily="var(--font-mono)">
+            FC
+          </text>
+        </g>
+      );
+    case 'SMF':
+      return (
+        <g>
+          <rect x={-14} y={-11} width={28} height={22} rx={4} fill="rgba(250,204,21,0.08)" stroke="#eab308" strokeWidth={1.3} />
+          <circle r={6.5} fill="none" stroke="#facc15" strokeWidth={1.4} />
+          <text y={-15} textAnchor="middle" fill="#fde047" fontSize={7.8} fontFamily="var(--font-mono)">
+            SMF
+          </text>
+        </g>
+      );
+    case 'APD': {
+      const cts = apdReadout?.counts ?? 0;
+      return (
+        <g>
+          <path d="M-14,-14 H2 A14,14 0 0,1 2,14 H-14 Z" fill="rgba(52,211,153,0.16)" stroke="#34d399" strokeWidth={1.6} />
+          <line x1={-5} y1={-7} x2={-5} y2={7} stroke="#6ee7b7" strokeWidth={1.5} />
+          <text
+            y={-17}
+            textAnchor="middle"
+            fill="#6ee7b7"
+            fontSize={8}
+            fontWeight={600}
+            fontFamily="var(--font-mono)"
+            paintOrder="stroke"
+            stroke="#080b10"
+            strokeWidth={3}
+          >
+            {comp.label || comp.id}
+          </text>
+          <text
+            y={23}
+            textAnchor="middle"
+            fill="#cbd5e1"
+            fontSize={7.8}
+            fontFamily="var(--font-mono)"
+            paintOrder="stroke"
+            stroke="#080b10"
+            strokeWidth={3}
+          >
+            {cts.toLocaleString()}
+          </text>
+        </g>
+      );
+    }
+  }
+}
+
+export function OpticalBenchCanvas({
+  bench,
+  beams,
+  apds,
+  selectedId,
+  armedType,
+  photonFlow,
+  readOnly = false,
+  manufacturability = null,
+  overlays,
+  highlightIds = null,
+  onSelect,
+  onPlaceAt,
+  onMoveComponent,
+  onHoverCell,
+}: OpticalBenchCanvasProps) {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
+  const [draggingId, setDraggingId] = useState<string | null>(null);
+
+  const svgW = PAD_X * 2 + bench.width * CELL;
+  const svgH = PAD_Y * 2 + bench.height * CELL;
+  const isWideBench = bench.width > 18;
+
+  const cx = (gx: number) => PAD_X + gx * CELL + CELL / 2;
+  const cy = (gy: number) => PAD_Y + gy * CELL + CELL / 2;
+
+  const apdMap = new Map(apds.map((a) => [a.detector_id, a]));
+  const compByCell = new Map(bench.components.map((c) => [`${c.x},${c.y}`, c]));
+  const showBuildOrder = Boolean(overlays?.buildOrder && manufacturability);
+  const showOpl = Boolean(overlays?.opl && manufacturability);
+  const showTolerance = Boolean(overlays?.tolerance && manufacturability);
+  const showFootprint = Boolean(overlays?.footprint && manufacturability);
+  const hasStageFilter = Boolean(highlightIds && highlightIds.size > 0);
+
+  const eventToGrid = (clientX: number, clientY: number): { x: number; y: number } | null => {
+    const svg = svgRef.current;
+    if (!svg) return null;
+    const rect = svg.getBoundingClientRect();
+    const sx = ((clientX - rect.left) / rect.width) * svgW;
+    const sy = ((clientY - rect.top) / rect.height) * svgH;
+    const gx = Math.floor((sx - PAD_X) / CELL);
+    const gy = Math.floor((sy - PAD_Y) / CELL);
+    if (gx < 0 || gx >= bench.width || gy < 0 || gy >= bench.height) return null;
+    return { x: gx, y: gy };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    const cell = eventToGrid(e.clientX, e.clientY);
+    setHoverCell(cell);
+    onHoverCell?.(cell);
+  };
+
+  const handleMouseLeave = () => {
+    setHoverCell(null);
+    onHoverCell?.(null);
+  };
+
+  const handleMouseUp = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (!draggingId) return;
+    const cell = eventToGrid(e.clientX, e.clientY);
+    const comp = bench.components.find((c) => c.id === draggingId);
+    setDraggingId(null);
+    if (cell && comp && !comp.locked && (cell.x !== comp.x || cell.y !== comp.y)) {
+      if (!compByCell.has(`${cell.x},${cell.y}`)) {
+        onMoveComponent(comp.id, cell.x, cell.y);
+      }
+    }
+  };
+
+  const handleDragOver = (e: React.DragEvent<SVGSVGElement>) => {
+    if (readOnly) return;
+    e.preventDefault();
+    const cell = eventToGrid(e.clientX, e.clientY);
+    setHoverCell(cell);
+    onHoverCell?.(cell);
+  };
+
+  const handleDrop = (e: React.DragEvent<SVGSVGElement>) => {
+    if (readOnly) return;
+    e.preventDefault();
+    const type = e.dataTransfer.getData('application/x-optic-type') as ComponentType;
+    const cell = eventToGrid(e.clientX, e.clientY);
+    if (type && cell && !compByCell.has(`${cell.x},${cell.y}`)) {
+      onPlaceAt(type, cell.x, cell.y);
+    }
+  };
+
+  const handleCellClick = (x: number, y: number) => {
+    const existing = compByCell.get(`${x},${y}`);
+    if (existing) {
+      onSelect(existing.id);
+      return;
+    }
+    if (!readOnly && armedType) {
+      onPlaceAt(armedType, x, y);
+    } else {
+      onSelect(null);
+    }
+  };
+
+  return (
+    <div className="breadboard-frame" style={isWideBench ? { overflowX: 'auto', alignItems: 'flex-start' } : undefined}>
+      <svg
+        ref={svgRef}
+        className="breadboard-svg"
+        style={isWideBench ? { minWidth: Math.min(1480, svgW * 0.85), width: '100%' } : undefined}
+        viewBox={`0 0 ${svgW} ${svgH}`}
+        onMouseMove={handleMouseMove}
+        onMouseLeave={handleMouseLeave}
+        onMouseUp={handleMouseUp}
+        onDragOver={handleDragOver}
+        onDrop={handleDrop}
+        role="img"
+        aria-label="16 by 9 M6 Quantum Optical Breadboard"
+      >
+        <defs>
+          <filter id="beamGlow" x="-20%" y="-20%" width="140%" height="140%">
+            <feGaussianBlur stdDeviation="2.2" result="blur" />
+            <feMerge>
+              <feMergeNode in="blur" />
+              <feMergeNode in="SourceGraphic" />
+            </feMerge>
+          </filter>
+        </defs>
+
+        {/* Anodized breadboard plate */}
+        <rect x={0} y={0} width={svgW} height={svgH} fill="#080b10" />
+        <rect
+          x={PAD_X - 4}
+          y={PAD_Y - 4}
+          width={bench.width * CELL + 8}
+          height={bench.height * CELL + 8}
+          rx={6}
+          fill="#0c1018"
+          stroke="#1f293b"
+          strokeWidth={1.2}
+        />
+
+        {/* Coordinate axis ticks */}
+        {Array.from({ length: bench.width }, (_, x) => (
+          <text
+            key={`col-${x}`}
+            x={cx(x)}
+            y={17}
+            textAnchor="middle"
+            fill="#4b5a73"
+            fontSize={10}
+            fontFamily="var(--font-mono)"
+          >
+            {x}
+          </text>
+        ))}
+        {Array.from({ length: bench.height }, (_, y) => (
+          <text
+            key={`row-${y}`}
+            x={16}
+            y={cy(y) + 3.5}
+            textAnchor="middle"
+            fill="#4b5a73"
+            fontSize={10}
+            fontFamily="var(--font-mono)"
+          >
+            {y}
+          </text>
+        ))}
+
+        {/* M6 tapped mounting hole matrix & interactive cell hit targets */}
+        {Array.from({ length: bench.height }, (_, y) =>
+          Array.from({ length: bench.width }, (_, x) => {
+            const isHover = hoverCell?.x === x && hoverCell?.y === y;
+            const occupied = compByCell.has(`${x},${y}`);
+            return (
+              <g key={`cell-${x}-${y}`} onClick={() => handleCellClick(x, y)} style={{ cursor: !readOnly && armedType && !occupied ? 'crosshair' : 'default' }}>
+                <rect
+                  x={PAD_X + x * CELL}
+                  y={PAD_Y + y * CELL}
+                  width={CELL}
+                  height={CELL}
+                  fill={isHover && !readOnly ? (armedType && !occupied ? 'rgba(59,130,246,0.14)' : 'rgba(255,255,255,0.03)') : 'transparent'}
+                  stroke="#131a26"
+                  strokeWidth={0.7}
+                />
+                {/* M6 tapped hole */}
+                <circle cx={cx(x)} cy={cy(y)} r={2.1} fill="#1b2434" stroke="#06080c" strokeWidth={0.8} />
+              </g>
+            );
+          })
+        )}
+
+        {/* Coherent optical beams */}
+        <g filter="url(#beamGlow)" pointerEvents="none">
+          {beams.map((b, idx) => {
+            const color = beamColor(b.pol_label);
+            const width = Math.max(1.2, Math.min(4.8, 1.2 + Math.sqrt(Math.max(0, b.intensity)) * 3.4));
+            const opacity = Math.max(0.24, Math.min(0.96, 0.25 + Math.sqrt(Math.max(0, b.intensity)) * 0.72));
+            return (
+              <g key={`beam-${idx}`}>
+                {showFootprint && b.intensity > 0.01 && (
+                  <line
+                    x1={cx(b.x1)}
+                    y1={cy(b.y1)}
+                    x2={cx(b.x2)}
+                    y2={cy(b.y2)}
+                    stroke={color}
+                    strokeWidth={Math.max(6, Math.min(18, (b.mode_waist_mm || 1.0) * 9))}
+                    strokeOpacity={0.14}
+                    strokeLinecap="round"
+                  />
+                )}
+                <line
+                  x1={cx(b.x1)}
+                  y1={cy(b.y1)}
+                  x2={cx(b.x2)}
+                  y2={cy(b.y2)}
+                  stroke={color}
+                  strokeWidth={width}
+                  strokeOpacity={opacity}
+                  strokeLinecap="round"
+                />
+                {photonFlow && b.intensity > 0.015 && (
+                  <line
+                    x1={cx(b.x1)}
+                    y1={cy(b.y1)}
+                    x2={cx(b.x2)}
+                    y2={cy(b.y2)}
+                    stroke="#ffffff"
+                    strokeWidth={Math.max(1.1, width * 0.45)}
+                    strokeOpacity={0.75}
+                    strokeLinecap="round"
+                    className="beam-pulse"
+                  />
+                )}
+              </g>
+            );
+          })}
+        </g>
+
+        {/* Overlay: OPL coherence mismatch arms & exact mirror shift callouts */}
+        {showOpl && manufacturability && (
+          <g pointerEvents="none">
+            {manufacturability.opl.mismatched_segments.map((seg, idx) => (
+              <line
+                key={`opl-seg-${idx}`}
+                x1={cx(seg.x1)}
+                y1={cy(seg.y1)}
+                x2={cx(seg.x2)}
+                y2={cy(seg.y2)}
+                stroke={seg.kind === 'geometry' ? '#ef4444' : '#f59e0b'}
+                strokeWidth={5.2}
+                strokeDasharray="6 4"
+                strokeOpacity={0.85}
+                strokeLinecap="round"
+              />
+            ))}
+            {manufacturability.opl.detector_reports
+              .filter((r) => !r.total_matched && r.target_mirror_id)
+              .slice(0, 1)
+              .map((r) => {
+                const mirrorComp = bench.components.find((c) => c.id === r.target_mirror_id);
+                if (!mirrorComp) return null;
+                const mx = cx(mirrorComp.x);
+                const my = cy(mirrorComp.y) - 30;
+                const shiftMm = ((r.recommended_mirror_shift_um || 0) / 1000).toFixed(2);
+                return (
+                  <g key={`opl-tip-${r.detector_id}`} transform={`translate(${mx}, ${Math.max(24, my)})`}>
+                    <rect
+                      x={-68}
+                      y={-12}
+                      width={136}
+                      height={20}
+                      rx={4}
+                      fill="rgba(127,29,29,0.92)"
+                      stroke="#f87171"
+                      strokeWidth={1.1}
+                    />
+                    <text
+                      y={2}
+                      textAnchor="middle"
+                      fill="#fee2e2"
+                      fontSize={9}
+                      fontWeight={700}
+                      fontFamily="var(--font-mono)"
+                    >
+                      推镜 +{shiftMm}mm (ΔOPL)
+                    </text>
+                  </g>
+                );
+              })}
+          </g>
+        )}
+
+        {/* Placed optical components */}
+        {bench.components.map((comp) => {
+          const selected = comp.id === selectedId;
+          const isDragging = comp.id === draggingId;
+          const apdData = comp.type === 'APD' ? apdMap.get(comp.id) : undefined;
+          const tolInfo = showTolerance ? manufacturability?.tolerance_hotspots[comp.id] : undefined;
+          const mountFlag = showFootprint ? manufacturability?.mounts.component_flags[comp.id] : undefined;
+          const envInfo = showFootprint ? manufacturability?.beam_envelopes[comp.id] : undefined;
+          const buildOrd = showBuildOrder ? manufacturability?.build_order_map[comp.id] : undefined;
+          const stageDimmed = hasStageFilter && !highlightIds?.has(comp.id);
+          const stageActive = hasStageFilter && highlightIds?.has(comp.id);
+
+          return (
+            <g
+              key={comp.id}
+              transform={`translate(${cx(comp.x)}, ${cy(comp.y)})`}
+              style={{ cursor: readOnly ? 'pointer' : comp.locked ? 'pointer' : 'grab' }}
+              opacity={isDragging ? 0.5 : stageDimmed ? 0.24 : 1}
+              onMouseDown={(e) => {
+                e.stopPropagation();
+                onSelect(comp.id);
+                if (!readOnly && !comp.locked) {
+                  setDraggingId(comp.id);
+                }
+              }}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelect(comp.id);
+              }}
+            >
+              {/* Physical 25 mm mount footprint & collision / aperture clipping overlay */}
+              {showFootprint && (
+                <g pointerEvents="none">
+                  <rect
+                    x={-24}
+                    y={-24}
+                    width={48}
+                    height={48}
+                    rx={5}
+                    fill={
+                      mountFlag === 'collision'
+                        ? 'rgba(239,68,68,0.16)'
+                        : mountFlag === 'tight'
+                        ? 'rgba(245,158,11,0.10)'
+                        : 'rgba(148,163,184,0.04)'
+                    }
+                    stroke={
+                      mountFlag === 'collision'
+                        ? '#ef4444'
+                        : mountFlag === 'tight'
+                        ? '#f59e0b'
+                        : '#334155'
+                    }
+                    strokeWidth={mountFlag === 'collision' ? 1.7 : 0.9}
+                    strokeDasharray={mountFlag ? '3 2' : undefined}
+                  />
+                  {envInfo?.clipping_risk && (
+                    <text
+                      y={27}
+                      textAnchor="middle"
+                      fill="#f87171"
+                      fontSize={7.5}
+                      fontWeight={700}
+                      fontFamily="var(--font-mono)"
+                    >
+                      口径截断 w={envInfo.wx_mm.toFixed(1)}mm
+                    </text>
+                  )}
+                </g>
+              )}
+
+              {/* Tolerance hotspot halo */}
+              {tolInfo && tolInfo.level !== 'relaxed' && (
+                <g pointerEvents="none">
+                  <circle
+                    r={23}
+                    fill={tolInfo.level === 'critical' ? 'rgba(239,68,68,0.12)' : 'rgba(245,158,11,0.08)'}
+                    stroke={tolInfo.level === 'critical' ? '#f87171' : '#fbbf24'}
+                    strokeWidth={tolInfo.level === 'critical' ? 1.6 : 1.2}
+                    strokeDasharray="3 2"
+                  />
+                  <text
+                    y={26}
+                    textAnchor="middle"
+                    fill={tolInfo.level === 'critical' ? '#fca5a5' : '#fde68a'}
+                    fontSize={7.6}
+                    fontWeight={700}
+                    fontFamily="var(--font-mono)"
+                    paintOrder="stroke"
+                    stroke="#080b10"
+                    strokeWidth={2.5}
+                  >
+                    {tolInfo.tolerance_label}
+                  </text>
+                </g>
+              )}
+
+              {/* Active Assembly Stage highlight ring */}
+              {stageActive && (
+                <rect
+                  x={-25}
+                  y={-25}
+                  width={50}
+                  height={50}
+                  rx={6}
+                  fill="rgba(52,211,153,0.10)"
+                  stroke="#34d399"
+                  strokeWidth={1.6}
+                />
+              )}
+
+              {selected && (
+                <rect
+                  x={-24}
+                  y={-24}
+                  width={48}
+                  height={48}
+                  rx={6}
+                  fill="rgba(56,189,248,0.08)"
+                  stroke="#38bdf8"
+                  strokeWidth={1.4}
+                  strokeDasharray="3 2"
+                />
+              )}
+              {renderBenchSymbol(comp, apdData)}
+
+              {/* Step-by-step build order number badge */}
+              {buildOrd !== undefined && (
+                <g transform="translate(18, 17)" pointerEvents="none">
+                  <circle r={7.6} fill="#38bdf8" stroke="#080b10" strokeWidth={1.2} />
+                  <text
+                    y={2.8}
+                    textAnchor="middle"
+                    fill="#080b10"
+                    fontSize={8.2}
+                    fontWeight={800}
+                    fontFamily="var(--font-mono)"
+                  >
+                    {buildOrd}
+                  </text>
+                </g>
+              )}
+
+              {comp.locked && buildOrd === undefined && (
+                <g transform="translate(16, 15)">
+                  <circle r={6.2} fill="#111620" stroke="#475569" strokeWidth={1} />
+                  <rect x={-2.8} y={-0.8} width={5.6} height={4} rx={0.8} fill="#94a3b8" />
+                  <path d="M-1.7,-0.8 V-2.3 A1.7,1.7 0 0,1 1.7,-2.3 V-0.8" fill="none" stroke="#94a3b8" strokeWidth={1} />
+                </g>
+              )}
+            </g>
+          );
+        })}
+
+        {/* Drag preview ghost */}
+        {draggingId && hoverCell && (
+          <rect
+            x={PAD_X + hoverCell.x * CELL + 4}
+            y={PAD_Y + hoverCell.y * CELL + 4}
+            width={CELL - 8}
+            height={CELL - 8}
+            rx={6}
+            fill="rgba(56,189,248,0.16)"
+            stroke="#38bdf8"
+            strokeWidth={1.5}
+            pointerEvents="none"
+          />
+        )}
+      </svg>
+    </div>
+  );
+}
