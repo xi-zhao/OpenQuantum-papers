@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class Direction(str, Enum):
@@ -360,6 +360,7 @@ class Observation(BaseModel):
     max_steps: int
     done: bool = False
     bench: BenchState
+    hide_exact_probs: bool = False
     # Simulation output (in hide_exact_probs mode, exact_prob/hidden rho are masked)
     dangling_beams: list[DanglingBeam] = Field(default_factory=list)
     port_accounting: dict[str, float] = Field(default_factory=dict)
@@ -413,6 +414,8 @@ class EpisodeTrajectory(BaseModel):
     created_at: str
     updated_at: str
     task_prompt: str = ""
+    target_metadata: dict[str, Any] = Field(default_factory=dict)
+    terminal_reward: float | None = None
     passed: bool = False
     final_reward: float = 0.0
     total_steps: int = 0
@@ -420,3 +423,12 @@ class EpisodeTrajectory(BaseModel):
     final_verification: VerificationReport | None = None
     steps: list[TrajectoryStep] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def recover_legacy_rewards(self):
+        # Older raw trajectories stored the verifier score in final_reward.
+        if "terminal_reward" not in self.model_fields_set and self.final_verification:
+            self.terminal_reward = self.final_verification.total_reward
+            if self.steps:
+                self.final_reward = sum(step.reward for step in self.steps)
+        return self

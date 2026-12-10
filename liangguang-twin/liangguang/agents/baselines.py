@@ -17,6 +17,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from liangguang.core.types import Action, ActionType, ComponentType, Observation
+from liangguang.env.environment import compact_observation
 from liangguang.physics.jones import (
     hwp_matrix,
     qwp_matrix,
@@ -1330,7 +1331,7 @@ class OpenAICompatibleLLMAgent(BaseAgent):
                     f"You are an expert free-space quantum optics experimentalist controlling a {obs.bench.width}x{obs.bench.height} optical bench.\n"
                     "Respond with a JSON object: {\"thought\": \"...\", \"action_type\": \"...\", \"params\": {...}}.\n"
                     "Available action_types: apply_optical_graph (params.graph), batch_edit (params.operations), place_component, remove_component, move_component, set_param, "
-                    "rotate_component, measure_counts, scan_waveplate, measure_chsh, submit_tomography, "
+                    "rotate_component, diagnose_bench, measure_counts, measure_coincidence, scan_waveplate, measure_chsh, submit_tomography, "
                     "submit_estimate, submit_chsh, submit_solution."
                 ),
             },
@@ -1340,28 +1341,16 @@ class OpenAICompatibleLLMAgent(BaseAgent):
     def act(self, obs: Observation) -> Action:
         if not self.api_key:
             raise RuntimeError("OPENAI_API_KEY is not set for OpenAICompatibleLLMAgent.")
-        compact_obs = {
-            "target_metadata": obs.target_metadata,
-            "dangling_beams": [b.model_dump() for b in obs.dangling_beams],
-            "step": obs.step,
-            "remaining_steps": obs.remaining_steps,
-            "remaining_components": obs.remaining_components,
-            "photons_used": obs.photons_used,
-            "integration_used_s": obs.integration_used_s,
-            "snr_db": obs.snr_db,
-            "pump_ok": obs.pump_suppression_ok,
-            "visibility": obs.global_visibility,
-            "warnings": obs.warnings,
-            "components": [
-                {"id": c.id, "type": c.type.value, "x": c.x, "y": c.y, "params": c.params, "locked": c.locked}
-                for c in obs.bench.components
-            ],
-            "apds": [
-                {"id": a.detector_id, "label": a.label, "counts": a.counts, "exact_prob": a.exact_prob}
-                for a in obs.apds
-            ],
-            "last_action": obs.last_action_result,
-        }
+        if "hide_exact_probs" not in obs.model_fields_set and all(a.exact_prob == 0 for a in obs.apds):
+            obs = obs.model_copy(update={"hide_exact_probs": True})
+        compact_obs = compact_observation(obs)
+        # Keep the original tool-use fields alongside the common compact payload.
+        compact_obs.update(compact_obs["metrics"], last_action=obs.last_action_result)
+        for row, component in zip(compact_obs["components"], obs.bench.components):
+            row.update(x=component.x, y=component.y, locked=component.locked)
+        if not obs.hide_exact_probs:
+            for row, detector in zip(compact_obs["apds"], obs.apds):
+                row["exact_prob"] = detector.exact_prob
         self.messages.append({"role": "user", "content": json.dumps(compact_obs, ensure_ascii=False)})
         resp = httpx.post(
             f"{self.base_url}/chat/completions",

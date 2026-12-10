@@ -57,6 +57,79 @@ def _bench_hash(bench: BenchState) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def measurement_summary(obs: Observation) -> dict[str, Any]:
+    scan = obs.last_scan
+    chsh = obs.last_chsh
+    scan_summary = None
+    if scan:
+        scan_summary = scan.model_dump(exclude={
+            "visibility_by_detector": True,
+            "points": {"__all__": {"detector_probs", "coincidence_rate_hz"}},
+        } if obs.hide_exact_probs else {})
+        scan_summary["num_points"] = len(scan.points)
+    return {
+        "last_scan": scan_summary,
+        "last_chsh": chsh.model_dump(exclude={"s_exact"} if obs.hide_exact_probs else set()) if chsh else None,
+    }
+
+
+def compact_observation(obs: Observation) -> dict[str, Any]:
+    hide = obs.hide_exact_probs
+    return {
+        "episode_id": obs.episode_id,
+        "task_id": obs.task_id,
+        "tier": obs.tier.value,
+        "step": obs.step,
+        "remaining_steps": obs.remaining_steps,
+        "done": obs.done,
+        "task_prompt": obs.task_prompt,
+        "target_metadata": obs.target_metadata,
+        "remaining_components": obs.remaining_components,
+        "integration_used_s": obs.integration_used_s,
+        **measurement_summary(obs),
+        "grid": [obs.bench.width, obs.bench.height],
+        **({"public_protocol": obs.target_metadata} if obs.tier == TaskTier.L5 else {}),
+        "components": [
+            {
+                "id": c.id,
+                "type": c.type.value,
+                "xy": [c.x, c.y],
+                "params": c.params,
+                **({"locked": True} if c.locked else {}),
+                "locked_params": c.locked_params,
+            }
+            for c in obs.bench.components
+        ],
+        "dangling_beams": [b.model_dump() for b in obs.dangling_beams],
+        "port_accounting": obs.port_accounting,
+        "apds": [
+            {
+                "id": a.detector_id,
+                "label": a.label,
+                "counts": a.counts,
+                **({} if hide else {"prob": round(a.exact_prob, 5), "stokes": [round(a.stokes.s1, 4), round(a.stokes.s2, 4), round(a.stokes.s3, 4)]}),
+            }
+            for a in obs.apds
+        ],
+        "coincidences": [
+            {
+                "pair": f"{c.apd_a}-{c.apd_b}",
+                "counts": c.counts,
+                **({} if hide else {"prob": round(c.exact_prob, 5)}),
+            }
+            for c in obs.coincidences
+        ],
+        "metrics": {
+            "visibility": round(obs.global_visibility, 4),
+            "pump_ok": obs.pump_suppression_ok,
+            "snr_db": obs.snr_db,
+            "photons_used": obs.photons_used,
+        },
+        "warnings": obs.warnings,
+        "last_action_result": obs.last_action_result,
+        "state_hash": obs.state_hash,
+    }
+
 class LiangGuangEnv:
     """Stateful single-episode quantum optics laboratory environment."""
 
@@ -262,6 +335,7 @@ class LiangGuangEnv:
             dangling_beams=[b.model_copy(update={"pol_label": "SUPER", "intensity": 0.5}) if hide else b
                             for b in geom.dangling_beams],
             port_accounting={} if hide else dict(self.last_sim.port_accounting),
+            hide_exact_probs=hide,
             apds=sanitized_apds,
             coincidences=sanitized_coinc,
             global_visibility=0.0 if hide else self.last_sim.global_visibility,
@@ -271,7 +345,7 @@ class LiangGuangEnv:
             remaining_steps=max(0, spec.max_steps - self.step_count),
             photons_used=self.photons_used,
             max_photon_budget=spec.max_photon_budget,
-            integration_used_s=round(self.integration_used_s, 4),
+            integration_used_s=self.integration_used_s,
             max_integration_s=spec.max_integration_s,
             remaining_components=self._remaining_component_budget(),
             last_action_result=dict(self.last_action_result),
@@ -284,59 +358,9 @@ class LiangGuangEnv:
 
     def observe_compact(self) -> dict[str, Any]:
         """Return a token-efficient structured observation tailored for LLM & RL tool-use agents."""
-        obs = self.observe()
-        hide = bool(self.task and self.task.spec.hide_exact_probs)
-        return {
-            "episode_id": obs.episode_id,
-            "task_id": obs.task_id,
-            "tier": obs.tier.value,
-            "step": obs.step,
-            "remaining_steps": obs.remaining_steps,
-            "done": obs.done,
-            "grid": [obs.bench.width, obs.bench.height],
-            **({"public_protocol": obs.target_metadata} if obs.tier == TaskTier.L5 else {}),
-            "components": [
-                {
-                    "id": c.id,
-                    "type": c.type.value,
-                    "xy": [c.x, c.y],
-                    "params": c.params,
-                    **({"locked": True} if c.locked else {}),
-                    **({"locked_params": c.locked_params} if c.locked_params else {}),
-                }
-                for c in obs.bench.components
-            ],
-            "dangling_beams": [b.model_dump() for b in obs.dangling_beams],
-            "port_accounting": obs.port_accounting,
-            "apds": [
-                {
-                    "id": a.detector_id,
-                    "label": a.label,
-                    "counts": a.counts,
-                    **({} if hide else {"prob": round(a.exact_prob, 5), "stokes": [round(a.stokes.s1, 4), round(a.stokes.s2, 4), round(a.stokes.s3, 4)]}),
-                }
-                for a in obs.apds
-            ],
-            "coincidences": [
-                {
-                    "pair": f"{c.apd_a}-{c.apd_b}",
-                    "counts": c.counts,
-                    **({} if hide else {"prob": round(c.exact_prob, 5)}),
-                }
-                for c in obs.coincidences
-            ],
-            "metrics": {
-                "visibility": round(obs.global_visibility, 4),
-                "pump_ok": obs.pump_suppression_ok,
-                "snr_db": obs.snr_db,
-                "photons_used": obs.photons_used,
-            },
-            "warnings": obs.warnings,
-            "last_action_result": obs.last_action_result,
-            "state_hash": obs.state_hash,
-        }
+        return compact_observation(self.observe())
 
-    def step(self, action: Action | dict[str, Any]) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
+    def step(self, action: Action | dict[str, Any], *, rejection: str | None = None) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
         """Execute one lab action, advance physics, score verifier, and append to trajectory."""
         assert self.task is not None
         if isinstance(action, dict):
@@ -361,6 +385,8 @@ class LiangGuangEnv:
         previous = self.bench.model_copy(deep=True) if guarded else None
         layout_conflicts = []
         try:
+            if rejection:
+                raise ValueError(rejection)
             if at == ActionType.APPLY_OPTICAL_GRAPH:
                 raw = p.get("graph", p.get("graph_json"))
                 graph = (
@@ -794,11 +820,10 @@ class LiangGuangEnv:
                 reward = verification.total_reward
                 truncated = True
                 self.done = True
-            else:
-                # Tiny negative step penalty for illegal actions; sparse RLVR terminal reward otherwise
-                reward = -0.02 if not action_ok else 0.0
+            if not action_ok:
+                reward -= 0.02
 
-        self.cumulative_reward = round(self.cumulative_reward + reward, 5)
+        self.cumulative_reward += reward
         obs = self.observe()
 
         # Append canonical trajectory step (silent recorder)
@@ -810,8 +835,11 @@ class LiangGuangEnv:
                 thought=action.thought,
                 action=action,
                 observation_summary={
+                    **measurement_summary(obs),
+                    "step_reward": reward,
                     "apd_counts": {a.detector_id: a.counts for a in obs.apds},
                     "apd_probs": {a.detector_id: a.exact_prob for a in obs.apds} if not spec.hide_exact_probs else {},
+                    "coincidence_readouts": [c.model_dump(exclude={"true_rate_hz", "exact_prob", "accidental_rate_hz"} if spec.hide_exact_probs else set()) for c in obs.coincidences],
                     "coincidences": {f"{c.apd_a}-{c.apd_b}": c.counts for c in obs.coincidences},
                     "visibility": obs.global_visibility,
                     "snr_db": obs.snr_db,
@@ -895,7 +923,9 @@ class LiangGuangEnv:
             updated_at=_utc_now(),
             task_prompt=self.task.task_prompt,
             passed=bool(final_v.passed) if final_v else False,
-            final_reward=float(final_v.total_reward) if final_v else self.cumulative_reward,
+            target_metadata=dict(self.task.spec.target_metadata),
+            final_reward=self.cumulative_reward,
+            terminal_reward=final_v.total_reward if final_v else None,
             total_steps=self.step_count,
             photons_used=self.photons_used,
             final_verification=final_v,

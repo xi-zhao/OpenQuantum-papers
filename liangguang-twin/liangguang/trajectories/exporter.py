@@ -16,11 +16,16 @@ SYSTEM_PROMPT = (
 )
 
 
-def _trajectory_to_messages(traj: EpisodeTrajectory) -> list[dict[str, Any]]:
-    messages: list[dict[str, Any]] = [
+def _prompt(traj: EpisodeTrajectory) -> list[dict[str, str]]:
+    context = {"task_prompt": traj.task_prompt or f"Solve task {traj.task_id} (seed={traj.seed}).", "target_metadata": traj.target_metadata}
+    return [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": traj.task_prompt or f"Solve task {traj.task_id} (seed={traj.seed})."},
+        {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
     ]
+
+
+def _trajectory_to_messages(traj: EpisodeTrajectory) -> list[dict[str, Any]]:
+    messages = _prompt(traj)
     for st in traj.steps:
         call_id = f"call_{traj.episode_id}_{st.step_idx}"
         assistant_msg: dict[str, Any] = {
@@ -41,7 +46,7 @@ def _trajectory_to_messages(traj: EpisodeTrajectory) -> list[dict[str, Any]]:
             "role": "tool",
             "tool_call_id": call_id,
             "name": st.action.action_type.value,
-            "content": json.dumps(st.observation_summary, ensure_ascii=False),
+            "content": json.dumps({**st.observation_summary, "step_reward": st.reward}, ensure_ascii=False),
         }
         messages.append(assistant_msg)
         messages.append(tool_msg)
@@ -76,6 +81,7 @@ def export_sft_jsonl(
             "actor_type": t.actor_type,
             "model_name": t.model_name,
             "reward": t.final_reward,
+            "terminal_reward": t.terminal_reward,
             "verification_hash": t.final_verification.verification_hash if t.final_verification else "",
             "messages": _trajectory_to_messages(t),
         }
@@ -102,11 +108,11 @@ def export_dpo_jsonl(
     def build_pairs(group: list[EpisodeTrajectory], exact_seed_match: bool) -> None:
         ordered = sorted(group, key=lambda x: x.final_reward, reverse=True)
         for i, win in enumerate(ordered):
-            if not win.passed:
-                continue
             for lose in ordered[i + 1 :]:
-                margin = round(win.final_reward - lose.final_reward, 4)
-                if margin < min_margin:
+                margin = win.final_reward - lose.final_reward
+                if win.target_metadata != lose.target_metadata or win.task_prompt != lose.task_prompt:
+                    continue
+                if margin <= 0 or margin < min_margin:
                     continue
                 pair_key = (win.episode_id, lose.episode_id)
                 if pair_key in seen_pairs:
@@ -118,17 +124,16 @@ def export_dpo_jsonl(
                         "tier": win.tier.value,
                         "seed": win.seed,
                         "exact_seed_match": exact_seed_match,
-                        "prompt": [
-                            {"role": "system", "content": SYSTEM_PROMPT},
-                            {"role": "user", "content": win.task_prompt},
-                        ],
+                        "prompt": _prompt(win),
                         "chosen": _trajectory_to_messages(win)[2:],
                         "rejected": _trajectory_to_messages(lose)[2:],
                         "chosen_episode_id": win.episode_id,
                         "rejected_episode_id": lose.episode_id,
                         "chosen_reward": win.final_reward,
+                        "chosen_terminal_reward": win.terminal_reward,
+                        "rejected_terminal_reward": lose.terminal_reward,
                         "rejected_reward": lose.final_reward,
-                        "reward_margin": margin,
+                        "reward_margin": round(margin, 4),
                         "rejected_violations": [
                             v.code for v in lose.final_verification.violations
                         ]
@@ -149,13 +154,14 @@ def export_dpo_jsonl(
 
 def export_grpo_jsonl(trajectories: list[EpisodeTrajectory]) -> tuple[str, dict[str, Any]]:
     """GRPO / RLOO grouped-rollout JSONL with verifiable group-normalized advantages."""
-    groups: dict[tuple[str, int], list[EpisodeTrajectory]] = defaultdict(list)
+    groups: dict[tuple[str, int, str], list[EpisodeTrajectory]] = defaultdict(list)
     for t in trajectories:
         if t.steps:
-            groups[(t.task_id, t.seed)].append(t)
+            context = json.dumps([t.task_prompt, t.target_metadata], sort_keys=True)
+            groups[(t.task_id, t.seed, context)].append(t)
 
     lines: list[str] = []
-    for (task_id, seed), grp in sorted(groups.items()):
+    for (task_id, seed, _), grp in sorted(groups.items()):
         rewards = [g.final_reward for g in grp]
         mean_r = sum(rewards) / len(rewards)
         var_r = sum((r - mean_r) ** 2 for r in rewards) / max(len(rewards), 1)
@@ -165,10 +171,7 @@ def export_grpo_jsonl(trajectories: list[EpisodeTrajectory]) -> tuple[str, dict[
             "task_id": task_id,
             "tier": grp[0].tier.value,
             "seed": seed,
-            "prompt": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": grp[0].task_prompt},
-            ],
+            "prompt": _prompt(grp[0]),
             "group_size": len(grp),
             "mean_reward": round(mean_r, 4),
             "pass_rate": round(sum(1 for g in grp if g.passed) / len(grp), 4),
@@ -179,6 +182,7 @@ def export_grpo_jsonl(trajectories: list[EpisodeTrajectory]) -> tuple[str, dict[
                     "model_name": g.model_name,
                     "passed": g.passed,
                     "reward": g.final_reward,
+                    "terminal_reward": g.terminal_reward,
                     "advantage": round((g.final_reward - mean_r) / std_r, 4),
                     "total_steps": g.total_steps,
                     "verification_hash": g.final_verification.verification_hash if g.final_verification else "",

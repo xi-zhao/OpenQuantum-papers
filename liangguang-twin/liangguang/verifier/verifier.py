@@ -186,12 +186,15 @@ class RLVRVerifier:
         constraint_penalty = min(1.0, 0.35 * len(hard_violations))
         passed = hard_ok and physics_passed
 
-        if not hard_ok:
+        if not bench.components:
+            passed = False
+            total_reward = 0.0
+        elif not hard_ok:
             # Hard violation strictly prevents pass and caps reward sharply
             total_reward = round(max(-1.0, 0.15 * physics_score - constraint_penalty), 4)
         else:
             # Clean verifiable reward in [0, 1] with sharp pass bonus for GRPO/RLVR signal clarity
-            raw_reward = 0.72 * physics_score + 0.13 * efficiency_score + (0.15 if passed else 0.0)
+            raw_reward = 0.72 * physics_score + 0.13 * efficiency_score * physics_score + (0.15 if passed else 0.0)
             total_reward = round(max(0.0, min(1.0, raw_reward)), 4)
 
         digest_input = {
