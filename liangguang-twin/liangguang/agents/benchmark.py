@@ -114,5 +114,6 @@ def run_benchmark(
         "tasks_count": len(selected_tasks),
         "seeds": selected_seeds,
         "leaderboard": agent_summaries,
+        "errors": runner.errors,
         "episode_ids": [t.episode_id for t in trajectories],
     }

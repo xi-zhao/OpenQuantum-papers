@@ -10,3 +10,12 @@ data/exports/*.jsonl
 data/benchmarks/*.json
 
 data/.private/
+
+frontend/tsconfig.tsbuildinfo
+dist/
+data/validation/
+data/benchmarks/runs/
+data/benchmarks/quick/
+!data/benchmarks/l5_ablation_report.json
+!data/benchmarks/rl_learning_proof.json
+data/benchmarks/history.lock

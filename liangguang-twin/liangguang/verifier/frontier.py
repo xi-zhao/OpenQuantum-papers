@@ -5,13 +5,13 @@ import hashlib
 import hmac
 import json
 import os
-from pathlib import Path
 import tempfile
 from xml.etree import ElementTree as ET
 
 import numpy as np
 import qutip as qt
 
+from liangguang.paths import data_dir
 from liangguang.tasks.frontier import calibrated_params
 from liangguang.core.types import ComponentSpec, ComponentType as T, Direction
 from liangguang.physics.jones import hwp_matrix
@@ -26,7 +26,7 @@ def _holdout_key():
     supplied = os.environ.get("LIANGGUANG_HOLDOUT_KEY")
     if supplied:
         return supplied.encode()
-    path = Path("data/.private/frontier.key")
+    path = data_dir() / ".private/frontier.key"
     if not path.exists():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:

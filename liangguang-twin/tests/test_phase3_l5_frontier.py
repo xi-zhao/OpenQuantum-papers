@@ -209,7 +209,7 @@ def test_frontier_rest_and_live_report(tmp_path):
     sid = client.post("/api/sessions", json={"task_id": PRIMARY[0]}).json()["session_id"]
     assert client.post(f"/api/sessions/{sid}/verify").status_code == 403
     assert client.get("/api/workspaces", params={"session_id": sid}).status_code == 403
-    assert client.get("/api/frontier/benchmark/latest").json()["rows"] == []
+    assert len(client.get("/api/frontier/benchmark/latest").json()["rows"]) == 18
     drawings = client.get(f"/api/sessions/{sid}/dual-blueprint").json()
     assert ET.fromstring(drawings["physical_mm_svg"]).get("height").endswith("mm")
     report = client.post("/api/frontier/benchmark", json={"tasks": [PRIMARY[0]], "seeds": [42]}).json()

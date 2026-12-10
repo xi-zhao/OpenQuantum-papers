@@ -56,7 +56,6 @@ def _qutip_general_split_step(
     dim = len(xs)
     p_h = qt.basis(2, 0) * qt.basis(2, 0).dag()
     p_v = qt.basis(2, 1) * qt.basis(2, 1).dag()
-    s_m = sum(qt.basis(dim, i - 1) * qt.basis(dim, i).dag() for i in range(1, dim))
     s_p = sum(qt.basis(dim, i + 1) * qt.basis(dim, i).dag() for i in range(dim - 1))
     s2_op = qt.tensor(qt.qeye(dim), p_h) + qt.tensor(s_p, p_v)
 
@@ -299,7 +298,8 @@ def _repro_p30_lin_2022_quasicrystal(engine: QuantumOpticsEngine) -> dict[str, A
     beta = (math.sqrt(5.0) - 1.0) / 2.0  # Golden-ratio Aubry-Andre-Harper quasiperiodic frequency
 
     def run_qc(lam: float) -> tuple[dict[int, float], dict[int, float], float]:
-        th_fn = lambda t, x: 0.25 * math.pi + lam * math.cos(2.0 * math.pi * beta * x)
+        def th_fn(t, x):
+            return 0.25 * math.pi + lam * math.cos(2.0 * math.pi * beta * x)
         b = _build_general_split_step_bench(steps, theta1_fn=th_fn, theta2_fn=lambda t, x: 0.25 * math.pi, gamma_fn=lambda t, x: 0.15, init_pol="R")
         pe = _extract_probs(engine.simulate(b, seed=42, deterministic_counts=True), steps)
         pq, _ = _qutip_general_split_step(steps, theta1_fn=th_fn, theta2_fn=lambda t, x: 0.25 * math.pi, gamma_fn=lambda t, x: 0.15, init_pol="R")
@@ -481,7 +481,8 @@ def _repro_p33_wang_2026_decoh_nhse(engine: QuantumOpticsEngine) -> dict[str, An
     for m in range(n_ens):
         # Independent random dynamic phase per (step, site) in [-180°, +180°] -> full dephasing!
         rand_phases = {(s, x): float(rng.uniform(-180.0, 180.0)) for s in range(steps) for x in xs}
-        ph_fn = lambda s, x, rp=rand_phases: rp[(s, x)]
+        def ph_fn(s, x, rp=rand_phases):
+            return rp[(s, x)]
 
         b_nh = _build_general_split_step_bench(steps, lambda s, x: 0.25 * math.pi, lambda s, x: 0.25 * math.pi, gamma_fn=lambda s, x: 0.45, phase_deg_fn=ph_fn, init_pol="R")
         pe = _extract_probs(engine.simulate(b_nh, seed=m, deterministic_counts=True), steps)

@@ -241,7 +241,7 @@ export const api = {
 
   getBenchmarkHistory: () => request<BenchmarkReport[]>('/api/benchmarks/history'),
 
-  getValidationLatest: () => request<ValidationReport>('/api/validation/latest'),
+  getValidationLatest: () => request<ValidationReport | { available: false; message: string }>('/api/validation/latest'),
   runValidation: () => request<ValidationReport>('/api/validation/run', { method: 'POST' }),
 
   getSessionGaussian3D: (

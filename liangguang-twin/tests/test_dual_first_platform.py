@@ -160,6 +160,7 @@ def test_rl_env_batch_edit_atomic_rollback_and_gym_compact() -> None:
 
 
 def test_mcp_dual_first_tools_and_shared_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LIANGGUANG_BLUEPRINT_DIR", str(tmp_path))
     monkeypatch.setattr(mcp_srv, "_WORKSPACES", SharedWorkspaceStore(tmp_path / "ws"))
 
     papers = json.loads(mcp_srv.list_paper_templates())

@@ -14,6 +14,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field
 
+from liangguang.paths import data_dir
 from liangguang.core.types import BenchState
 
 
@@ -42,8 +43,8 @@ class SharedBenchDesign(BaseModel):
 class SharedWorkspaceStore:
     """Disk-backed JSON store (`data/workspaces/`) shared across MCP, REST API, CLI, and Web UI."""
 
-    def __init__(self, root_dir: str | Path = "data/workspaces") -> None:
-        self.root = Path(root_dir)
+    def __init__(self, root_dir: str | Path | None = None) -> None:
+        self.root = Path(root_dir) if root_dir is not None else data_dir() / "workspaces"
         self.root.mkdir(parents=True, exist_ok=True)
 
     def _path(self, design_id: str) -> Path:

@@ -16,6 +16,7 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 from scipy.stats import binomtest
 
+from liangguang.paths import data_dir
 from liangguang.env.gym_wrapper import GymnasiumOpticalEnv, KINDS
 from liangguang.physics.jones import hwp_matrix, qwp_matrix, PAULI_X, PAULI_Y, PAULI_Z
 from liangguang.tasks import sample_procedural_design_task
@@ -421,4 +422,4 @@ def save(report, directory):
 
 
 if __name__ == "__main__":
-    save(generate(), Path(__file__).resolve().parents[2] / "data" / "benchmarks")
+    save(generate(), data_dir() / "benchmarks/runs")

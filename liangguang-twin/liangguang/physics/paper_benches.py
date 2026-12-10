@@ -547,7 +547,8 @@ def build_p22(steps, tv, th_fix, th_var) -> BenchState:
 
 
 def floquet_coin(k: float, t1: float, t2: float) -> np.ndarray:
-    ry = lambda th: np.array([[math.cos(th / 2.0), -math.sin(th / 2.0)], [math.sin(th / 2.0), math.cos(th / 2.0)]], dtype=np.complex128)
+    def ry(th):
+        return np.array([[math.cos(th / 2.0), -math.sin(th / 2.0)], [math.sin(th / 2.0), math.cos(th / 2.0)]], dtype=np.complex128)
     s1 = np.array([[np.exp(-1j * k), 0.0], [0.0, 1.0]], dtype=np.complex128)
     s2 = np.array([[1.0, 0.0], [0.0, np.exp(1j * k)]], dtype=np.complex128)
     return ry(t1 / 2.0) @ s2 @ ry(t2) @ s1 @ ry(t1 / 2.0)

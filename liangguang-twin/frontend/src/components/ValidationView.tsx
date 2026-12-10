@@ -515,7 +515,7 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
     setRunning(true);
     void api
       .getValidationLatest()
-      .then((rep) => setReport(rep))
+      .then((rep) => setReport('available' in rep ? null : rep))
       .catch((e) => setErr(e instanceof Error ? e.message : '加载验证报告失败'))
       .finally(() => setRunning(false));
   }, []);
@@ -551,20 +551,21 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
             </p>
           </div>
           <div className="toolbar-group">
-            <a
+            {report && <a
               className="btn"
               href="/api/validation/report.md"
               download="LiangGuang_Physics_Validation_Report.md"
               style={{ textDecoration: 'none' }}
             >
               下载验证报告 (.md)
-            </a>
+            </a>}
             <button className="btn btn-primary" disabled={running} onClick={() => void handleRerun()}>
-              {running ? '全量物理验证运行中…' : '重新运行全量物理验证'}
+              {running ? '处理中…' : report ? '重新运行全量物理验证' : '运行全量物理验证'}
             </button>
           </div>
         </div>
 
+        {!report && !running && !err && <p role="status">尚无物理验证缓存报告，请点击运行验证。</p>}
         {err && <div className="warning-strip">{err}</div>}
 
         {report && (

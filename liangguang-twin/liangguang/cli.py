@@ -11,15 +11,17 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
+from liangguang.paths import data_dir
 from liangguang.agents.benchmark import run_benchmark
 from liangguang.tasks.curriculum import list_task_specs
+from liangguang.tasks.custom import Family, sample_procedural_design_task
 from liangguang.trajectories.exporter import (
     export_dpo_jsonl,
     export_grpo_jsonl,
     export_raw_jsonl,
     export_sft_jsonl,
 )
-from liangguang.trajectories.store import TrajectoryStore
+from liangguang.trajectories.store import TrajectoryStore, append_history
 from liangguang.validation.runner import run_full_validation
 
 app = typer.Typer(name="liangguang", help="量光孪生 (LiangGuang Twin) — Quantum Optics Digital Twin & RLVR CLI")
@@ -46,14 +48,14 @@ def mcp() -> None:
 
 
 @app.command()
-def tasks(tier: Optional[str] = typer.Option(None, help="Filter by tier: L1, L2, L3, L4")) -> None:
-    """List all parameterized L1–L4 RLVR curriculum tasks."""
-    specs = list_task_specs()
+def tasks(tier: Optional[str] = typer.Option(None, help="Filter by tier L1–L5"), include_frontier: bool = False) -> None:
+    """List curriculum tasks and optionally the six frontier challenges."""
+    specs = list_task_specs(include_frontier=include_frontier or (tier or "").upper() == "L5")
     if tier:
         specs = [s for s in specs if s.tier.value == tier.upper()]
-    table = Table(title="LiangGuang Twin RLVR Curriculum (L1–L4)")
+    table = Table(title="LiangGuang Twin RLVR Curriculum")
     table.add_column("Tier", style="cyan", no_wrap=True)
-    table.add_column("Task ID", style="bold")
+    table.add_column("Task ID", style="bold", min_width=max((len(s.task_id) for s in specs), default=7), no_wrap=True)
     table.add_column("Title")
     table.add_column("Max Steps", justify="right")
     table.add_column("Budget / Mode")
@@ -65,13 +67,46 @@ def tasks(tier: Optional[str] = typer.Option(None, help="Filter by tier: L1, L2,
 
 @app.command(name="frontier-eval")
 def frontier_eval(tasks: str = "l5_bian_sic_povm,l5_gao_yang_lee_mzi", seeds: str = "42,101",
-                  out: Path = Path("data/benchmarks"), max_sim_calls: int = 12000, max_steps: int = 80):
+                  out: Path | None = None, max_sim_calls: int = 12000, max_steps: int = 80,
+                  all_tasks: bool = typer.Option(False, "--all"), overwrite_frozen: bool = False):
     """Evaluate three blind design strategies on identical resource ceilings."""
-    from liangguang.agents.frontier_benchmark import run_frontier_ablation, save_report
-    result = run_frontier_ablation([t.strip() for t in tasks.split(",")],
+    from liangguang.agents.frontier_benchmark import ALL_FRONTIER, run_frontier_ablation, save_report
+    benchmarks = data_dir() / "benchmarks"
+    out = out or (benchmarks if overwrite_frozen else benchmarks / "runs")
+    frozen = {benchmarks.resolve(), Path(__file__).resolve().parents[1] / "data/benchmarks"}
+    if out.resolve() in frozen and not overwrite_frozen:
+        raise typer.BadParameter("Writing frozen reports requires --overwrite-frozen.")
+    result = run_frontier_ablation(ALL_FRONTIER if all_tasks else [t.strip() for t in tasks.split(",")],
                                    [int(s) for s in seeds.split(",")], max_sim_calls, max_steps)
     save_report(result, out)
     console.print((out / "l5_ablation_report.md").read_text())
+
+
+@app.command()
+def train_rl(out: Path = typer.Option(lambda: data_dir() / "benchmarks/runs", "--out", "--out-dir")):
+    """Train the PPO policies and save both holdout reports."""
+    from liangguang.agents.rl_trainer import generate, save
+
+    save(generate(), out)
+    typer.echo(out / "rl_learning_proof.json")
+
+
+@app.command()
+def custom_sample(family: Family = "target_state", seed: int = 42, holdout_topology: bool = False):
+    """Sample a reproducible custom design specification."""
+    spec = sample_procedural_design_task(family, seed, holdout_topology)
+    typer.echo(spec.model_dump_json(exclude_none=True))
+
+
+@app.command()
+def dual_blueprint(preset: str = typer.Option("quantum_walk_3step", "--preset", "--paper"),
+                   out: Path = typer.Option(lambda: data_dir() / "blueprints", "--out", "--out-dir"), theme: str = "print"):
+    """Export the logical schematic, millimetre hole layout and optical BOM."""
+    from liangguang.physics.layout import dual_blueprint as render, write_dual_blueprint
+    from liangguang.physics.presets import build_preset
+
+    files = write_dual_blueprint(render(build_preset(preset), theme=theme), out, preset)
+    typer.echo(json.dumps(files, ensure_ascii=False))
 
 
 @app.command(name="eval")
@@ -115,16 +150,8 @@ def evaluate(
             f"{row['hard_violation_rate'] * 100:.1f}%",
         )
     console.print(table)
-    hist_path = Path("data/benchmarks/history.json")
-    hist_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = []
-    if hist_path.exists():
-        try:
-            existing = json.loads(hist_path.read_text(encoding="utf-8"))
-        except Exception:
-            existing = []
-    existing.insert(0, report)
-    hist_path.write_text(json.dumps(existing[:10], ensure_ascii=False, indent=2), encoding="utf-8")
+    if save:
+        append_history(data_dir() / "benchmarks/history.json", report)
     if out:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -134,7 +161,7 @@ def evaluate(
 @app.command()
 def export(
     fmt: str = typer.Option("sft", help="Dataset format: raw | sft | dpo | grpo"),
-    out: Path = typer.Option(Path("data/exports/dataset.jsonl"), help="Output JSONL path"),
+    out: Path = typer.Option(lambda: data_dir() / "exports/dataset.jsonl", help="Output JSONL path"),
     min_reward: float = typer.Option(0.75, help="Minimum reward for SFT"),
     min_margin: float = typer.Option(0.15, help="Minimum margin for DPO pairs"),
 ) -> None:
@@ -159,9 +186,9 @@ def export(
 
 @app.command()
 def validate(
-    out_dir: Path = typer.Option(Path("data/validation"), help="Output directory for JSON + Markdown validation reports"),
+    out_dir: Path = typer.Option(lambda: data_dir() / "validation", help="Output directory for JSON + Markdown validation reports"),
 ) -> None:
-    """Run Level 1 (10 QuTiP/Scipy), Level 2 (26 PRL/Nature papers), & Level 3 (5 Sim-to-Real/System-ID) checks."""
+    """Run 52 checks: Level 1 (11 cross-solver), Level 2 (36 paper checks), Level 3 (5 sim-to-real)."""
     report = run_full_validation(output_dir=out_dir)
     l1 = report["level1"]
     l2 = report["level2"]
@@ -217,7 +244,7 @@ def validate(
 @app.command()
 def blueprint(
     preset: str = typer.Option("quantum_walk_3step", help="Core preset ID or any of the 23 Peng Xue paper IDs (e.g. P07-Xiao2020-NHSE, P18-Gao2024-YangLee)"),
-    out: Path = typer.Option(Path("data/validation/LAB_ALIGNMENT_GUIDE.md"), help="Output Markdown SOP path"),
+    out: Path = typer.Option(lambda: data_dir() / "validation/LAB_ALIGNMENT_GUIDE.md", help="Output Markdown SOP path"),
     svg_out: Path | None = typer.Option(None, help="Optional 1:1 M6 Engineering Blueprint SVG path (defaults next to --out)"),
     theme: str = typer.Option("print", help="SVG theme: print (white paper) | dark (lab CAD)"),
 ) -> None:
@@ -353,7 +380,7 @@ def calibrate(
     tr = res["train"]
     ho = res.get("holdout")
     console.print(
-        f"[bold green]System-ID Converged ({res['num_fitted_params']} params in {res['elapsed_s']}s)[/bold green]\n"
+        f"[bold green]System-ID {'Converged' if res.get('converged', True) else 'Did not converge'} ({res['num_fitted_params']} params in {res['elapsed_s']}s)[/bold green]\n"
         f"  Train TVD:   {tr['uncalibrated_tvd_pct']:.3f}% -> [bold cyan]{tr['calibrated_tvd_pct']:.3f}%[/bold cyan] "
         f"(Poisson floor {tr['poisson_floor_tvd_pct']:.3f}%)"
     )

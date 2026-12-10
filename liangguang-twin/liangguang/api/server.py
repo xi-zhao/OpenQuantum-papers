@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+from collections import OrderedDict
+from threading import RLock
+from time import monotonic
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +16,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from liangguang.paths import data_dir
 from liangguang.agents.baselines import create_agent
 from liangguang.agents.benchmark import run_benchmark
 from liangguang.core.optical_graph import OpticalGraph
@@ -35,7 +40,7 @@ from liangguang.physics.manufacturability import (
     diagnose_bench_manufacturability,
     generate_blueprint_svg,
 )
-from liangguang.physics.paper_templates import list_paper_templates
+from liangguang.physics.paper_templates import is_paper_template, list_paper_templates
 from liangguang.physics.multiphoton_hom import (
     boson_sampling_distribution,
     fourier_unitary,
@@ -57,15 +62,16 @@ from liangguang.physics.system_id import (
     parse_lab_csv_to_settings,
     run_per_component_system_id,
 )
-from liangguang.tasks.custom import CustomDesignSpec, Family, sample_procedural_design_task
-from liangguang.tasks.curriculum import list_task_specs
+from liangguang.tasks.custom import CustomDesignTask, CustomDesignSpec, Family, sample_procedural_design_task
+from liangguang.tasks.curriculum import TASK_REGISTRY, list_task_specs
+from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 from liangguang.trajectories.exporter import (
     export_dpo_jsonl,
     export_grpo_jsonl,
     export_raw_jsonl,
     export_sft_jsonl,
 )
-from liangguang.trajectories.store import TrajectoryStore
+from liangguang.trajectories.store import TrajectoryStore, append_history
 from liangguang.trajectories.workspace_store import SharedWorkspaceStore
 from liangguang.validation.level3_sim2real import calibrate_from_lab_distribution
 from liangguang.validation.runner import generate_markdown_report, run_full_validation
@@ -243,7 +249,7 @@ class SystemIdCalibrationRequest(BaseModel):
     max_nfev: int = 35
 
 
-def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: str | Path | None = None) -> FastAPI:
+def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
     app = FastAPI(
         title="量光孪生 · LiangGuang Twin RLVR API",
         version="1.0.0",
@@ -258,24 +264,56 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         allow_headers=["*"],
     )
 
+    package = Path(__file__).resolve().parents[1]
+    bundled = package / "_bundled"
+    source = package.parent
+    benchmark_resources = Path(os.environ.get("LIANGGUANG_BUNDLED_BENCHMARKS_DIR", bundled / "benchmarks"))
+    trajectory_dir = Path(trajectory_dir) if trajectory_dir is not None else data_dir() / "trajectories"
     store = TrajectoryStore(trajectory_dir)
     workspaces = SharedWorkspaceStore(Path(trajectory_dir).parent / "workspaces")
-    sessions: dict[str, LiangGuangEnv] = {}
-    bench_history_file = Path(trajectory_dir).parent / "benchmarks" / "history.json"
-    benchmark_history: list[dict[str, Any]] = []
-    if bench_history_file.exists():
-        try:
-            import json as _json
+    sessions: OrderedDict[str, tuple[LiangGuangEnv, float]] = OrderedDict()
+    session_lock = RLock()
+    bench_history_file = trajectory_dir.parent / "benchmarks" / "history.json"
 
-            benchmark_history = _json.loads(bench_history_file.read_text(encoding="utf-8"))
-        except Exception:
-            benchmark_history = []
+    def expire_idle_sessions():
+        cutoff = monotonic() - 3600
+        while sessions and next(iter(sessions.values()))[1] < cutoff:
+            sessions.popitem(last=False)
+
+    def forbid_blind_access():
+        with session_lock:
+            expire_idle_sessions()
+            if any(env.task.spec.blind_mode and not env.done for env, _ in sessions.values()):
+                raise HTTPException(403, "Unavailable during an active blind episode.")
+
+    def register(env: LiangGuangEnv):
+        with session_lock:
+            expire_idle_sessions()
+            if len(sessions) >= 128:
+                oldest = next((key for key, (item, _) in sessions.items() if item.done), None)
+                if oldest is None:
+                    oldest = next((key for key, (item, _) in sessions.items() if not item.task.spec.blind_mode), None)
+                if oldest is None:
+                    raise HTTPException(409, "Close a session before opening another.")
+                del sessions[oldest]
+            sessions[env.episode_id] = (env, monotonic())
 
     def get_env(session_id: str) -> LiangGuangEnv:
-        env = sessions.get(session_id)
-        if env is None:
-            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
-        return env
+        with session_lock:
+            expire_idle_sessions()
+            if session_id not in sessions:
+                raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+            env, _ = sessions[session_id]
+            sessions[session_id] = (env, monotonic())
+            sessions.move_to_end(session_id)
+            return env
+
+    @app.delete("/api/sessions/{session_id}")
+    def close_session(session_id: str):
+        with session_lock:
+            get_env(session_id)
+            del sessions[session_id]
+        return {"closed": session_id}
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -284,12 +322,15 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "version": "1.0.0",
             "active_sessions": len(sessions),
             "equipment_count": len(COMPONENT_CATALOG),
-            "tasks_count": len(list_task_specs()),
-            "trajectory_stats": store.stats(),
+            "tasks_count": len(TASK_REGISTRY),
+            "frontier_tasks_count": len(FRONTIER_TASK_REGISTRY),
+            "total_tasks_count": len(TASK_REGISTRY) + len(FRONTIER_TASK_REGISTRY),
+            "trajectory_stats": store.cached_stats(),
         }
 
     @app.post("/api/optical-graph/compile")
     def compile_graph(graph: OpticalGraph) -> dict[str, Any]:
+        forbid_blind_access()
         try:
             return compiled_payload(graph)
         except (ValueError, TypeError, OverflowError) as exc:
@@ -319,22 +360,25 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
 
     @app.get("/api/paper-templates")
     def get_paper_templates(session_id: str | None = None) -> list[dict[str, Any]]:
-        contexts = [get_env(session_id)] if session_id else sessions.values()
-        if any(e.task.spec.blind_mode and not e.done for e in contexts):
-            raise HTTPException(status_code=403, detail="Paper discovery is disabled for blind episodes.")
+        if session_id:
+            get_env(session_id)
+        forbid_blind_access()
         return list_paper_templates()
 
     @app.get("/api/tasks")
     def get_tasks(seed: int = 42, tier: str | None = None, include_frontier: bool = False) -> list[dict[str, Any]]:
-        specs = list_task_specs(seed=seed, include_frontier=include_frontier)
+        specs = list_task_specs(seed=seed, include_frontier=include_frontier or (tier or "").upper() == "L5")
         if tier:
             specs = [s for s in specs if s.tier.value == tier.upper()]
         return [s.model_dump() for s in specs]
 
     frontier_path = bench_history_file.with_name("l5_ablation_report.json")
     frontier_files = (
+        frontier_path.parent / "runs" / frontier_path.name,
         frontier_path,
         frontier_path.parent / "quick" / frontier_path.name,
+        benchmark_resources / frontier_path.name,
+        source / "data/benchmarks" / frontier_path.name,
     )
 
     def public_frontier_report(report):
@@ -363,12 +407,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         session_id: str | None = None,
         verification_hash: str | None = None,
     ):
-        if any(
-            env.task.spec.blind_mode and not env.done for env in list(sessions.values())
-        ):
-            raise HTTPException(
-                403, "Benchmark designs are disabled during blind episodes."
-            )
+        forbid_blind_access()
         if session_id:
             get_env(session_id)
         for path in frontier_files:
@@ -400,11 +439,10 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.get("/api/rl/learning-proof")
     def learning_proof():
         path = bench_history_file.with_name("rl_learning_proof.json")
-        return (
-            json.loads(path.read_text())
-            if path.is_file()
-            else {"experiments": {}, "training": {}}
-        )
+        for candidate in (path.parent / "runs" / path.name, path, benchmark_resources / path.name, source / "data/benchmarks" / path.name):
+            if candidate.is_file():
+                return json.loads(candidate.read_text())
+        return {"experiments": {}, "training": {}}
 
     @app.post("/api/frontier/benchmark")
     def run_frontier(req: FrontierBenchmarkRequest = FrontierBenchmarkRequest()):
@@ -413,9 +451,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             report = run_frontier_ablation(req.tasks, req.seeds)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        directory = bench_history_file.parent
-        if set(req.tasks) != set(ALL_FRONTIER):
-            directory = directory / "quick"
+        directory = bench_history_file.parent / ("runs" if set(req.tasks) == set(ALL_FRONTIER) else "quick")
         save_report(report, directory)
         return public_frontier_report(report)
 
@@ -440,7 +476,10 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
                 actor_type=req.actor_type,
                 model_name=req.model_name,
             )
-            sessions[obs.episode_id] = env
+            with session_lock:
+                if req.preset_id and is_paper_template(req.preset_id):
+                    forbid_blind_access()
+                register(env)
             v = None if env.task.spec.hide_exact_probs or env.task.spec.blind_mode else env.verify()
             return {
                 "session_id": obs.episode_id,
@@ -662,9 +701,9 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
 
     @app.get("/api/workspaces")
     def list_workspaces(created_by: str | None = None, session_id: str | None = None) -> list[dict[str, Any]]:
-        contexts = [get_env(session_id)] if session_id else sessions.values()
-        if any(e.task.spec.blind_mode and not e.done for e in contexts):
-            raise HTTPException(status_code=403,detail="Workspace discovery is disabled for blind episodes.")
+        if session_id:
+            get_env(session_id)
+        forbid_blind_access()
         return workspaces.list_summaries(created_by=created_by)
 
     @app.post("/api/workspaces")
@@ -737,6 +776,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/sessions/from-trajectory/{episode_id}")
     def create_session_from_trajectory(episode_id: str, step_idx: int | None = None) -> dict[str, Any]:
         """Open any recorded RL Agent trajectory's optical bench directly in a sandbox session for human inspection & blueprint printing."""
+        forbid_blind_access()
         try:
             traj = store.load(episode_id)
         except FileNotFoundError as exc:
@@ -749,7 +789,9 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         env.reset(preset_id="blank", seed=traj.seed, actor_type="human", model_name=f"from-{traj.model_name}")
         env.bench = bench
         env.last_sim = env.engine.simulate(env.bench, seed=traj.seed)
-        sessions[env.episode_id] = env
+        with session_lock:
+            forbid_blind_access()
+            register(env)
         obs = env.observe()
         return {
             "session_id": env.episode_id,
@@ -808,12 +850,20 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             raise HTTPException(status_code=403,detail="Expert demonstrations are disabled for blind tasks.")
         # Reset fresh copy of same task & seed with selected agent
         agent = create_agent(req.agent_name)
+        old_env = env
+        env = LiangGuangEnv()
+        custom = isinstance(old_env.task, CustomDesignTask)
         obs = env.reset(
-            task_id=env.task.spec.task_id,
-            seed=env.seed,
+            custom_spec=old_env.task.design_spec if custom else None,
+            task_id=None if custom else old_env.task.spec.task_id,
+            seed=old_env.seed,
             actor_type=agent.actor_type,
             model_name=agent.name,
         )
+        with session_lock:
+            get_env(session_id)
+            del sessions[session_id]
+            register(env)
         agent.reset(obs)
         while not obs.done:
             action = agent.act(obs)
@@ -857,6 +907,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
 
     @app.get("/api/trajectories/{episode_id}")
     def get_trajectory_detail(episode_id: str) -> dict[str, Any]:
+        forbid_blind_access()
         try:
             traj = store.load(episode_id)
         except FileNotFoundError:
@@ -866,6 +917,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/trajectories/{episode_id}/simulate-step/{step_idx}")
     def simulate_trajectory_step(episode_id: str, step_idx: int) -> dict[str, Any]:
         """Re-simulate any historical trajectory step on the authoritative physics engine for live GUI replay."""
+        forbid_blind_access()
         try:
             traj = store.load(episode_id)
         except FileNotFoundError:
@@ -896,6 +948,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         min_margin: float = 0.15,
         download: bool = False,
     ):
+        forbid_blind_access()
         trajs = store.list_all(task_id=task_id, tier=tier)
         if fmt == "raw":
             content, meta = export_raw_jsonl(trajs)
@@ -923,6 +976,9 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
 
     @app.post("/api/benchmarks/run")
     def api_run_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
+        count = len(req.task_ids or TASK_REGISTRY) * len(req.seeds or [42, 101]) * len(req.agent_names or ["random", "heuristic", "expert"])
+        if count > 120:
+            raise HTTPException(422, "Benchmark exceeds 120 episodes.")
         result = run_benchmark(
             task_ids=req.task_ids,
             seeds=req.seeds,
@@ -931,20 +987,12 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             store=store,
             save_trajectories=req.save_trajectories,
         )
-        benchmark_history.insert(0, result)
-        del benchmark_history[10:]
-        try:
-            import json as _json
-
-            bench_history_file.parent.mkdir(parents=True, exist_ok=True)
-            bench_history_file.write_text(_json.dumps(benchmark_history, ensure_ascii=False, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+        append_history(bench_history_file, result)
         return result
 
     @app.get("/api/benchmarks/history")
     def api_benchmark_history() -> list[dict[str, Any]]:
-        return benchmark_history
+        return json.loads(bench_history_file.read_text()) if bench_history_file.is_file() else []
 
     # ---------- Level 1 & Level 2 Physics Validation ----------
     val_dir = Path(trajectory_dir).parent / "validation"
@@ -956,7 +1004,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             import json as _json
 
             return _json.loads(report_file.read_text(encoding="utf-8"))
-        return run_full_validation(output_dir=val_dir)
+        return {"available": False, "message": "尚无物理验证缓存报告，请点击运行验证。"}
 
     @app.post("/api/validation/run")
     def api_validation_run() -> dict[str, Any]:
@@ -1121,8 +1169,9 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         )
 
     # ---------- Static Production Web UI Hosting ----------
-    dist_dir = Path(frontend_dist) if frontend_dist else Path(__file__).resolve().parents[2] / "frontend" / "dist"
-    if dist_dir.exists() and (dist_dir / "index.html").exists():
+    candidates = [frontend_dist, os.environ.get("LIANGGUANG_FRONTEND_DIST"), source / "frontend/dist", bundled / "frontend_dist"]
+    dist_dir = next((Path(d).resolve() for d in candidates if d and (Path(d) / "index.html").is_file()), None)
+    if dist_dir is not None:
         assets_dir = dist_dir / "assets"
         if assets_dir.exists():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
@@ -1131,9 +1180,14 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         def serve_spa(full_path: str):
             if full_path.startswith("api/"):
                 raise HTTPException(status_code=404, detail="API endpoint not found.")
-            candidate = dist_dir / full_path
+            candidate = (dist_dir / full_path).resolve()
+            if not candidate.is_relative_to(dist_dir):
+                raise HTTPException(404, "File not found.")
             if full_path and candidate.exists() and candidate.is_file():
                 return FileResponse(str(candidate))
+            # The Studio uses a single page. Nested missing files are not SPA routes.
+            if "/" in full_path or candidate.suffix:
+                raise HTTPException(404, "File not found.")
             return FileResponse(str(dist_dir / "index.html"))
 
     return app

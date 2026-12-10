@@ -16,6 +16,7 @@ Run via: `liangguang mcp` or `liangguang-mcp` (stdio transport).
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -24,10 +25,11 @@ try:
 except ImportError:  # pragma: no cover - mcp 1.x fallback
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
+from liangguang.paths import data_dir
 from liangguang.core.catalog import COMPONENT_CATALOG
 from fastapi.encoders import jsonable_encoder
 from liangguang.core.optical_graph import OpticalGraph
-from liangguang.physics.layout import compiled_payload, dual_blueprint
+from liangguang.physics.layout import compiled_payload, dual_blueprint, write_dual_blueprint
 from liangguang.physics.experiment_design import optimize_optical_graph_continuous
 from liangguang.core.types import Action, ActionType
 from liangguang.env.environment import LiangGuangEnv
@@ -42,7 +44,7 @@ from liangguang.physics.multiphoton_hom import (
     simulate_hom_jsa,
 )
 from liangguang.physics.oam import simulate_oam_cglmp_entanglement, simulate_oam_qplate_walk
-from liangguang.physics.paper_templates import list_paper_templates as _list_paper_templates
+from liangguang.physics.paper_templates import is_paper_template, list_paper_templates as _list_paper_templates
 from liangguang.physics.quantum_switch import (
     simulate_causal_bell_switch,
     simulate_contextuality_nonlocality_tradeoff,
@@ -55,7 +57,7 @@ from liangguang.physics.system_id import (
 )
 from liangguang.tasks.custom import CustomDesignSpec, Family, sample_procedural_design_task
 from liangguang.tasks.curriculum import list_task_specs
-from liangguang.trajectories.store import TrajectoryStore
+from liangguang.trajectories.store import TrajectoryStore, atomic_write
 from liangguang.trajectories.workspace_store import SharedWorkspaceStore
 
 mcp = _MCPServer("liangguang-quantum-optics-twin")
@@ -63,6 +65,21 @@ mcp = _MCPServer("liangguang-quantum-optics-twin")
 _SESSIONS: dict[str, LiangGuangEnv] = {}
 _STORE = TrajectoryStore()
 _WORKSPACES = SharedWorkspaceStore()
+
+
+def _forbid_blind_access():
+    if any(env.task.spec.blind_mode and not env.done for env in list(_SESSIONS.values())):
+        raise ValueError("Unavailable during an active blind episode.")
+
+
+def _blueprint_directory(output_dir):
+    base = Path(os.environ.get("LIANGGUANG_BLUEPRINT_DIR", data_dir() / "blueprints")).resolve()
+    requested = Path(output_dir) if output_dir is not None else base
+    root = requested.resolve()
+    if ".." in requested.parts or not root.is_relative_to(base):
+        raise ValueError("Blueprint output must be inside the configured blueprint directory.")
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def _get_session(session_id: str) -> LiangGuangEnv:
@@ -102,9 +119,9 @@ def list_equipment() -> str:
 @mcp.tool()
 def list_paper_templates(session_id: str | None = None) -> str:
     """List all 23 Peng Xue group (2015–2026) verified 13-device paper templates loadable onto the optical bench."""
-    contexts = [_get_session(session_id)] if session_id else _SESSIONS.values()
-    if any(e.task.spec.blind_mode and not e.done for e in contexts):
-        raise ValueError("Paper discovery is disabled for blind episodes.")
+    if session_id:
+        _get_session(session_id)
+    _forbid_blind_access()
     return json.dumps(_list_paper_templates(), ensure_ascii=False, indent=2)
 
 
@@ -143,6 +160,8 @@ def reset_episode(
     """Start a new RLVR task episode, sandbox preset, or Peng Xue paper template session. Returns session_id + observation."""
     env = LiangGuangEnv()
     eff_preset = paper_id or preset_id
+    if paper_id or is_paper_template(eff_preset):
+        _forbid_blind_access()
     obs = env.reset(
         task_id=task_id,
         preset_id=eff_preset if not task_id else None,
@@ -226,8 +245,8 @@ def move_component(session_id: str, component_id: str, x: int, y: int, thought: 
     """Move an unlocked optical component to a new (x, y) M6 grid cell."""
     env = _get_session(session_id)
     act = Action(action_type=ActionType.MOVE_COMPONENT, params={"component_id": component_id, "x": x, "y": y}, thought=thought)
-    _obs, reward, term, _trunc, info = env.step(act)
-    return json.dumps({"reward": reward, "terminated": term, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+    _obs, reward, term, trunc, info = env.step(act)
+    return json.dumps({"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -235,8 +254,8 @@ def remove_component(session_id: str, component_id: str, thought: str = "", comp
     """Remove an unlocked component from the optical bench."""
     env = _get_session(session_id)
     act = Action(action_type=ActionType.REMOVE_COMPONENT, params={"component_id": component_id}, thought=thought)
-    _obs, reward, term, _trunc, info = env.step(act)
-    return json.dumps({"reward": reward, "terminated": term, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+    _obs, reward, term, trunc, info = env.step(act)
+    return json.dumps({"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
 
 
 @mcp.tool()
@@ -266,8 +285,26 @@ def measure_apd(session_id: str, integration_time_s: float = 0.25, thought: str 
     """Integrate real Poisson single-photon APD counts & coincidences for integration_time_s seconds."""
     env = _get_session(session_id)
     act = Action(action_type=ActionType.MEASURE_COUNTS, params={"integration_time_s": integration_time_s}, thought=thought)
-    _obs, reward, term, _trunc, info = env.step(act)
-    return json.dumps({"reward": reward, "terminated": term, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+    _obs, reward, term, trunc, info = env.step(act)
+    return json.dumps({"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def measure_coincidence(session_id: str, integration_time_s: float = 0.25, thought: str = "") -> str:
+    """Integrate coincidence counts for the requested interval."""
+    env = _get_session(session_id)
+    action = Action(action_type=ActionType.MEASURE_COINCIDENCE, params={"integration_time_s": integration_time_s}, thought=thought)
+    obs, reward, term, trunc, info = env.step(action)
+    return json.dumps({"coincidences": [{ "apd_a": c.apd_a, "apd_b": c.apd_b, "counts": c.counts} for c in obs.coincidences],
+                       "reward": reward, "terminated": term, "truncated": trunc, "info": info}, ensure_ascii=False)
+
+
+@mcp.tool()
+def close_session(session_id: str) -> str:
+    """Close the episode and release its session and blind-mode restrictions."""
+    _get_session(session_id)
+    del _SESSIONS[session_id]
+    return json.dumps({"closed": session_id})
 
 
 @mcp.tool()
@@ -285,9 +322,9 @@ def scan_waveplate(
         params={"component_id": component_id, "num_points": num_points, "integration_time_s": integration_time_s},
         thought=thought,
     )
-    obs, reward, term, _trunc, info = env.step(act)
+    obs, reward, term, trunc, info = env.step(act)
     return json.dumps(
-        {"reward": reward, "terminated": term, "info": info, "scan": obs.last_scan.model_dump() if obs.last_scan else None},
+        {"reward": reward, "terminated": term, "truncated": trunc, "info": info, "scan": obs.last_scan.model_dump() if obs.last_scan else None},
         ensure_ascii=False,
     )
 
@@ -307,9 +344,9 @@ def measure_chsh(
         params={"hwp_a_id": hwp_a_id, "hwp_b_id": hwp_b_id, "integration_time_s": integration_time_s},
         thought=thought,
     )
-    obs, reward, term, _trunc, info = env.step(act)
+    obs, reward, term, trunc, info = env.step(act)
     return json.dumps(
-        {"reward": reward, "terminated": term, "info": info, "chsh": obs.last_chsh.model_dump() if obs.last_chsh else None},
+        {"reward": reward, "terminated": term, "truncated": trunc, "info": info, "chsh": obs.last_chsh.model_dump() if obs.last_chsh else None},
         ensure_ascii=False,
     )
 
@@ -339,7 +376,7 @@ def submit_solution(
     else:
         act = Action(action_type=ActionType.SUBMIT_SOLUTION, params={}, thought=thought)
 
-    _obs, reward, term, _trunc, info = env.step(act)
+    _obs, reward, term, trunc, info = env.step(act)
     traj = env.get_trajectory()
     _STORE.save(traj)
     return json.dumps(
@@ -347,6 +384,7 @@ def submit_solution(
             "episode_id": traj.episode_id,
             "reward": reward,
             "terminated": term,
+            "truncated": trunc,
             "verification": info.get("verification"),
             "trajectory_saved": True,
         },
@@ -458,6 +496,7 @@ def compile_optical_graph(
     stage_travel_mm: float = 25.0,
 ) -> str:
     """Compile a standalone sandbox netlist, optionally with a bounded continuous search."""
+    _forbid_blind_access()
     graph = OpticalGraph.model_validate_json(graph_json)
     if optimize_continuous:
         result = optimize_optical_graph_continuous(
@@ -499,26 +538,12 @@ def apply_optical_graph(session_id: str, graph_json: str, thought: str = "") -> 
 
 
 @mcp.tool()
-def export_dual_blueprint(session_id: str, output_dir: str = "data/blueprints", theme: str = "print") -> str:
+def export_dual_blueprint(session_id: str, output_dir: str | None = None, theme: str = "print") -> str:
     """Write the linked logical and millimetre drawings and complete physical BOM."""
     env = _get_session(session_id)
     data = dual_blueprint(env.observe().bench, env.last_sim if env._is_sandbox() else None, theme)
-    root = Path(output_dir)
-    root.mkdir(parents=True, exist_ok=True)
-    paths = {}
-    for key, suffix, content in [
-        ("schematic_svg", "schematic.svg", data["schematic_svg"]),
-        ("physical_mm_svg", "physical_mm.svg", data["physical_mm_svg"]),
-        (
-            "bom_json",
-            "bom.json",
-            json.dumps(data["physical_layout_summary"]["physical_optics"], ensure_ascii=False, indent=2),
-        ),
-    ]:
-        path = root / f"{session_id}_{suffix}"
-        path.write_text(content, encoding="utf-8")
-        paths[key] = str(path.resolve())
-    return json.dumps(paths, ensure_ascii=False)
+    root = _blueprint_directory(output_dir)
+    return json.dumps(write_dual_blueprint(data, root, session_id), ensure_ascii=False)
 
 
 @mcp.tool()
@@ -526,14 +551,15 @@ def export_lab_blueprint(
     session_id: str,
     title: str = "量光孪生 · 1:1 M6 光学平台装调工程蓝图",
     theme: str = "print",
-    output_dir: str = "data/blueprints",
+    output_dir: str | None = None,
 ) -> str:
     """Export a lab-ready 1:1 M6 Engineering Blueprint SVG + Markdown Alignment Guide SOP to disk for experimentalists."""
     env = _get_session(session_id)
     if not env._is_sandbox():
         raise ValueError("This design tool requires a sandbox session.")
-    out_root = Path(output_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
+    out_root = _blueprint_directory(output_dir)
+    if theme not in {"print", "dark"}:
+        raise ValueError("Unknown blueprint theme.")
     svg = generate_blueprint_svg(env.bench, title=title, theme=theme, engine=env.engine)
     guide = generate_alignment_guide(env.bench, env.engine)
     md = format_alignment_guide_markdown(guide, title=title)
@@ -541,8 +567,8 @@ def export_lab_blueprint(
 
     svg_path = out_root / f"{session_id}_blueprint_{theme}.svg"
     md_path = out_root / f"{session_id}_alignment_sop.md"
-    svg_path.write_text(svg, encoding="utf-8")
-    md_path.write_text(md, encoding="utf-8")
+    atomic_write(svg_path, svg)
+    atomic_write(md_path, md)
     return json.dumps(
         {
             "svg_path": str(svg_path.resolve()),
@@ -560,9 +586,9 @@ def export_lab_blueprint(
 @mcp.tool()
 def list_shared_designs(created_by: str | None = None, session_id: str | None = None) -> str:
     """List saved optical designs in the shared Human-Agent workspace (`data/workspaces/`)."""
-    contexts = [_get_session(session_id)] if session_id else _SESSIONS.values()
-    if any(e.task.spec.blind_mode and not e.done for e in contexts):
-        raise ValueError("Workspace discovery is disabled for blind episodes.")
+    if session_id:
+        _get_session(session_id)
+    _forbid_blind_access()
     return json.dumps(_WORKSPACES.list_summaries(created_by=created_by), ensure_ascii=False, indent=2)
 
 
@@ -667,6 +693,12 @@ def simulate_advanced_physics(module: str, params: dict[str, Any] | None = None)
       - 'contextuality_tradeoff': Qubit-Qutrit KCBS–CHSH monogamy tradeoff (`theta_deg`, `visibility`)
     """
     p = dict(params or {})
+    aliases = {"hom": ("delay_fs", "delay_range_fs"), "oam_walk": ("z_prop_mm", "prop_z_mm"),
+               "quantum_switch_battery": ("p_depol", "depol_p")}
+    if module in aliases:
+        alias, canonical = aliases[module]
+        if alias in p:
+            p.setdefault(canonical, p.pop(alias))
     if module == "hom":
         out = simulate_hom_jsa(**p)
     elif module == "boson_sampling":

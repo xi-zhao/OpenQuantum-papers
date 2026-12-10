@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 import math
 from collections import defaultdict
 from graphlib import TopologicalSorter
@@ -863,3 +866,22 @@ def dual_blueprint(bench, sim=None, theme="print"):
         "physical_mm_svg": render_physical_mm_blueprint_svg(layout, sim, theme),
         "physical_layout_summary": layout.model_dump(exclude={"bench"}),
     }
+
+
+def write_dual_blueprint(data: dict, root: Path, prefix: str) -> dict[str, str]:
+    from liangguang.trajectories.store import atomic_write
+
+    paths = {}
+    for key, suffix, content in [
+        ("schematic_svg", "schematic.svg", data["schematic_svg"]),
+        ("physical_mm_svg", "physical_mm.svg", data["physical_mm_svg"]),
+        (
+            "bom_json",
+            "bom.json",
+            json.dumps(data["physical_layout_summary"]["physical_optics"], ensure_ascii=False, indent=2),
+        ),
+    ]:
+        path = root / f"{prefix}_{suffix}"
+        atomic_write(path, content)
+        paths[key] = str(path.resolve())
+    return paths

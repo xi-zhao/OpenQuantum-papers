@@ -578,6 +578,7 @@ class ParallelRolloutRunner:
     """High-concurrency multi-process / thread RLVR rollout engine."""
 
     def __init__(self, max_workers: int = 4, use_processes: bool | None = None) -> None:
+        self.errors: list[dict[str, Any]] = []
         self.max_workers = max(1, max_workers)
         if use_processes is None:
             main_mod = sys.modules.get("__main__")
@@ -595,9 +596,19 @@ class ParallelRolloutRunner:
         on_complete: Callable[[EpisodeTrajectory], None] | None = None,
     ) -> list[EpisodeTrajectory]:
         results: list[EpisodeTrajectory] = []
+        self.errors.clear()
+
+        def record_failure(job, error):
+            task, seed, agent, _ = job
+            self.errors.append({"task_id": task, "seed": seed, "agent": agent, "error": str(error)})
+
         if self.max_workers == 1 or len(jobs) <= 1:
             for job in jobs:
-                traj = EpisodeTrajectory(**_run_worker_rollout(job))
+                try:
+                    traj = EpisodeTrajectory(**_run_worker_rollout(job))
+                except Exception as exc:
+                    record_failure(job, exc)
+                    continue
                 results.append(traj)
                 if on_complete:
                     on_complete(traj)
@@ -605,9 +616,13 @@ class ParallelRolloutRunner:
 
         pool_cls = ProcessPoolExecutor if self.use_processes else ThreadPoolExecutor
         with pool_cls(max_workers=self.max_workers) as pool:
-            futs = [pool.submit(_run_worker_rollout, job) for job in jobs]
+            futs = {pool.submit(_run_worker_rollout, job): job for job in jobs}
             for fut in as_completed(futs):
-                traj = EpisodeTrajectory(**fut.result())
+                try:
+                    traj = EpisodeTrajectory(**fut.result())
+                except Exception as exc:
+                    record_failure(futs[fut], exc)
+                    continue
                 results.append(traj)
                 if on_complete:
                     on_complete(traj)

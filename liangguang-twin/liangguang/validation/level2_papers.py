@@ -1429,7 +1429,7 @@ def _repro_p26_cardano_2015_oam_qw() -> dict[str, Any]:
     # Plot active even OAM modes l = -6, -4, -2, 0, 2, 4, 6 alongside classical binomial distribution
     active_ls = list(range(-steps, steps + 1, 2))
     binom = [math.comb(steps, k) / (2.0**steps) for k in range(steps + 1)]
-    tvd_qt = 0.5 * sum(abs(eng_map[l] - qt_map[l]) for l in active_ls)
+    tvd_qt = 0.5 * sum(abs(eng_map[mode] - qt_map[mode]) for mode in active_ls)
     std_q = ow["metrics"]["std_l_quantum"]
     std_c = ow["metrics"]["std_l_classical"]
 

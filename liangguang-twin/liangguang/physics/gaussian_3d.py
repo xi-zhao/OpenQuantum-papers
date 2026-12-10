@@ -13,7 +13,7 @@ Implements exact Kogelnik-Li complex q-parameter propagation in tangential (x) a
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np

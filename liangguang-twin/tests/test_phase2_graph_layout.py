@@ -197,7 +197,7 @@ def test_sharing_occlusion_and_bom():
     assert any(c.code == "APERTURE_EXCEEDED" for c in compile_physical_layout(graph).conflicts)
 
 
-def test_all_declared_controls_and_rest_mcp(tmp_path):
+def test_all_declared_controls_and_rest_mcp(tmp_path, monkeypatch):
     graph = OpticalGraph(graph_id="many-knobs", family="general", breadboard_stock="28x9")
     add_source_chain(graph, rail=4, with_lens=True)
     for i in range(13):
@@ -223,6 +223,7 @@ def test_all_declared_controls_and_rest_mcp(tmp_path):
     env.reset(preset_id="blank")
     action = Action(action_type=ActionType.APPLY_OPTICAL_GRAPH, params={"graph": graph.model_dump()})
     assert env.step(action)[-1]["action_ok"]
+    monkeypatch.setenv("LIANGGUANG_BLUEPRINT_DIR", str(tmp_path))
     mcp._SESSIONS[env.episode_id] = env
     try:
         assert json.loads(mcp.apply_optical_graph(env.episode_id, graph.model_dump_json()))["info"][

@@ -427,7 +427,6 @@ class PhysicsExpertAgent(BaseAgent):
             )
         if st in (4, 5, 6):
             # 3-point quadrature on bd_2a phase_offset_deg: 0°, 90°, 180° -> solves exact BD thermal phase!
-            phases = [0.0, 90.0, 180.0]
             if st == 4:
                 d["bd_p1"] = {}
                 d["bd_p1"][0.0] = self._apd_prob(obs, "apd_1") / max(self._total_prob(obs), 1e-9)
@@ -1130,7 +1129,8 @@ class PhysicsExpertAgent(BaseAgent):
             )
 
         probe_t = 0.07  # 6 probes * 0.07s = 0.42s
-        total_c = lambda o: max(1.0, float(self._apd_counts(o, "apd_h") + self._apd_counts(o, "apd_v")) - 300.0 * probe_t)
+        def total_c(o):
+            return max(1.0, float(self._apd_counts(o, "apd_h") + self._apd_counts(o, "apd_v")) - 300.0 * probe_t)
 
         # Stage B: Align fc_in X & Y using 3-point Gaussian log-parabola on noisy total counts!
         if st == 0:

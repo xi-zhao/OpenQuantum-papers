@@ -88,6 +88,21 @@ export default function App() {
     setTimeout(() => setToast((cur) => (cur?.text === text ? null : cur)), 3400);
   };
 
+  useEffect(() => {
+    if (!sessionId) return;
+    const close = () => {
+      void fetch(`/api/sessions/${sessionId}`, { method: 'DELETE', keepalive: true }).catch(() => {});
+    };
+    const onPageHide = (event: PageTransitionEvent) => {
+      if (!event.persisted) close();
+    };
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('pagehide', onPageHide);
+      close();
+    };
+  }, [sessionId]);
+
   const startSession = async (opts: {
     nextMode: 'sandbox' | 'challenge';
     nextPreset?: string;

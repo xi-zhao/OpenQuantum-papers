@@ -740,8 +740,10 @@ def generate_blueprint_svg(
     svg_h = bom_y + 44 + bom_rows * 20 + len(groups) * 16 + 48
 
     pitch = float(bench.grid_pitch_mm)
-    cx = lambda gx: pad_x + gx * cell + cell / 2.0
-    cy = lambda gy: pad_y + gy * cell + cell / 2.0
+    def cx(gx):
+        return pad_x + gx * cell + cell / 2.0
+    def cy(gy):
+        return pad_y + gy * cell + cell / 2.0
 
     def _bcol(pol: str) -> str:
         if pol == "PUMP":

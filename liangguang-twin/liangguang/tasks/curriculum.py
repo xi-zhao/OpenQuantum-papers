@@ -24,7 +24,7 @@ from liangguang.core.types import (
     TaskTier,
 )
 from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
-from liangguang.physics.jones import bloch_to_rho, bloch_to_state, hwp_matrix, qwp_matrix, state_vector
+from liangguang.physics.jones import bloch_to_rho, bloch_to_state, hwp_matrix, state_vector
 from liangguang.physics.presets import (
     preset_bell_chsh,
     preset_mzi,

@@ -795,7 +795,7 @@ def _bench_1j_oam_and_cglmp() -> dict[str, Any]:
     rho_l = psi.ptrace(0).full()
     qt_probs = {i - l_max: float(np.real(rho_l[i, i])) for i in range(dim_l)}
     eng_probs = {int(item["l"]): float(item["prob"]) for item in ow["distribution"]}
-    max_oam_err = max(abs(eng_probs[l] - qt_probs[l]) for l in range(-steps, steps + 1))
+    max_oam_err = max(abs(eng_probs[mode] - qt_probs[mode]) for mode in range(-steps, steps + 1))
 
     # 2) High-dimensional CGLMP bounds vs exact analytical theory
     c2 = simulate_oam_cglmp_entanglement(dim=2, spiral_bandwidth_sigma=100.0, visibility=1.0, optimize_procrustean=False)
