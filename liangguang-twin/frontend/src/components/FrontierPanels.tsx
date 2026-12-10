@@ -16,20 +16,63 @@ export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; ste
   }, [sessionId, step]);
   if (!drawings) return <p role="status">{error || '正在生成光路蓝图…'}</p>;
   const layout = drawings.physical_layout_summary;
+  const conflictGroups = Object.values(
+    layout.conflicts.reduce<Record<string, { code: string; message: string; count: number }>>((acc, item) => {
+      const key = `${item.code}::${item.message}`;
+      if (!acc[key]) acc[key] = { code: item.code, message: item.message, count: 0 };
+      acc[key].count += 1;
+      return acc;
+    }, {}),
+  );
   const src = (value: string) => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(value);
   const schematic = src(drawings.schematic_svg);
   const physicalUrl = src(drawings.physical_mm_svg);
   return <section className="section-block">
-    <h3>装调蓝图</h3>
-    <p>{layout.metrics.logical_node_count} 逻辑节点 → {layout.metrics.physical_optic_count} 实物器件</p>
-    {layout.conflicts.map((item,i) => <p key={i} className="pill pill-warn">{item.code} · {item.message}</p>)}
-    <label>预览 <select className="input" value={physical ? 'physical' : 'schematic'} onChange={e => setPhysical(e.target.value === 'physical')}>
-      <option value="physical">孔位与支架</option><option value="schematic">光路连接</option>
-    </select></label>
-    <img width="100%" alt={physical ? '毫米孔位蓝图' : '逻辑光路示意'} src={physical ? physicalUrl : schematic}/>
-    <div className="toolbar-group">
-      <a className="btn btn-sm" href={schematic} download="schematic.svg">下载逻辑示意图 SVG</a>
-      <a className="btn btn-sm" href={physicalUrl} download="physical_mm.svg">下载真 mm 1:1 孔位蓝图 SVG</a>
+    <div className="section-title">
+      <span>装调蓝图</span>
+      <span className="pill mono">{layout.metrics.logical_node_count} 逻辑 → {layout.metrics.physical_optic_count} 实物</span>
+    </div>
+    {conflictGroups.length > 0 && (
+      <div
+        style={{
+          background: 'rgba(245,158,11,0.1)',
+          border: '1px solid rgba(245,158,11,0.35)',
+          borderRadius: 6,
+          padding: '6px 8px',
+          marginBottom: 8,
+          fontSize: 11,
+          lineHeight: 1.45,
+          color: '#fde68a',
+          display: 'grid',
+          gap: 4,
+        }}
+      >
+        {conflictGroups.map((g) => (
+          <div key={`${g.code}:${g.message}`} style={{ overflowWrap: 'anywhere' }}>
+            <strong className="mono">{g.code}</strong>
+            {g.count > 1 ? <span className="mono"> ×{g.count}</span> : null} · {g.message}
+          </div>
+        ))}
+      </div>
+    )}
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 8 }}>
+      <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11.5, color: 'var(--text-secondary)' }}>
+        视图
+        <select className="select" value={physical ? 'physical' : 'schematic'} onChange={e => setPhysical(e.target.value === 'physical')}>
+          <option value="physical">孔位与支架 (真 mm)</option>
+          <option value="schematic">逻辑光路连接</option>
+        </select>
+      </label>
+    </div>
+    <img
+      width="100%"
+      style={{ display: 'block', borderRadius: 6, border: '1px solid var(--border-subtle)', background: '#0b0e14' }}
+      alt={physical ? '毫米孔位蓝图' : '逻辑光路示意'}
+      src={physical ? physicalUrl : schematic}
+    />
+    <div className="toolbar-group" style={{ marginTop: 8, flexWrap: 'wrap' }}>
+      <a className="btn btn-sm" href={schematic} download="schematic.svg">下载逻辑图 SVG</a>
+      <a className="btn btn-sm" href={physicalUrl} download="physical_mm.svg">下载 1:1 真 mm 蓝图 SVG</a>
     </div>
   </section>;
 }
@@ -58,17 +101,47 @@ export function FrontierScorecard() {
     catch (err) { setError(String(err)); }
     finally { setBusy(false); }
   }
-  return <section className="section-block">
-    <div className="section-title"><h2>L5 等预算盲测</h2>
-      <button className="btn" disabled={busy} onClick={run}>{busy ? '正在测评…' : '运行 SIC 与杨–李盲测'}</button></div>
-    {error && <p role="alert">{error}</p>}
-    {!report?.rows.length ? <p>{report ? '运行测评后显示三个通过率。' : '正在读取最近结果…'}</p> :
-      <div style={{overflowX:'auto'}}><table className="data-table">
-        <thead><tr>{['任务','策略','种子数','物理通过','可制造','双蓝图可搭','平均仿真次数','失败原因'].map(t => <th key={t}>{t}</th>)}</tr></thead>
-        <tbody>{report.rows.map(r => <tr key={r.task_id+r.solver_name}>
-          <td>{tasks[r.task_id] || r.task_id}</td><td>{names[r.solver_name]}</td><td>{r.n}</td>
-          {[r.physics_pass_rate,r.manufacturable_pass_rate,r.build_ready_rate].map((v,i) => <td key={i}>{Math.round(v*100)}%</td>)}
-          <td>{r.mean_sim_calls.toFixed(1)}</td><td>{Object.entries(r.failure_taxonomy).filter(([,n]) => n>0).map(([key,n]) => (causes[key] || key)+' × '+n).join('，') || '—'}</td>
-        </tr>)}</tbody></table></div>}
-  </section>;
+  return <div className="panel-surface" style={{ marginBottom: 16 }}>
+    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
+      <strong style={{ fontSize: 13.5 }}>L5 空台从零设计等预算盲测 (三重分母通过率)</strong>
+      <button className="btn btn-primary btn-sm" disabled={busy} onClick={run}>{busy ? '正在测评…' : '重跑 SIC 与杨–李盲测'}</button>
+    </div>
+    {error && <p role="alert" style={{ color: 'var(--status-fail)', fontSize: 12 }}>{error}</p>}
+    {!report?.rows.length ? <p style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{report ? '运行测评后显示三个通过率。' : '正在读取最近结果…'}</p> :
+      <div style={{ overflowX: 'auto' }}><table className="data-table">
+        <thead>
+          <tr>
+            <th>任务</th>
+            <th>策略</th>
+            <th className="num-col">种子数</th>
+            <th className="num-col">物理通过</th>
+            <th className="num-col">可制造</th>
+            <th className="num-col">双蓝图可搭</th>
+            <th className="num-col">平均仿真次数</th>
+            <th>失败原因</th>
+          </tr>
+        </thead>
+        <tbody>{report.rows.map(r => <tr key={r.task_id + r.solver_name}>
+          <td style={{ fontWeight: 600 }}>{tasks[r.task_id] || r.task_id}</td>
+          <td>{names[r.solver_name] || r.solver_name}</td>
+          <td className="num-col">{r.n}</td>
+          {[r.physics_pass_rate, r.manufacturable_pass_rate, r.build_ready_rate].map((v, i) => (
+            <td
+              key={i}
+              className="num-col"
+              style={{
+                color: v >= 0.99 ? 'var(--status-pass)' : v > 0 ? 'var(--status-warn)' : 'var(--text-muted)',
+                fontWeight: v >= 0.99 ? 600 : 400,
+              }}
+            >
+              {Math.round(v * 100)}%
+            </td>
+          ))}
+          <td className="num-col">{r.mean_sim_calls.toFixed(1)}</td>
+          <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+            {Object.entries(r.failure_taxonomy).filter(([, n]) => n > 0).map(([key, n]) => (causes[key] || key) + ' × ' + n).join('，') || '—'}
+          </td>
+        </tr>)}</tbody>
+      </table></div>}
+  </div>;
 }
