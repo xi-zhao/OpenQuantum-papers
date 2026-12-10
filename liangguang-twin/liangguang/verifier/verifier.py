@@ -116,7 +116,7 @@ class RLVRVerifier:
         physics_score = 0.0
         physics_passed = False
 
-        if vtype == "frontier":
+        if vtype in ("custom", "frontier"):
             from .frontier import evaluate_frontier
             frontier = evaluate_frontier(task, bench, self.engine)
             metrics.update(frontier)
@@ -205,7 +205,9 @@ class RLVRVerifier:
             "metrics": metrics,
             "violations": [v.code for v in violations],
         }
-        if vtype == "frontier":
+        if vtype in ("custom", "frontier"):
+            if vtype == "custom":
+                digest_input["custom_spec"] = spec.target_metadata["custom_spec"]
             digest_input["submitted_bench"] = bench.model_dump(mode="json")
         v_hash = hashlib.sha256(json.dumps(digest_input, sort_keys=True).encode("utf-8")).hexdigest()[:24]
 

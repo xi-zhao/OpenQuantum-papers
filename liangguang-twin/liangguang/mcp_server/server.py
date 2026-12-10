@@ -53,6 +53,7 @@ from liangguang.physics.system_id import (
     parse_lab_csv_to_settings,
     run_per_component_system_id,
 )
+from liangguang.tasks.custom import CustomDesignSpec, Family, sample_procedural_design_task
 from liangguang.tasks.curriculum import list_task_specs
 from liangguang.trajectories.store import TrajectoryStore
 from liangguang.trajectories.workspace_store import SharedWorkspaceStore
@@ -105,6 +106,28 @@ def list_paper_templates(session_id: str | None = None) -> str:
     if any(e.task.spec.blind_mode and not e.done for e in contexts):
         raise ValueError("Paper discovery is disabled for blind episodes.")
     return json.dumps(_list_paper_templates(), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def sample_custom_design_task(family: Family, seed: int = 42, holdout_topology: bool = False) -> str:
+    """Sample a public, physically realizable design specification."""
+    return sample_procedural_design_task(family, seed, holdout_topology).model_dump_json(exclude_none=True)
+
+
+@mcp.tool()
+def reset_custom_design_episode(custom_spec: CustomDesignSpec, seed: int = 42, compact: bool = True) -> str:
+    """Start a blind custom design challenge on an empty board."""
+    env = LiangGuangEnv()
+    obs = env.reset(custom_spec=custom_spec, seed=seed, model_name="mcp-agent")
+    _SESSIONS[obs.episode_id] = env
+    return json.dumps(
+        {
+            "session_id": obs.episode_id,
+            "task_prompt": obs.task_prompt,
+            "observation": _obs_payload(env, compact),
+        },
+        ensure_ascii=False,
+    )
 
 
 @mcp.tool()

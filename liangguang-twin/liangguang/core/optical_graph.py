@@ -396,6 +396,14 @@ def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
         meta.get("open_inputs", ()),
         TopologicalSorter() if graph.family == "reciprocal_loop" else None,
     )
+    if "family" not in meta and graph.family == "mzi":
+        # Cascaded power taps form a tree. Only a cube with two illuminated
+        # entrances can recombine paths and require interferometer balancing.
+        entrances = defaultdict(set)
+        for edge in graph.edges:
+            entrances[edge.dst_node].add(edge.dst_port)
+        if not any(n.type == T.BS and len(entrances[n.node_id]) == 2 for n in nodes):
+            graph.family = "general"
     return graph
 
 

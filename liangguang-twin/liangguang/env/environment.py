@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from liangguang.tasks.custom import CustomDesignSpec, build_custom_design_task
 from liangguang.tasks.frontier import check_calibration
 from liangguang.core.catalog import get_component_meta
 from liangguang.core.optical_graph import OpticalGraph, LayoutConflict
@@ -174,10 +175,14 @@ class LiangGuangEnv:
         actor_type: str = "agent",
         model_name: str = "unknown",
         bench_size: tuple[int, int] | None = None,
+        custom_spec: CustomDesignSpec | dict | None = None,
     ) -> Observation:
         """Reset environment to either a parameterized RLVR task or a free-build sandbox preset."""
+        if custom_spec is not None and (task_id or preset_id or bench_size):
+            raise ValueError("Choose one custom design, curriculum task, or sandbox preset")
         if bench_size is not None and (task_id or tuple(bench_size) not in {(16, 9), (24, 9), (28, 9), (32, 12), (36, 14)}):
             raise ValueError("Choose a stocked sandbox breadboard: 16×9, 24×9, 28×9, 32×12, or 36×14.")
+        custom_task = build_custom_design_task(custom_spec, int(seed)) if custom_spec is not None else None
         self.episode_id = f"ep_{uuid.uuid4().hex[:12]}"
         self.seed = int(seed)
         self.step_count = 0
@@ -196,8 +201,8 @@ class LiangGuangEnv:
         self.trajectory_steps = []
         self.cumulative_reward = 0.0
 
-        if task_id:
-            self.task = build_task_instance(task_id, seed=self.seed)
+        if task_id or custom_task is not None:
+            self.task = custom_task or build_task_instance(task_id, seed=self.seed)
             self.bench = self.task.initial_bench.model_copy(deep=True)
         else:
             pid = preset_id or "quantum_walk_3step"

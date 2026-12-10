@@ -31,9 +31,11 @@ from liangguang.core.types import Action, ComponentType as T
 from liangguang.env.environment import LiangGuangEnv
 from liangguang.physics.jones import hwp_matrix, qwp_matrix, bloch_to_rho
 from liangguang.physics.layout import compile_physical_layout, dual_blueprint
+from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 
 SOLVERS = ("raw_grid_blind", "graph_layout_blind", "graph_bilevel_blind")
 PRIMARY = ("l5_bian_sic_povm", "l5_gao_yang_lee_mzi")
+ALL_FRONTIER = tuple(FRONTIER_TASK_REGISTRY)
 FAILURES = (
     "topology_mismatch",
     "opl_mismatch",
@@ -330,89 +332,119 @@ def _walk_search(obs, continuous, meter, rng):
     return best[1] if best else None
 
 
-def _channel_search(obs, continuous, meter, rng):
-    """Try routing public channel controls in series or on separate arms.
-
-    Forward MZIs are candidates even when a target ultimately needs a
-    reciprocal loop or joint dissipation. Public calibration ranks them.
-    """
+def _reciprocal_search(obs, meter):
+    """Balance a reciprocal loop using two public calibration pairs."""
+    from graphlib import TopologicalSorter
     from liangguang.physics.engine import QuantumOpticsEngine
 
-    engine = QuantumOpticsEngine()
-    slots = obs.target_metadata.get("slots", [])
-    pair = obs.target_metadata["source_calibration"]["spdc_mode"] == "entangled"
-    rails = (7, 4)
-    best = None
-    for distributed in (False, True):
-        graph = OpticalGraph(
-            graph_id="channel-instrument",
-            family="mzi",
-            breadboard_stock=f"{obs.bench.width}x{obs.bench.height}",
-        )
-        add_source_chain(
-            graph,
-            rail=rails[0],
-            with_lens=True,
-            source_params={"spdc_mode": "entangled" if pair else "heralded"},
-        )
-        arms = [[], []]
-        for i, slot in enumerate(slots):
-            arms[int(distributed and i % 2)].append(OpticalNode(node_id=f"box{i}", type=T.HWP, slot_id=slot))
-        if pair:
-            # Spatially unroll three sample points of one loss/rotation cycle.
-            for index in range(3):
-                arm = arms[int(distributed and index % 2)]
-                for kind, key, value in [
-                    (T.HWP, "angle_deg", rng.uniform(-45, 45)),
-                    (T.PBS, "t_v", rng.uniform(0.2, 0.9)),
-                ]:
-                    params = {key: value, "cycle_index": index, "cycle_track": kind.value}
-                    if kind == T.PBS:
-                        params.update(t_h=1.0, beam_dump_reflected=True)
-                    arm.append(OpticalNode(node_id=f"{kind.value}{index}", type=kind, params=params))
-        add_mzi_core(graph, *arms)
-        end = next(n for n in graph.nodes if n.node_id == "BS2")
-        add_detector_bank(graph, [end.rail], with_fc_smf=False, prefix="p0")
-        add_detector_bank(
-            graph, [end.rail - 1], stage=end.stage_hint, direction="N", with_fc_smf=False, prefix="p1"
-        )
-        if pair:
-            add_detector_bank(
-                graph, [rails[0] + 2], stage=0, direction="S", with_fc_smf=False, prefix="idler"
-            )
-        layout = compile_physical_layout(graph)
-        if not layout.feasible:
-            continue
-        bench = layout.bench
-        phase = bench.get_component("M_ref")
+    graph = OpticalGraph(
+        graph_id="sagnac",
+        family="reciprocal_loop",
+        breadboard_stock=f"{obs.bench.width}x{obs.bench.height}",
+    )
+    add_source_chain(graph, rail=8, with_lens=True)
 
-        def residual(v):
-            phase.params["phase_shift_deg"] = v[0]
-            if pair:
-                # The engineering objective collects polarization correlations
-                # and absolute pairs. The hidden direction test is terminal.
-                sim = engine.simulate(bench, deterministic_counts=True)
-                return np.array([1 - sim.concurrence, 1 - sum(c.exact_prob for c in sim.coincidences)])
-            readings = []
-            for offset, desired in [(0, 0), (45, 1)]:
-                if len(slots) == 2:
-                    bench.get_component("box0").params["angle_deg"] = 0.0
-                    bench.get_component("box1").params["angle_deg"] = offset
-                if desired:
-                    meter.charge()
-                sim = engine.simulate(bench, deterministic_counts=True)
-                p = [a.exact_prob for a in sorted(sim.apds, key=lambda a: a.detector_id)]
-                readings.append(1 - p[desired] / max(1e-12, sum(p)))
-            return np.array(readings)
+    def add(name, kind, x, y, **params):
+        graph.nodes.append(OpticalNode(node_id=name, type=kind, stage_hint=x, rail=y, params=params))
 
-        value = _fit(residual, [rng.uniform(-90, 90)], ([-180.0], [180.0]), continuous, meter, rng)
-        meter.charge()
-        score = np.linalg.norm(residual(value))
-        next(n for n in graph.nodes if n.node_id == "M_ref").params["phase_shift_deg"] = float(value[0])
-        if best is None or score < best[0]:
-            best = score, graph
-            meter.incumbent = graph
-    return best[1] if best else None
+    add("pickoff", T.BS, 5, 8, orientation="/")
+    add("bright", T.APD, 5, 10)
+    add("coupler", T.BS, 9, 8, orientation="/")
+    for i, (x, y, orient) in enumerate([(15, 8, "/"), (15, 3, "\\"), (9, 3, "/")]):
+        add(f"turn{i}", T.MIRROR, x, y, orientation=orient)
+    for i, slot in enumerate(obs.target_metadata["slots"]):
+        add(f"box{i}", T.HWP, 11 + 2 * i, 8, slot_id=slot)
+    add("output_tap", T.BS, 9, 10, orientation="\\")
+    add("dark", T.APD, 9, 12)
+    graph.edges = trace_connections(
+        graph.nodes,
+        {n.node_id: (n.stage_hint, n.rail) for n in graph.nodes},
+        direction_order=TopologicalSorter(),
+    )
+    layout = compile_physical_layout(graph)
+    if not layout.feasible:
+        return None
+    bench, engine = layout.bench, QuantumOpticsEngine()
+    scores = []
+    for r in (0.35, 0.5, 0.65):
+        bench.get_component("coupler").params["reflectivity"] = r
+        contrast = []
+        for offset, port in [(0, "bright"), (45, "dark")]:
+            bench.get_component("box1").params["angle_deg"] = offset
+            meter.charge()
+            p = {
+                a.detector_id: a.exact_prob for a in engine.simulate(bench, deterministic_counts=True).apds
+            }
+            contrast.append(p[port] / max(sum(p.values()), 1e-12))
+        scores.append((min(contrast), r))
+    next(n for n in graph.nodes if n.node_id == "coupler").params["reflectivity"] = max(scores)[1]
+    return graph
+
+
+def _cycle_search(obs, continuous, meter, rng):
+    """Fit one reversible three-stage table to the two public Bell targets."""
+    # Signal: three driven plates with a stationary compensator after stage 0.
+    # Idler: three partially polarizing dumps. Redistribute a common attenuation
+    # among stages while keeping each setting passive under time reversal.
+    nominal = np.deg2rad(obs.target_metadata["input_calibration"]["nominal_angle_deg"])
+    incoming = np.array([0, np.cos(nominal), -np.sin(nominal), 0])
+    targets = [np.array([0, 1, -1, 0]) / np.sqrt(2), np.array([1, 0, 0, 1]) / np.sqrt(2)]
+
+    def residual(v):
+        filt = np.diag([1, np.sqrt(v[2])])
+        errors = []
+        for sequence, target in zip(([0, 0, v[0], v[1]], [v[1], 0, v[0], 0]), targets):
+            state = np.kron(_rotation([T.HWP] * 4, sequence), filt) @ incoming
+            state /= np.linalg.norm(state)
+            errors.extend((np.outer(state, state.conj()) - np.outer(target, target)).real.ravel())
+        return np.asarray(errors)
+
+    v = _fit(
+        residual,
+        [*rng.uniform(-30, 30, 2), 0.8],
+        ([-180, -180, 0.1], [180, 180, 1.0]),
+        continuous,
+        meter,
+        rng,
+    )
+    graph = OpticalGraph(
+        graph_id="paired-cycle",
+        family="entangled_dual_arm",
+        breadboard_stock=f"{obs.bench.width}x{obs.bench.height}",
+    )
+    add_source_chain(graph, rail=1, with_lens=True, source_params={"spdc_mode": "entangled"})
+
+    def add(name, kind, x, y, **params):
+        graph.nodes.append(OpticalNode(node_id=name, type=kind, stage_hint=x, rail=y, params=params))
+
+    add("idler_filter", T.IF, 0, 2)
+    add("fixed", T.HWP, 6, 1, angle_deg=0)
+    for i, (x, angle, power) in enumerate(zip([5, 7, 8], [0, *v[:2]], [0.2, 0.5, 0.3])):
+        add(f"plate{i}", T.HWP, x, 1, angle_deg=float(angle), cycle_track="signal", cycle_index=i)
+        add(
+            f"dump{i}",
+            T.PBS,
+            0,
+            4 + i,
+            t_h=1.0,
+            t_v=float(v[2] ** power),
+            beam_dump_reflected=True,
+            cycle_track="idler",
+            cycle_index=i,
+        )
+    add("signal", T.APD, 10, 1)
+    add("idler", T.APD, 0, 8)
+    graph.edges = trace_connections(graph.nodes, {n.node_id: (n.stage_hint, n.rail) for n in graph.nodes})
+    return graph
+
+
+def _channel_search(obs, continuous, meter, rng):
+    contract = obs.target_metadata
+    if contract.get("strict_single_use") and contract.get("slots"):
+        return _reciprocal_search(obs, meter)
+    if contract.get("cycle_drive") and contract["source_calibration"]["spdc_mode"] == "entangled":
+        return _cycle_search(obs, continuous, meter, rng)
+    return None
 
 
 def _raw(obs, step, rng):
@@ -603,9 +635,32 @@ def run_frontier_ablation(tasks=PRIMARY, seeds=(42, 101), max_sim_calls=12000, m
     )
 
 
+def replay_passed_runs(report):
+    """Re-verify serialized winning boards on the original terminal split."""
+    from liangguang.core.types import BenchState
+    from liangguang.tasks import build_task_instance
+    from liangguang.verifier.frontier import holdout_id
+    from liangguang.verifier.verifier import RLVRVerifier
+
+    if report["holdout_id"] != holdout_id():
+        raise ValueError("Replay requires the original holdout key")
+    verifier = RLVRVerifier()
+    count = 0
+    for run in report["runs"]:
+        if not run["build_ready"]:
+            continue
+        task = build_task_instance(run["task_id"], seed=run["seed"])
+        result = verifier.verify(task, BenchState.model_validate(run["bench"]), steps_used=run["steps"])
+        if not result.passed or result.verification_hash != run["verification_hash"]:
+            raise ValueError(f"Replay mismatch for {run['task_id']} / {run['solver_name']} / {run['seed']}")
+        count += 1
+    return count
+
+
 def save_report(report, directory):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
+    report["verified_replays"] = replay_passed_runs(report)
     lines = [
         "# L5 等预算盲测",
         "",
@@ -613,6 +668,8 @@ def save_report(report, directory):
         f"隐藏划分指纹 `{report['holdout_id']}`。一次 Jones 模型求值或一次台面模拟各记一次，终局独立复核单列。",
         "复跑同一隐藏划分需保留本机 data/.private/frontier.key，或沿用评估时设置的 LIANGGUANG_HOLDOUT_KEY。",
         "离散搜索以 11.25° 和透射率 0.125 为初始间隔，三轮各细化四倍。三列通过率均以该行全部种子为分母。",
+        "",
+        f"通过样本回放与原验证哈希一致，共 {report['verified_replays']} 个。",
         "",
         "| Task | Solver | n | Physics (Wilson 95%) | Manufacturable | Build-ready | Calls | Steps | Seconds | Failures |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",

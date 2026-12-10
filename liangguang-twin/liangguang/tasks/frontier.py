@@ -44,7 +44,7 @@ CONTRACTS = {
                 "shifted_fringe": 0.02,
             },
             "outputs": 2,
-            "controller": "control_grid on each evolution optic: bilinear uniform rectangular setpoint grid (2 to 16 per axis) indexed by beta then phi; angles in degrees, PPBS t_v in intensity. Scale by largest singular value.",
+            "controller": "control_grid on each evolution optic: bilinear uniform rectangular setpoint grid (2 to 16 per axis) indexed by beta then phi; angles and mirror phases in degrees, PBS t_v and BS reflectivity in intensity. Scale by largest singular value.",
         },
     ),
     "l5_xue_revival_qw": (
@@ -71,6 +71,12 @@ CONTRACTS = {
         "在噪声输入与正反循环下验证符合层析和无条件成功率。",
         {
             "protocol_compilation": "Optical forward/reversed loss trajectories; shared-reservoir Liouvillian unavailable",
+            "input_calibration": {"nominal_angle_deg": 42, "visibility_range": [0.95, 0.99]},
+            "thresholds": {
+                "direction_trace_distance": 0.75,
+                "min_bell_fidelity": 0.90,
+                "unconditional_pair_success": 0.05,
+            },
             "cycle_drive": "cycle_track and consecutive cycle_index on repeated waveplates or dump PPBS. Reverse the same drive table. CW target psi_minus, CCW phi_plus.",
         },
     ),

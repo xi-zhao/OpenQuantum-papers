@@ -171,8 +171,10 @@ def _coordinates(graph):
 def _balance_mzi(graph, bench, result, travel):
     """Accumulate separate phase/group paths from the splitter to its recombiner."""
     edges = defaultdict(list)
+    entrances = defaultdict(set)
     for e in graph.edges:
         edges[e.src_node].append(e)
+        entrances[e.dst_node].add(e.dst_port)
     for split in bench.components:
         if split.type != T.BS or len(edges[split.id]) != 2:
             continue
@@ -183,16 +185,32 @@ def _balance_mzi(graph, bench, result, travel):
                 c = bench.get_component(edge.dst_node)
                 visited.add(c.id)
                 path.append(c)
-                if c.type == T.BS or len(edges[c.id]) != 1:
+                if (c.type == T.BS and len(entrances[c.id]) > 1) or len(edges[c.id]) != 1:
                     break
                 edge = edges[c.id][0]
             return path
 
         arms = {e.src_port: arm_path(e) for e in edges[split.id]}
+        if set(arms) != {"r", "t"}:
+            continue
         ref, evo = arms["r"], arms["t"]
         if ref[-1].id != evo[-1].id or ref[-1].type != T.BS:
             continue
-        mirror = next((c for c in ref if c.type == T.MIRROR), None)
+
+        # Locate the translation stage independently of splitter incidence.
+        # Without an explicit stage the undriven arm supplies the reference.
+        def reference_rank(path):
+            mirrors = [c for c in path if c.type == T.MIRROR]
+            return (
+                bool(mirrors),
+                not any("control_grid" in c.params for c in path),
+                any("stage_offset_mm" in c.params for c in mirrors),
+            )
+
+        if reference_rank(evo) > reference_rank(ref):
+            ref, evo = evo, ref
+        mirrors = [c for c in ref if c.type == T.MIRROR]
+        mirror = next((c for c in mirrors if "stage_offset_mm" in c.params), next(iter(mirrors), None))
         if mirror is None:
             continue
         anchors = grid_mounts(bench, mirror.id)
@@ -236,8 +254,24 @@ def _balance_mzi(graph, bench, result, travel):
                 "Reduce the setpoint.",
             )
         delay = mirror_delay_mm(mirror)
+        exits, pending = set(), [ref[-1].id]
+        while pending:
+            cid = pending.pop()
+            if cid not in exits:
+                exits.add(cid)
+                pending.extend(e.dst_node for e in edges[cid])
+        reflected = []
+        for arm in (ref, evo):
+            for before, cube, after in zip([split, *arm], arm, arm[1:]):
+                if cube.type in (T.PBS, T.BS) and before.x != after.x and before.y != after.y:
+                    reflected.append(cube.id)
         result.opl_summary.update(
+            output_ids=sorted(c.id for c in bench.components if c.id in exits and c.type == T.APD),
+            reflected_ids=reflected,
+            recombiner_id=ref[-1].id,
             reference_id=mirror.id,
+            evolution_ids=[c.id for c in evo[:-1]],
+            reference_ids=[c.id for c in ref[:-1]],
             stage_offset_mm=offset,
             required_stage_mm=needed,
             reference_geometric_mm=ref_geom / _N_AIR_810,

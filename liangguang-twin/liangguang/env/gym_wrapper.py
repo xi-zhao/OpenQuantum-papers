@@ -125,6 +125,21 @@ def _goal(obs):
     m = obs.target_metadata
     goal = np.zeros(48, np.float32)
     goal[list(TaskTier).index(obs.tier)] = 1
+    if "custom_spec" in m:
+        spec = m["custom_spec"]
+        families = ("target_state", "target_povm", "target_distribution", "target_transfer")
+        goal[6 + families.index(spec["family"])] = 1
+        goal[10] = spec["interferometric"]
+        values = list(spec.get("bloch", []))
+        for matrix in spec.get("effects", []) + ([spec["matrix"]] if "matrix" in spec else []):
+            for key in ("real", "imag"):
+                values.extend(np.ravel(matrix[key]))
+        for _, distribution in sorted(spec.get("distributions", {}).items()):
+            values.extend(distribution)
+        goal[11 : 11 + min(25, len(values))] = values[:25]
+        digest = hashlib.blake2s(json.dumps(spec, sort_keys=True).encode(), digest_size=12).digest()
+        goal[36:] = np.frombuffer(digest, dtype=np.uint8) / 255
+        return goal.clip(-1, 1)
     goal[6:9] = m.get("target_stokes", [0] * 3)
     axes = np.asarray(m.get("stokes_axes", [])).ravel()[:12]
     goal[9 : 9 + len(axes)] = axes
@@ -447,12 +462,16 @@ class GymnasiumOpticalEnv(gym.Env):
         opts = options or {}
         preset_opt = opts.get("paper_id") or opts.get("preset_id") or self.default_preset_id
         tid = opts.get("task_id", None if preset_opt else self.default_task_id)
+        if opts.get("custom_spec") is not None:
+            tid = opts.get("task_id")
+            preset_opt = opts.get("paper_id") or opts.get("preset_id")
         ep_seed = int(seed if seed is not None else opts.get("seed", 42))
         obs = self._env.reset(
             task_id=str(tid) if tid else None,
             preset_id=str(preset_opt) if preset_opt else None,
             seed=ep_seed,
             bench_size=opts.get("bench_size"),
+            custom_spec=opts.get("custom_spec"),
             actor_type=str(opts.get("actor_type", self.actor_type)),
             model_name=str(opts.get("model_name", self.model_name)),
         )

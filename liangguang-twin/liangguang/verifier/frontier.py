@@ -3,6 +3,7 @@
 import math
 import hashlib
 import hmac
+import json
 import os
 from pathlib import Path
 import tempfile
@@ -95,14 +96,17 @@ def _sic(b, engine, rng, m):
 
 def _yang(b, engine, rng, m, opl, test_point):
     ref = b.get_component(opl.get("reference_id", ""))
-    mirrors = devices(b, T.MIRROR)
-    if ref is None or len(mirrors) != 2 or len(devices(b, T.APD)) != 2:
+    if ref is None or len(devices(b, T.APD)) != 2:
         return False
-    evo = next(c for c in mirrors if c.id != ref.id)
-    layers = sorted(
-        (c for c in b.components if c.y == evo.y and c.type in (T.QWP, T.HWP, T.PBS)), key=lambda c: c.x
-    )
-    if [c.type for c in layers] != [T.QWP, T.HWP, T.QWP, T.PBS, T.QWP, T.HWP, T.QWP]:
+    layers = [b.get_component(cid) for cid in opl["evolution_ids"]]
+    keys = {
+        T.HWP: "angle_deg",
+        T.QWP: "angle_deg",
+        T.PBS: "t_v",
+        T.BS: "reflectivity",
+        T.MIRROR: "phase_shift_deg",
+    }
+    if not any("control_grid" in c.params for c in layers):
         return False
     filt = devices(b, T.IF)
     lc = coherence_length_um(810, filt[0].params.get("fwhm_nm", 3) if filt else 30)
@@ -115,48 +119,72 @@ def _yang(b, engine, rng, m, opl, test_point):
     beta, phi = [lo + (hi - lo) * s for (lo, hi), s in zip(DOMAIN, (u, v))]
     target = (-beta * (math.cos(phi) * qt.sigmax() + 1j * math.sin(phi) * qt.sigmaz())).expm()
     singular = np.linalg.norm(target.full(), 2)
-    for c in layers + [evo]:
+    for c in layers:
         if "control_grid" in c.params:
             try:
-                grid = np.asarray(c.params["control_grid"], float)
+                grid = np.asarray(c.params["control_grid"])
+                if grid.dtype.kind not in "fiu":
+                    return False
             except (TypeError, ValueError):
                 m["invalid_control_grid"] = 1.0
                 return False
             if grid.ndim != 2 or min(grid.shape) < 2 or max(grid.shape) > 16 or not np.isfinite(grid).all():
                 return False
+            key = keys.get(c.type)
+            if key is None or (key in ("t_v", "reflectivity") and (grid.min() < 0 or grid.max() > 1)):
+                return False
             a, d = np.array([u, v]) * (np.array(grid.shape) - 1)
-            i, j = int(a), int(d)
+            i, j = min(int(a), grid.shape[0]-2), min(int(d), grid.shape[1]-2)
             a, d = a - i, d - j
             value = float(np.array([1 - a, a]) @ grid[i : i + 2, j : j + 2] @ [1 - d, d])
-            key = {T.PBS: "t_v", T.MIRROR: "phase_shift_deg"}.get(c.type, "angle_deg")
-            if key == "t_v" and not 0 <= value <= 1:
-                return False
             c.params[key] = value
+    return _fringe_test(b, engine, rng, m, opl, target.full(), singular)
+
+
+def _identity_calibration(b, opl):
+    calibration = b.model_copy(deep=True)
+    for cid in opl["evolution_ids"] + opl["reference_ids"]:
+        c = calibration.get_component(cid)
+        reflect = cid in opl["reflected_ids"]
+        if c.type == T.PBS:
+            c.params.update(t_h=float(not reflect), t_v=float(not reflect))
+        elif c.type in (T.HWP, T.QWP):
+            c.params.update(retardance_err_deg=-180 if c.type == T.HWP else -90, tilt_deg=0)
+        elif c.type == T.MIRROR:
+            c.params["phase_shift_deg"] = 0.0
+        elif c.type == T.BS:
+            c.params["reflectivity"] = float(reflect)
+    return calibration
+
+
+def _fringe_test(b, engine, rng, m, opl, target, singular=1.0, probes=()):
+    ref = b.get_component(opl["reference_id"])
+    if len(opl["output_ids"]) != 2:
+        return False
     # One identity-transfer exposure calibrates the fixed insertion and coupler losses.
     source = devices(b, T.PPKTP)[0]
     old_phase = ref.params.get("phase_shift_deg", 0)
     stage = ref.params.get("stage_offset_mm", 0)
-    calibration = b.model_copy(deep=True)
-    for c in layers:
-        cc = calibration.get_component(c.id)
-        if c.type == T.PBS:
-            cc.params.update(t_h=1.0, t_v=1.0)
-        else:
-            cc.params["angle_deg"] = 0.0
-    calibration.get_component(evo.id).params["phase_shift_deg"] = 0.0
-    calibration.get_component(ref.id).params["phase_shift_deg"] = 0.0
+    calibration = _identity_calibration(b, opl)
     baseline = _prob(engine, calibration)
     contrast = baseline[0] - baseline[1]
-    if contrast < 0.3:
+    m["identity_contrast"] = float(abs(contrast))
+    if abs(contrast) < 0.3:
         return False
     phase0 = rng.uniform(0, 360)
     phases = [0.0, 90.0, phase0, phase0 + 90, phase0 + 180, phase0 + 270]
     errors, traced = [], []
     states = [("H", [1, 0]), ("V", [0, 1]), ("D", [1, 1]), ("R", [1, 1j])]
-    for pol, ket in states:
-        source.params["initial_pol"] = pol
+    for pol, ket in [*states, *probes]:
+        if pol is None:
+            from liangguang.physics.jones import jones_to_stokes
+
+            stokes = jones_to_stokes(ket)
+            source.hidden_params["hidden_bloch"] = [stokes.s1, stokes.s2, stokes.s3]
+        else:
+            source.params["initial_pol"] = pol
         ket = np.asarray(ket) / np.linalg.norm(ket)
-        amplitude = np.vdot(ket, target.full() @ ket)
+        amplitude = np.vdot(ket, target @ ket)
         for i, phase in enumerate(phases):
             ref.params["phase_shift_deg"] = old_phase + phase
             p, q = _prob(engine, b)
@@ -164,7 +192,7 @@ def _yang(b, engine, rng, m, opl, test_point):
             errors.append(abs(reconstructed - (amplitude * np.exp(-1j * math.radians(phase))).real))
             if i == 0 and pol in ("H", "V"):
                 traced.append(reconstructed)
-    m.update(abs_err=float(abs(sum(traced) - target.tr().real)), max_fringe_error=float(max(errors)))
+    m.update(abs_err=float(abs(sum(traced) - target.trace().real)), max_fringe_error=float(max(errors)))
     for control in ("blocked", "shifted"):
         ref.params["transmission"] = 0 if control == "blocked" else 1
         ref.params["stage_offset_mm"] = stage + (control == "shifted")
@@ -413,8 +441,8 @@ def _chiral(b, engine, rng, m):
     contrast, success, fidelity = [], [], []
     psi = np.array([0, 1, -1, 0]) / np.sqrt(2)
     phi = np.array([1, 0, 0, 1]) / np.sqrt(2)
-    for angle in (0.0, rng.uniform(20, 65)):
-        settings = dict(nonmax_angle_deg=angle, werner_visibility=rng.uniform(0.55, 0.82))
+    for angle in (30.0, rng.uniform(48, 54)):
+        settings = dict(nonmax_angle_deg=angle, werner_visibility=rng.uniform(0.95, 0.99))
         states = []
         for direction, target in [(b, psi), (reverse, phi)]:
             devices(direction, T.PPKTP)[0].hidden_params.update(settings)
@@ -453,9 +481,16 @@ def evaluate_frontier(task, bench, engine):
     layout = drawings["physical_layout_summary"]
     m["layout_feasible"] = float(layout["feasible"])
     m["hard_collisions"] = float(sum(c["code"] == "MOUNT_OVERLAP" for c in layout["conflicts"]))
-    digest = hmac.digest(_holdout_key(), f"{task.spec.task_id}/{task.seed}".encode(), "sha256")
+    probe_stream = f"{task.spec.task_id}/{task.seed}"
+    if task.ground_truth["verifier_type"] == "custom":
+        probe_stream += json.dumps(task.spec.target_metadata["custom_spec"], sort_keys=True)
+    digest = hmac.digest(_holdout_key(), probe_stream.encode(), "sha256")
     rng = np.random.default_rng(int.from_bytes(digest, "big"))
-    if task.spec.task_id.endswith("sic_povm"):
+    if task.ground_truth["verifier_type"] == "custom":
+        from .custom import evaluate_custom
+
+        passed = evaluate_custom(task, b, engine, rng, m, layout)
+    elif task.spec.task_id.endswith("sic_povm"):
         passed = _sic(b, engine, rng, m)
     elif task.spec.task_id.endswith("lee_mzi"):
         cases = []
@@ -474,7 +509,7 @@ def evaluate_frontier(task, bench, engine):
             passed = passed and ok
         for key in set().union(*cases):
             values = [case[key] for case in cases if key in case]
-            m[key] = min(values) if key == "opl_matched" else max(values)
+            m[key] = min(values) if key in ("opl_matched","identity_contrast") else max(values)
     elif task.spec.task_id.endswith(("revival_qw", "nhse_walk")):
         passed = _walk(b, engine, task, m)
     elif task.spec.task_id.endswith("quantum_switch"):

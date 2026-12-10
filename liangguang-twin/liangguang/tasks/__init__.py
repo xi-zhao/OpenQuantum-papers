@@ -8,7 +8,15 @@ from liangguang.tasks.curriculum import (
     list_task_specs,
 )
 
+from .custom import (
+    CustomDesignTask,
+    CustomDesignSpec,
+    build_custom_design_task,
+    sample_procedural_design_task,
+)
+
 __all__ = [
+    "CustomDesignTask", "CustomDesignSpec", "build_custom_design_task", "sample_procedural_design_task",
     "FRONTIER_TASK_REGISTRY",
     "TASK_REGISTRY",
     "TaskInstance",

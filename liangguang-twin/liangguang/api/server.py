@@ -56,6 +56,7 @@ from liangguang.physics.system_id import (
     parse_lab_csv_to_settings,
     run_per_component_system_id,
 )
+from liangguang.tasks.custom import CustomDesignSpec, Family, sample_procedural_design_task
 from liangguang.tasks.curriculum import list_task_specs
 from liangguang.trajectories.exporter import (
     export_dpo_jsonl,
@@ -69,10 +70,17 @@ from liangguang.validation.level3_sim2real import calibrate_from_lab_distributio
 from liangguang.validation.runner import generate_markdown_report, run_full_validation
 
 
+class CustomSampleRequest(BaseModel):
+    family: Family
+    seed: int = 42
+    holdout_topology: bool = False
+
+
 class CreateSessionRequest(BaseModel):
+    custom_spec: CustomDesignSpec | None = None
     bench_size: tuple[int, int] | None = None
     task_id: str | None = None
-    preset_id: str | None = "quantum_walk_3step"
+    preset_id: str | None = None
     seed: int = 42
     actor_type: str = "human"
     model_name: str = "human-physicist"
@@ -326,22 +334,31 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     def latest_frontier():
         import json
         path = bench_history_file.with_name("l5_ablation_report.json")
+        if not path.exists():
+            path = path.parent / "quick" / path.name
         report = json.loads(path.read_text()) if path.exists() else {"rows": []}
         return {k:v for k,v in report.items() if k!="runs"}
 
     @app.post("/api/frontier/benchmark")
     def run_frontier(req: FrontierBenchmarkRequest = FrontierBenchmarkRequest()):
-        from liangguang.agents.frontier_benchmark import run_frontier_ablation, save_report
+        from liangguang.agents.frontier_benchmark import ALL_FRONTIER, run_frontier_ablation, save_report
         try:
             report = run_frontier_ablation(req.tasks, req.seeds)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        save_report(report, bench_history_file.parent)
+        directory = bench_history_file.parent
+        if set(req.tasks) != set(ALL_FRONTIER):
+            directory = directory / "quick"
+        save_report(report, directory)
         return {k:v for k,v in report.items() if k!="runs"}
 
     @app.get("/api/frontier/tasks")
     def frontier_tasks():
         return get_tasks(tier="L5", include_frontier=True)
+
+    @app.post("/api/custom-tasks/sample")
+    def sample_custom(req: CustomSampleRequest) -> CustomDesignSpec:
+        return sample_procedural_design_task(**req.model_dump())
 
     @app.post("/api/sessions")
     def create_session(req: CreateSessionRequest) -> dict[str, Any]:
@@ -349,6 +366,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             env = LiangGuangEnv()
             obs = env.reset(
                 bench_size=req.bench_size,
+                custom_spec=req.custom_spec,
                 task_id=req.task_id,
                 preset_id=req.preset_id,
                 seed=req.seed,
