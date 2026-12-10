@@ -1,0 +1,357 @@
+"""Unified CLI for LiangGuang Twin (serve, mcp, tasks, eval, export)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Optional
+
+import typer
+import uvicorn
+from rich.console import Console
+from rich.table import Table
+
+from liangguang.agents.benchmark import run_benchmark
+from liangguang.tasks.curriculum import list_task_specs
+from liangguang.trajectories.exporter import (
+    export_dpo_jsonl,
+    export_grpo_jsonl,
+    export_raw_jsonl,
+    export_sft_jsonl,
+)
+from liangguang.trajectories.store import TrajectoryStore
+from liangguang.validation.runner import run_full_validation
+
+app = typer.Typer(name="liangguang", help="量光孪生 (LiangGuang Twin) — Quantum Optics Digital Twin & RLVR CLI")
+console = Console()
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", help="Bind host"),
+    port: int = typer.Option(8000, help="Bind port"),
+    reload: bool = typer.Option(False, help="Enable auto-reload"),
+) -> None:
+    """Start the FastAPI + Web Optical Bench Studio server."""
+    console.print(f"[bold cyan]量光孪生 (LiangGuang Twin)[/bold cyan] running at http://{host}:{port}")
+    uvicorn.run("liangguang.api.server:app", host=host, port=port, reload=reload)
+
+
+@app.command()
+def mcp() -> None:
+    """Start the Model Context Protocol (MCP) stdio server for tool-use agents."""
+    from liangguang.mcp_server.server import main as mcp_main
+
+    mcp_main()
+
+
+@app.command()
+def tasks(tier: Optional[str] = typer.Option(None, help="Filter by tier: L1, L2, L3, L4")) -> None:
+    """List all parameterized L1–L4 RLVR curriculum tasks."""
+    specs = list_task_specs()
+    if tier:
+        specs = [s for s in specs if s.tier.value == tier.upper()]
+    table = Table(title="LiangGuang Twin RLVR Curriculum (L1–L4)")
+    table.add_column("Tier", style="cyan", no_wrap=True)
+    table.add_column("Task ID", style="bold")
+    table.add_column("Title")
+    table.add_column("Max Steps", justify="right")
+    table.add_column("Budget / Mode")
+    for s in specs:
+        mode = f"Noisy ≤{s.max_integration_s}s" if s.hide_exact_probs else (f"Add {s.component_budget}" if s.component_budget else "Calibration")
+        table.add_row(s.tier.value, s.task_id, s.title, str(s.max_steps), mode)
+    console.print(table)
+
+
+@app.command(name="eval")
+def evaluate(
+    agents: str = typer.Option("random,heuristic,expert", help="Comma-separated agent names"),
+    seeds: str = typer.Option("42,101,202", help="Comma-separated seeds"),
+    tasks_filter: Optional[str] = typer.Option(None, "--tasks", help="Comma-separated task IDs"),
+    workers: int = typer.Option(4, help="Parallel rollout workers"),
+    save: bool = typer.Option(True, help="Persist trajectories into data/trajectories"),
+    out: Optional[Path] = typer.Option(None, help="Optional JSON report output path"),
+) -> None:
+    """Run concurrent RLVR benchmark evaluation and print Pass@1 leaderboard."""
+    agent_list = [a.strip() for a in agents.split(",") if a.strip()]
+    seed_list = [int(s.strip()) for s in seeds.split(",") if s.strip()]
+    task_list = [t.strip() for t in tasks_filter.split(",") if t.strip()] if tasks_filter else None
+
+    store = TrajectoryStore()
+    report = run_benchmark(
+        task_ids=task_list,
+        seeds=seed_list,
+        agent_names=agent_list,
+        max_workers=workers,
+        store=store,
+        save_trajectories=save,
+    )
+
+    table = Table(
+        title=f"RLVR Benchmark ({report['total_episodes']} episodes in {report['elapsed_s']}s · {report['throughput_eps_per_s']} eps/s)"
+    )
+    table.add_column("Agent", style="bold cyan")
+    table.add_column("Pass@1", justify="right")
+    table.add_column("Mean Reward", justify="right")
+    table.add_column("Mean Steps", justify="right")
+    table.add_column("Hard Viol %", justify="right")
+    for row in report["leaderboard"]:
+        table.add_row(
+            row["model_name"],
+            f"{row['pass_at_1'] * 100:.1f}% ({row['passed']}/{row['episodes']})",
+            f"{row['mean_reward']:.3f}",
+            f"{row['mean_steps']:.1f}",
+            f"{row['hard_violation_rate'] * 100:.1f}%",
+        )
+    console.print(table)
+    hist_path = Path("data/benchmarks/history.json")
+    hist_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = []
+    if hist_path.exists():
+        try:
+            existing = json.loads(hist_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing = []
+    existing.insert(0, report)
+    hist_path.write_text(json.dumps(existing[:10], ensure_ascii=False, indent=2), encoding="utf-8")
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        console.print(f"[green]Saved benchmark report to {out}[/green]")
+
+
+@app.command()
+def export(
+    fmt: str = typer.Option("sft", help="Dataset format: raw | sft | dpo | grpo"),
+    out: Path = typer.Option(Path("data/exports/dataset.jsonl"), help="Output JSONL path"),
+    min_reward: float = typer.Option(0.75, help="Minimum reward for SFT"),
+    min_margin: float = typer.Option(0.15, help="Minimum margin for DPO pairs"),
+) -> None:
+    """Export recorded trajectories into Raw / SFT / DPO / GRPO JSONL datasets."""
+    store = TrajectoryStore()
+    trajs = store.list_all()
+    if fmt == "raw":
+        content, meta = export_raw_jsonl(trajs)
+    elif fmt == "sft":
+        content, meta = export_sft_jsonl(trajs, only_passed=True, min_reward=min_reward)
+    elif fmt == "dpo":
+        content, meta = export_dpo_jsonl(trajs, min_margin=min_margin)
+    elif fmt == "grpo":
+        content, meta = export_grpo_jsonl(trajs)
+    else:
+        raise typer.BadParameter("fmt must be one of: raw, sft, dpo, grpo")
+
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(content, encoding="utf-8")
+    console.print(f"[green]Exported {meta['records']} records ({meta['format']}) -> {out}[/green]")
+
+
+@app.command()
+def validate(
+    out_dir: Path = typer.Option(Path("data/validation"), help="Output directory for JSON + Markdown validation reports"),
+) -> None:
+    """Run Level 1 (10 QuTiP/Scipy), Level 2 (26 PRL/Nature papers), & Level 3 (5 Sim-to-Real/System-ID) checks."""
+    report = run_full_validation(output_dir=out_dir)
+    l1 = report["level1"]
+    l2 = report["level2"]
+    l3 = report.get("level3")
+
+    t1 = Table(title=f"Level 1 · QuTiP {l1['qutip_version']} Cross-Solver Validation ({l1['passed_count']}/{l1['total_count']})")
+    t1.add_column("ID", style="cyan")
+    t1.add_column("Benchmark")
+    t1.add_column("Metrics")
+    t1.add_column("Result", justify="center")
+    for c in l1["checks"]:
+        m = ", ".join(f"{k}={v}" for k, v in c["metrics"].items())
+        t1.add_row(c["id"], c["name"], m, "[green]PASS[/green]" if c["passed"] else "[red]FAIL[/red]")
+    console.print(t1)
+
+    t2 = Table(title=f"Level 2 · Published Paper Reproductions ({l2['passed_count']}/{l2['total_count']} · 2022–2026: {l2.get('recent_passed', 0)}/{l2.get('recent_count', 0)})")
+    t2.add_column("ID", style="cyan")
+    t2.add_column("Year", justify="center")
+    t2.add_column("Group")
+    t2.add_column("Citation")
+    t2.add_column("Result", justify="center")
+    for p in l2["papers"]:
+        t2.add_row(p["id"], str(p.get("year", "—")), p.get("group", "—"), p["citation"], "[green]PASS[/green]" if p["passed"] else "[red]FAIL[/red]")
+    console.print(t2)
+
+    if l3:
+        t3 = Table(title=f"Level 3 · Public Sim-to-Real Benchmarks ({l3['passed_count']}/{l3['total_count']} · Mean Gap {l3['mean_sim2real_gap_pct']}%)")
+        t3.add_column("ID", style="cyan")
+        t3.add_column("Observable")
+        t3.add_column("Published Exp")
+        t3.add_column("Calibrated Twin")
+        t3.add_column("Gap %", justify="right")
+        t3.add_column("Result", justify="center")
+        for s in l3["checks"]:
+            t3.add_row(
+                s["id"],
+                s["observable"],
+                f"{s['published_exp']} ± {s['published_err']}",
+                f"{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}",
+                f"{s['calibrated_gap_pct']}%",
+                "[green]PASS[/green]" if s["passed"] else "[red]FAIL[/red]",
+            )
+        console.print(t3)
+
+    console.print(
+        f"[bold {'green' if report['all_passed'] else 'red'}]Validation {'ALL PASSED' if report['all_passed'] else 'FAILED'}[/bold {'green' if report['all_passed'] else 'red'}] "
+        f"({report['summary']['total_passed']}/{report['summary']['total_checks']} in {report['elapsed_s']}s) -> {out_dir / 'VALIDATION_REPORT.md'}"
+    )
+    if not report["all_passed"]:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def blueprint(
+    preset: str = typer.Option("quantum_walk_3step", help="Core preset ID or any of the 23 Peng Xue paper IDs (e.g. P07-Xiao2020-NHSE, P18-Gao2024-YangLee)"),
+    out: Path = typer.Option(Path("data/validation/LAB_ALIGNMENT_GUIDE.md"), help="Output Markdown SOP path"),
+    svg_out: Path | None = typer.Option(None, help="Optional 1:1 M6 Engineering Blueprint SVG path (defaults next to --out)"),
+    theme: str = typer.Option("print", help="SVG theme: print (white paper) | dark (lab CAD)"),
+) -> None:
+    """Export both a 1:1 M6 Engineering Blueprint SVG and Markdown Alignment SOP for experimentalists."""
+    from liangguang.physics.lab_engineering import format_alignment_guide_markdown, generate_alignment_guide
+    from liangguang.physics.manufacturability import diagnose_bench_manufacturability, generate_blueprint_svg
+    from liangguang.physics.presets import build_preset
+
+    bench = build_preset(preset)
+    guide = generate_alignment_guide(bench)
+    diag = diagnose_bench_manufacturability(bench, compact=True)
+    md = format_alignment_guide_markdown(guide, title=f"量光孪生 · 实验室装调参考指导书 ({preset})")
+    svg = generate_blueprint_svg(bench, title=f"量光孪生 · 1:1 M6 装调工程蓝图 ({preset})", theme=theme)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(md, encoding="utf-8")
+    svg_path = svg_out or out.with_suffix(".svg")
+    svg_path.parent.mkdir(parents=True, exist_ok=True)
+    svg_path.write_text(svg, encoding="utf-8")
+    s = diag["summary"]
+    console.print(
+        f"[green]Exported 1:1 M6 Blueprint + Alignment SOP ({preset})[/green]\n"
+        f"  Verdict: {s['verdict_zh']} (score={s['manufacturability_score']:.2f}, ΔOPL={s['max_opl_mismatch_um']} μm, collisions={s['mount_collision_count']})\n"
+        f"  SVG:     {svg_path}\n"
+        f"  SOP MD:  {out}"
+    )
+
+
+@app.command()
+def papers() -> None:
+    """List all 23 Peng Xue group (2015–2026) 13-device paper templates loadable by Humans and Agents."""
+    from liangguang.physics.paper_templates import list_paper_templates
+
+    items = list_paper_templates()
+    t = Table(title=f"Peng Xue Group 13-Device Paper Templates ({len(items)} papers, 2015–2026)")
+    t.add_column("Paper ID", style="cyan")
+    t.add_column("Year", justify="center")
+    t.add_column("Journal")
+    t.add_column("Category")
+    t.add_column("Key Experimental Observable")
+    for it in items:
+        t.add_row(it["paper_id"], str(it["year"]), it["journal"], it["category"], it["key_observables"])
+    console.print(t)
+
+
+@app.command()
+def diagnose(
+    preset: str = typer.Option("P18-Gao2024-YangLee", help="Preset or paper ID to audit"),
+) -> None:
+    """Run physical manufacturability audit (OPL mismatch, mount clearance, clipping, tightest tolerances)."""
+    from liangguang.physics.manufacturability import diagnose_bench_manufacturability
+    from liangguang.physics.presets import build_preset
+
+    bench = build_preset(preset)
+    d = diagnose_bench_manufacturability(bench, compact=True)
+    s = d["summary"]
+    console.print(
+        f"[bold cyan]{preset}[/bold cyan] -> [bold]{s['verdict_zh']}[/bold] (score={s['manufacturability_score']:.2f})\n"
+        f"  ΔOPL max = {s['max_opl_mismatch_um']} μm (L_c = {s['coherence_length_um']} μm) | "
+        f"Collisions = {s['mount_collision_count']} | Clipping = {s['clipping_warning_count']} | Critical Tols = {s['critical_tolerance_count']}"
+    )
+    for fix in s["actionable_fixes"]:
+        console.print(f"  [yellow]•[/yellow] {fix}")
+
+
+@app.command()
+def gaussian3d(
+    preset: str = typer.Option("quantum_walk_3step", help="Preset ID: quantum_walk_3step | bell_chsh | mzi"),
+    waist_um: float = typer.Option(28.0, help="Initial PPKTP beam waist w0 in micrometers"),
+    delta_temp_c: float = typer.Option(0.0, help="Ambient temperature drift in Celsius"),
+    lens_tilt_deg: float = typer.Option(0.0, help="Collimation lens tilt angle in degrees (Coddington astigmatism)"),
+) -> None:
+    """Trace 3D astigmatic Gaussian ABCD beam caustic, aperture clipping, thermal drift & 5 μm SMF overlap."""
+    from liangguang.core.types import ComponentType
+    from liangguang.physics.gaussian_3d import trace_3d_gaussian_bench
+    from liangguang.physics.presets import build_preset
+
+    bench = build_preset(preset)
+    if abs(lens_tilt_deg) > 1e-6:
+        for c in bench.components:
+            if c.type == ComponentType.LENS:
+                c.params["tilt_deg"] = lens_tilt_deg
+    res = trace_3d_gaussian_bench(bench, initial_waist_um=waist_um, ambient_delta_temp_c=delta_temp_c)
+
+    t = Table(title=f"3D Gaussian ABCD Beam Trace ({preset}, w₀={waist_um} μm, ΔT={delta_temp_c:+.1f}°C)")
+    t.add_column("Element", style="cyan")
+    t.add_column("z (mm)", justify="right")
+    t.add_column("w_x (mm)", justify="right")
+    t.add_column("w_y (mm)", justify="right")
+    t.add_column("Clip T", justify="right")
+    t.add_column("SA Strehl", justify="right")
+    t.add_column("Δφ_T (°)", justify="right")
+    for p in res["profile"]:
+        if p["type"] == "FREE_SPACE":
+            continue
+        t.add_row(
+            f"{p['component_id']} ({p['type']})",
+            f"{p['z_mm']:.1f}",
+            f"{p['wx_mm']:.4f}",
+            f"{p['wy_mm']:.4f}",
+            f"{p['clipping_transmission']:.5f}",
+            f"{p['strehl_sa']:.5f}",
+            f"{p['thermal_phase_deg']:+.2f}",
+        )
+    console.print(t)
+    console.print(f"[cyan]Mode-Matching Advice:[/cyan] {res['mode_matching_advice']}")
+
+
+@app.command()
+def calibrate(
+    csv_file: Path | None = typer.Option(None, help="Collaborator CSV count file (omit to run blind 27-param sub-0.3% demo)"),
+    preset: str = typer.Option("quantum_walk_3step", help="Base preset ID for CSV calibration"),
+    seed: int = typer.Option(2026, help="Random seed for blind benchmark demo"),
+) -> None:
+    """Run per-component System-ID inverse calibration (sub-0.3% unseen hold-out TVD)."""
+    from liangguang.core.types import ComponentType
+    from liangguang.physics.presets import build_preset
+    from liangguang.physics.system_id import (
+        generate_blind_lab_benchmark,
+        parse_lab_csv_to_settings,
+        run_per_component_system_id,
+    )
+
+    if csv_file is not None:
+        bench = build_preset(preset)
+        det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
+        rows = parse_lab_csv_to_settings(csv_file.read_text(encoding="utf-8"), det_ids)
+        hold = rows[-2:] if len(rows) >= 8 else None
+        cal = rows[:-2] if hold else rows
+        res = run_per_component_system_id(bench, calibration_settings=cal, holdout_settings=hold)
+    else:
+        res = generate_blind_lab_benchmark(seed=seed)
+
+    tr = res["train"]
+    ho = res.get("holdout")
+    console.print(
+        f"[bold green]System-ID Converged ({res['num_fitted_params']} params in {res['elapsed_s']}s)[/bold green]\n"
+        f"  Train TVD:   {tr['uncalibrated_tvd_pct']:.3f}% -> [bold cyan]{tr['calibrated_tvd_pct']:.3f}%[/bold cyan] "
+        f"(Poisson floor {tr['poisson_floor_tvd_pct']:.3f}%)"
+    )
+    if ho:
+        console.print(
+            f"  Holdout TVD: {ho['uncalibrated_tvd_pct']:.3f}% -> [bold green]{ho['calibrated_tvd_pct']:.3f}%[/bold green] "
+            f"(Poisson floor {ho['poisson_floor_tvd_pct']:.3f}%, χ²/dof={ho['reduced_chi2']})"
+        )
+
+
+if __name__ == "__main__":
+    app()

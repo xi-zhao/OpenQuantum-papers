@@ -1,0 +1,138 @@
+"""Unified Level 1 + Level 2 (22 Papers) + Level 3 (Public Sim-to-Real) Validation Runner."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from liangguang.validation.level1_cross_solver import run_level1_validation
+from liangguang.validation.level2_papers import run_level2_validation
+from liangguang.validation.level3_sim2real import run_level3_sim2real_validation
+
+
+def generate_markdown_report(report: dict[str, Any]) -> str:
+    l1 = report["level1"]
+    l2 = report["level2"]
+    l3 = report.get("level3")
+    lines: list[str] = [
+        "# 量光孪生 (LiangGuang Twin) · 物理正确性验证报告 (Level 1 + Level 2 + Level 3)",
+        "",
+        f"- **生成时间**：`{report['generated_at']}`",
+        f"- **独立交叉求解器**：`QuTiP {l1['qutip_version']}` + 解析闭式公式 + 蒙特卡洛统计检验 + 真实光学台硬件容差包络",
+        f"- **总体结论**：**{'全部通过 (ALL PASSED)' if report['all_passed'] else '存在未通过项'}** "
+        f"（Level 1: `{l1['passed_count']}/{l1['total_count']}` · "
+        f"Level 2: `{l2['passed_count']}/{l2['total_count']}` (近五年 2022–2026: `{l2.get('recent_passed', 0)}/{l2.get('recent_count', 0)}`) · "
+        + (f"Level 3 Sim-to-Real: `{l3['passed_count']}/{l3['total_count']}` (平均误差 `{l3['mean_sim2real_gap_pct']}%`) · " if l3 else "")
+        + f"总耗时 `{report['elapsed_s']}s`）",
+        "",
+        "---",
+        "",
+        "## Level 1 · 独立物理求解器交叉验证（QuTiP 5.x + 解析真值 + 统计审计）",
+        "",
+        "| 编号 | 验证项目 | 独立参考基准 | 关键量化指标 | 验收标准 | 结论 |",
+        "|---|---|---|---|---|---|",
+    ]
+    for c in l1["checks"]:
+        m_str = ", ".join(f"`{k}={v}`" for k, v in c["metrics"].items())
+        status = "**PASS**" if c["passed"] else "**FAIL**"
+        lines.append(f"| `{c['id']}` | {c['name']} | {c['reference']} | {m_str} | {c['threshold']} | {status} |")
+
+    by_group = l2.get("by_group", {})
+    group_summary = " · ".join(f"{g}: `{v['passed']}/{v['total']}`" for g, v in by_group.items())
+    lines.extend(
+        [
+            "",
+            "---",
+            "",
+            f"## Level 2 · {l2.get('title', '顶刊自由空间量子光学实验论文复现')}",
+            "",
+            f"- **分组通过率**：{group_summary}" if group_summary else "",
+            f"- **近五年 (2022–2026) 前沿实验**：`{l2.get('recent_passed', 0)}/{l2.get('recent_count', 0)}`",
+            "",
+            "| 编号 | 年份 | 课题组 / 分类 | 论文出处 | 复现物理现象 | 核心量化结果 | 结论 |",
+            "|---|---|---|---|---|---|---|",
+        ]
+    )
+    for p in l2["papers"]:
+        m_str = ", ".join(f"`{k}={v}`" for k, v in p["metrics"].items())
+        status = "**PASS**" if p["passed"] else "**FAIL**"
+        grp = p.get("group", "—")
+        yr = p.get("year", "—")
+        lines.append(f"| `{p['id']}` | `{yr}` | {grp} | {p['citation']} | {p['title']} | {m_str} | {status} |")
+
+    if l3:
+        lines.extend(
+            [
+                "",
+                "---",
+                "",
+                f"## Level 3 · {l3['title']}",
+                "",
+                f"- **平均 Sim-to-Real 误差**：`{l3['mean_sim2real_gap_pct']}%`（基于顶刊公开实测数据与误差棒，不含未公开原始实验日志；已内置合作实验室 System-ID 标定接口 `/api/validation/calibrate`）",
+                "",
+                "| 编号 | 论文出处 | 观测量 | 公开实测 (±σ) | 理想孪生 | 硬件容差标定孪生 | Sim-to-Real 残差 | 结论 |",
+                "|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for s in l3["checks"]:
+            status = "**PASS**" if s["passed"] else "**FAIL**"
+            lines.append(
+                f"| `{s['id']}` | {s['citation']} | {s['observable']} | `{s['published_exp']} ± {s['published_err']}` "
+                f"| `{s['ideal_twin']}` | `{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}` "
+                f"| `{s['calibrated_gap_pct']}%` | {status} |"
+            )
+
+    lines.extend(["", "### Level 2 论文复现细项说明", ""])
+    for p in l2["papers"]:
+        lines.append(f"#### {p['id']} ({p.get('year', '')}) · {p['title']}")
+        lines.append(f"- **分类**：`{p.get('group', '—')}` · `{p.get('era', '—')}`")
+        doi_part = f" · DOI: `{p['doi']}`" if p.get("doi") else ""
+        arx_part = f" · arXiv: `https://arxiv.org/abs/{p['arxiv']}`" if p.get("arxiv") else ""
+        lines.append(f"- **文献**：{p['citation']}{doi_part}{arx_part}")
+        lines.append(f"- **实验台实装器件**：`{', '.join(p['devices_used'])}`")
+        lines.append(f"- **验收标准**：{p['threshold']}")
+        lines.append(f"- **实测指标**：`{json.dumps(p['metrics'], ensure_ascii=False)}`")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+def run_full_validation(output_dir: str | Path | None = "data/validation") -> dict[str, Any]:
+    """Run complete Level 1 + Level 2 (22 papers) + Level 3 (Sim-to-Real) verification suite."""
+    t0 = time.perf_counter()
+    l1 = run_level1_validation()
+    l2 = run_level2_validation()
+    l3 = run_level3_sim2real_validation()
+    elapsed = round(time.perf_counter() - t0, 3)
+
+    report: dict[str, Any] = {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_s": elapsed,
+        "all_passed": bool(l1["all_passed"] and l2["all_passed"] and l3["all_passed"]),
+        "summary": {
+            "level1_passed": l1["passed_count"],
+            "level1_total": l1["total_count"],
+            "level2_passed": l2["passed_count"],
+            "level2_total": l2["total_count"],
+            "level2_recent_passed": l2.get("recent_passed", 0),
+            "level2_recent_total": l2.get("recent_count", 0),
+            "level3_passed": l3["passed_count"],
+            "level3_total": l3["total_count"],
+            "total_passed": l1["passed_count"] + l2["passed_count"] + l3["passed_count"],
+            "total_checks": l1["total_count"] + l2["total_count"] + l3["total_count"],
+        },
+        "level1": l1,
+        "level2": l2,
+        "level3": l3,
+    }
+
+    if output_dir is not None:
+        out = Path(output_dir)
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        (out / "VALIDATION_REPORT.md").write_text(generate_markdown_report(report), encoding="utf-8")
+
+    return report

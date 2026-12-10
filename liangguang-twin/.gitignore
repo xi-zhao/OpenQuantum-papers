@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+frontend/node_modules/
+frontend/dist/
+*.egg-info/
+data/trajectories/*.json
+data/exports/*.jsonl
+data/benchmarks/*.json

@@ -1,0 +1,999 @@
+"""Production FastAPI Server powering both the Web Optical Bench GUI and remote RLVR APIs."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from liangguang.agents.baselines import create_agent
+from liangguang.agents.benchmark import run_benchmark
+from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.types import Action, ActionType, BenchState, ComponentType
+from liangguang.env.environment import LiangGuangEnv
+from liangguang.physics.experiment_design import (
+    inverse_design_bench,
+    list_sweepable_parameters,
+    run_2d_parameter_sweep,
+)
+from liangguang.physics.gaussian_3d import trace_3d_gaussian_bench
+from liangguang.physics.lab_engineering import (
+    LAB_HARDWARE_PROFILES,
+    apply_lab_hardware_profile,
+    format_alignment_guide_markdown,
+    generate_alignment_guide,
+)
+from liangguang.physics.manufacturability import (
+    diagnose_bench_manufacturability,
+    generate_blueprint_svg,
+)
+from liangguang.physics.paper_templates import list_paper_templates
+from liangguang.physics.multiphoton_hom import (
+    boson_sampling_distribution,
+    fourier_unitary,
+    haar_random_unitary,
+    simulate_hom_jsa,
+)
+from liangguang.physics.oam import (
+    simulate_oam_cglmp_entanglement,
+    simulate_oam_qplate_walk,
+)
+from liangguang.physics.presets import PRESETS, build_preset
+from liangguang.physics.quantum_switch import (
+    simulate_causal_bell_switch,
+    simulate_contextuality_nonlocality_tradeoff,
+    simulate_photonic_quantum_switch_battery,
+)
+from liangguang.physics.system_id import (
+    generate_blind_lab_benchmark,
+    parse_lab_csv_to_settings,
+    run_per_component_system_id,
+)
+from liangguang.tasks.curriculum import list_task_specs
+from liangguang.trajectories.exporter import (
+    export_dpo_jsonl,
+    export_grpo_jsonl,
+    export_raw_jsonl,
+    export_sft_jsonl,
+)
+from liangguang.trajectories.store import TrajectoryStore
+from liangguang.trajectories.workspace_store import SharedWorkspaceStore
+from liangguang.validation.level3_sim2real import calibrate_from_lab_distribution
+from liangguang.validation.runner import generate_markdown_report, run_full_validation
+
+
+class CreateSessionRequest(BaseModel):
+    task_id: str | None = None
+    preset_id: str | None = "quantum_walk_3step"
+    seed: int = 42
+    actor_type: str = "human"
+    model_name: str = "human-physicist"
+
+
+class StepRequest(BaseModel):
+    action_type: ActionType
+    params: dict[str, Any] = Field(default_factory=dict)
+    thought: str = ""
+
+
+class ImportBenchRequest(BaseModel):
+    bench: BenchState
+
+
+class BenchmarkRequest(BaseModel):
+    task_ids: list[str] | None = None
+    seeds: list[int] = Field(default_factory=lambda: [42, 101])
+    agent_names: list[str] = Field(default_factory=lambda: ["random", "heuristic", "expert"])
+    max_workers: int = 4
+    save_trajectories: bool = True
+
+
+class AutoSolveRequest(BaseModel):
+    agent_name: str = "expert"
+
+
+class ApplyHardwareProfileRequest(BaseModel):
+    profile_id: str = "xue_csrc_bd"
+    seed: int = 42
+
+
+class CalibrateLabRequest(BaseModel):
+    bench: BenchState
+    measured_probs: dict[str, float]
+
+
+class Gaussian3DRequest(BaseModel):
+    preset_id: str | None = "quantum_walk_3step"
+    bench: BenchState | None = None
+    initial_waist_um: float = 28.0
+    ambient_delta_temp_c: float = 0.0
+    lens_tilt_deg: float = 0.0
+    fc_offset_um: float = 0.0
+    coupler_f_mm: float | None = None
+    thorlabs_lens_part: str | None = None
+
+
+class HomRequest(BaseModel):
+    crystal_length_mm: float = 15.0
+    pump_fwhm_nm: float = 0.8
+    filter_s_fwhm_nm: float = 3.0
+    filter_i_fwhm_nm: float = 3.0
+    filter_detune_nm: float = 0.0
+    bs_reflectivity: float = 0.5
+    pol_angle_diff_deg: float = 0.0
+    temporal_compensation: bool = True
+    delay_range_fs: float = 1200.0
+    n_delay_points: int = 81
+
+
+class BosonSamplingRequest(BaseModel):
+    network: str = "haar_5_3ph"  # fourier_3 | fourier_4 | haar_4_3ph | haar_5_3ph | haar_6_3ph | haar_7_5ph | haar_8_6ph
+    indistinguishability: float = 1.0
+    g2: float = 0.0
+    seed: int = 2013
+    only_collision_free: bool = False
+
+
+class OamWalkRequest(BaseModel):
+    steps: int = 6
+    q: float = 0.5
+    delta_deg: float = 180.0
+    coin_qwp_deg: float = 0.0
+    coin_hwp_deg: float = 0.0
+    init_pol: str = "H"
+    init_l: int = 0
+    prop_z_mm: float = 0.0
+
+
+class OamCglmpRequest(BaseModel):
+    dim: int = 3
+    spiral_bandwidth_sigma: float = 2.6
+    visibility: float = 0.985
+    optimize_procrustean: bool = False
+    prop_z_mm: float = 0.0
+
+
+class BlindCalibrationRequest(BaseModel):
+    seed: int = 2026
+
+
+class QuantumSwitchBatteryRequest(BaseModel):
+    depol_p: float = 0.75
+    switch_visibility: float = 0.99
+
+
+class CausalBellRequest(BaseModel):
+    visibility: float = 0.985
+
+
+class ContextualityTradeoffRequest(BaseModel):
+    theta_deg: float = 45.0
+    visibility: float = 0.99
+
+
+class Sweep2DRequest(BaseModel):
+    comp_x_id: str
+    param_x: str
+    comp_y_id: str
+    param_y: str
+    x_min: float | None = None
+    x_max: float | None = None
+    y_min: float | None = None
+    y_max: float | None = None
+    grid_size: int = 11
+    metric: str = "contrast_top2"
+
+
+class InverseDesignRequest(BaseModel):
+    goal_type: str = "apd_distribution"  # single_qubit_state | apd_distribution | max_contrast
+    target_distribution: list[float] | None = None
+    target_state: str | None = None
+    target_bloch: list[float] | None = None
+    robust_sigma_deg: float = 0.35
+    apply: bool = False
+
+
+class SaveWorkspaceDesignRequest(BaseModel):
+    session_id: str | None = None
+    bench: BenchState | None = None
+    name: str
+    description: str = ""
+    created_by: str = "human"
+    model_name: str = "human-physicist"
+    source_paper_id: str | None = None
+    tags: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class SystemIdCalibrationRequest(BaseModel):
+    preset_id: str = "quantum_walk_3step"
+    bench: BenchState | None = None
+    csv_text: str | None = None
+    calibration_settings: list[dict[str, Any]] | None = None
+    holdout_settings: list[dict[str, Any]] | None = None
+    fit_retardance: bool = True
+    fit_bd_phase: bool = True
+    fit_bd_trans: bool = True
+    fit_apd_eff: bool = True
+    fixed_params: list[str] | None = None
+    constraints: dict[str, str] | None = None
+    reg_weight: float = 0.35
+    max_nfev: int = 35
+
+
+def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: str | Path | None = None) -> FastAPI:
+    app = FastAPI(
+        title="量光孪生 · LiangGuang Twin RLVR API",
+        version="1.0.0",
+        description="Free-space Quantum Optics Digital Twin, Deterministic RLVR Verifier, and Trajectory Pipeline",
+    )
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    store = TrajectoryStore(trajectory_dir)
+    workspaces = SharedWorkspaceStore(Path(trajectory_dir).parent / "workspaces")
+    sessions: dict[str, LiangGuangEnv] = {}
+    bench_history_file = Path(trajectory_dir).parent / "benchmarks" / "history.json"
+    benchmark_history: list[dict[str, Any]] = []
+    if bench_history_file.exists():
+        try:
+            import json as _json
+
+            benchmark_history = _json.loads(bench_history_file.read_text(encoding="utf-8"))
+        except Exception:
+            benchmark_history = []
+
+    def get_env(session_id: str) -> LiangGuangEnv:
+        env = sessions.get(session_id)
+        if env is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found.")
+        return env
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": "1.0.0",
+            "active_sessions": len(sessions),
+            "equipment_count": len(COMPONENT_CATALOG),
+            "tasks_count": len(list_task_specs()),
+            "trajectory_stats": store.stats(),
+        }
+
+    @app.get("/api/catalog")
+    def get_catalog() -> list[dict[str, Any]]:
+        return [meta.model_dump() for meta in COMPONENT_CATALOG.values()]
+
+    @app.get("/api/presets")
+    def get_presets() -> list[dict[str, Any]]:
+        return [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "name_en": p["name_en"],
+                "description": p["description"],
+                "group": "core",
+            }
+            for p in PRESETS.values()
+        ]
+
+    @app.get("/api/paper-templates")
+    def get_paper_templates() -> list[dict[str, Any]]:
+        return list_paper_templates()
+
+    @app.get("/api/tasks")
+    def get_tasks(seed: int = 42, tier: str | None = None) -> list[dict[str, Any]]:
+        specs = list_task_specs(seed=seed)
+        if tier:
+            specs = [s for s in specs if s.tier.value == tier.upper()]
+        return [s.model_dump() for s in specs]
+
+    @app.post("/api/sessions")
+    def create_session(req: CreateSessionRequest) -> dict[str, Any]:
+        try:
+            env = LiangGuangEnv()
+            obs = env.reset(
+                task_id=req.task_id,
+                preset_id=req.preset_id,
+                seed=req.seed,
+                actor_type=req.actor_type,
+                model_name=req.model_name,
+            )
+            sessions[obs.episode_id] = env
+            v = env.verify() if not env._is_sandbox() else env.verify()
+            return {
+                "session_id": obs.episode_id,
+                "observation": obs.model_dump(),
+                "verification": v.model_dump(),
+                "simulation_meta": {
+                    "spdc_mode": env.last_sim.spdc_mode,
+                    "total_detected_prob": env.last_sim.total_detected_prob,
+                    "energy_conserved": env.last_sim.energy_conserved,
+                    "concurrence": env.last_sim.concurrence,
+                    "chsh_exact": env.last_sim.chsh_exact,
+                    "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
+                    "purity": env.last_sim.purity,
+                },
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.get("/api/sessions/{session_id}")
+    def get_session(session_id: str) -> dict[str, Any]:
+        env = get_env(session_id)
+        obs = env.observe()
+        return {
+            "session_id": session_id,
+            "observation": obs.model_dump(),
+            "verification": env.last_verification.model_dump() if env.last_verification else None,
+            "steps_recorded": len(env.trajectory_steps),
+        }
+
+    @app.post("/api/sessions/{session_id}/step")
+    def step_session(session_id: str, req: StepRequest) -> dict[str, Any]:
+        env = get_env(session_id)
+        act = Action(action_type=req.action_type, params=req.params, thought=req.thought)
+        obs, reward, terminated, truncated, info = env.step(act)
+
+        # Auto-save trajectory when an RLVR episode finishes
+        saved_path = None
+        if (terminated or truncated) and not env._is_sandbox():
+            traj = env.get_trajectory()
+            saved_path = str(store.save(traj))
+
+        # Live preview verification for non-hidden tasks so the UI verifier gauge updates live
+        live_v = env.last_verification
+        if live_v is None and env.task is not None and not env.task.spec.hide_exact_probs:
+            live_v = env.verify()
+
+        return {
+            "session_id": session_id,
+            "observation": obs.model_dump(),
+            "reward": reward,
+            "terminated": terminated,
+            "truncated": truncated,
+            "info": info,
+            "verification": live_v.model_dump() if live_v else None,
+            "trajectory_saved": saved_path is not None,
+            "steps_recorded": len(env.trajectory_steps),
+            "simulation_meta": {
+                "spdc_mode": env.last_sim.spdc_mode,
+                "total_detected_prob": env.last_sim.total_detected_prob,
+                "energy_conserved": env.last_sim.energy_conserved,
+                "concurrence": env.last_sim.concurrence,
+                "chsh_exact": env.last_sim.chsh_exact,
+                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
+                "purity": env.last_sim.purity,
+            },
+        }
+
+    @app.post("/api/sessions/{session_id}/verify")
+    def verify_session(session_id: str) -> dict[str, Any]:
+        env = get_env(session_id)
+        report = env.verify()
+        return report.model_dump()
+
+    @app.post("/api/sessions/{session_id}/save-trajectory")
+    def save_session_trajectory(session_id: str) -> dict[str, Any]:
+        env = get_env(session_id)
+        if env.last_verification is None:
+            env.verify()
+        traj = env.get_trajectory()
+        path = store.save(traj)
+        return {"saved": True, "episode_id": traj.episode_id, "path": str(path), "steps": traj.total_steps}
+
+    @app.post("/api/sessions/{session_id}/import-bench")
+    def import_bench(session_id: str, req: ImportBenchRequest) -> dict[str, Any]:
+        env = get_env(session_id)
+        if not env._is_sandbox():
+            raise HTTPException(status_code=403, detail="Import bench JSON is only permitted in Sandbox mode.")
+        env.bench = req.bench.model_copy(deep=True)
+        env.last_sim = env.engine.simulate(env.bench, seed=env.seed)
+        obs = env.observe()
+        return {"session_id": session_id, "observation": obs.model_dump(), "verification": env.verify().model_dump()}
+
+    @app.get("/api/sessions/{session_id}/alignment-guide")
+    def session_alignment_guide(session_id: str) -> dict[str, Any]:
+        """Generate real optical-table M6 blueprint, coherence budget & alignment tolerance table."""
+        env = get_env(session_id)
+        # Always compute alignment guidance on sanitized bench so challenge hidden faults aren't leaked
+        return generate_alignment_guide(env.bench.sanitized(), engine=env.engine)
+
+    @app.get("/api/sessions/{session_id}/gaussian-3d")
+    def session_gaussian_3d(
+        session_id: str,
+        initial_waist_um: float = 28.0,
+        ambient_delta_temp_c: float = 0.0,
+        lens_tilt_deg: float = 0.0,
+        fc_offset_um: float = 0.0,
+        coupler_f_mm: float | None = None,
+        thorlabs_lens_part: str | None = None,
+    ) -> dict[str, Any]:
+        """Trace the active bench in full 3D astigmatic Gaussian ABCD space (raytracing Thorlabs lenses + 5 um SMF)."""
+        env = get_env(session_id)
+        bench = env.bench.sanitized()
+        for comp in bench.components:
+            if comp.type == ComponentType.LENS and abs(lens_tilt_deg) > 1e-6:
+                comp.params["tilt_deg"] = float(lens_tilt_deg)
+            if comp.type == ComponentType.FC:
+                if abs(fc_offset_um) > 1e-6:
+                    comp.params["align_x_um"] = float(fc_offset_um)
+                if coupler_f_mm is not None:
+                    comp.params["collimator_f_mm"] = float(coupler_f_mm)
+        return trace_3d_gaussian_bench(
+            bench,
+            initial_waist_um=initial_waist_um,
+            ambient_delta_temp_c=ambient_delta_temp_c,
+            thorlabs_lens_part=thorlabs_lens_part,
+        )
+
+    @app.get("/api/sessions/{session_id}/alignment-guide.md")
+    def session_alignment_guide_md(session_id: str):
+        env = get_env(session_id)
+        guide = generate_alignment_guide(env.bench.sanitized(), engine=env.engine)
+        md = format_alignment_guide_markdown(guide)
+        return PlainTextResponse(
+            md,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="LiangGuang_Lab_Alignment_Guide.md"'},
+        )
+
+    @app.get("/api/sessions/{session_id}/manufacturability")
+    def session_manufacturability(session_id: str, compact: bool = False) -> dict[str, Any]:
+        """Full physical manufacturability diagnostics (OPL, collisions, tolerances, 3D clipping, 5-stage build plan)."""
+        env = get_env(session_id)
+        clean_bench = env.bench.sanitized()
+        diag = diagnose_bench_manufacturability(clean_bench, engine=env.engine, compact=compact)
+        if not compact:
+            diag["sweepable_parameters"] = list_sweepable_parameters(clean_bench)
+        return diag
+
+    @app.get("/api/sessions/{session_id}/blueprint.svg")
+    def session_blueprint_svg(
+        session_id: str,
+        theme: str = "print",
+        title: str = "量光孪生 · 1:1 M6 光学平台装调工程蓝图",
+    ):
+        env = get_env(session_id)
+        svg = generate_blueprint_svg(env.bench.sanitized(), title=title, theme=theme, engine=env.engine)
+        fname = f"LiangGuang_M6_Blueprint_{theme}.svg"
+        return Response(
+            content=svg,
+            media_type="image/svg+xml; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+        )
+
+    @app.post("/api/sessions/{session_id}/sweep-2d")
+    def session_sweep_2d(session_id: str, req: Sweep2DRequest) -> dict[str, Any]:
+        env = get_env(session_id)
+        try:
+            xr = (req.x_min, req.x_max) if (req.x_min is not None and req.x_max is not None) else None
+            yr = (req.y_min, req.y_max) if (req.y_min is not None and req.y_max is not None) else None
+            return run_2d_parameter_sweep(
+                env.bench.sanitized(),
+                comp_x_id=req.comp_x_id,
+                param_x=req.param_x,
+                comp_y_id=req.comp_y_id,
+                param_y=req.param_y,
+                x_range=xr,
+                y_range=yr,
+                grid_size=req.grid_size,
+                metric=req.metric,
+                engine=env.engine,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/sessions/{session_id}/inverse-design")
+    def session_inverse_design(session_id: str, req: InverseDesignRequest) -> dict[str, Any]:
+        env = get_env(session_id)
+        try:
+            res = inverse_design_bench(
+                env.bench.sanitized(),
+                goal_type=req.goal_type,
+                target_distribution=req.target_distribution,
+                target_state=req.target_state,
+                target_bloch=req.target_bloch,
+                robust_sigma_deg=req.robust_sigma_deg,
+                engine=env.engine,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        applied = False
+        if req.apply and env._is_sandbox():
+            env.bench = BenchState.model_validate(res["optimized_bench"])
+            env.last_sim = env.engine.simulate(env.bench, seed=env.seed)
+            applied = True
+        return {
+            **res,
+            "applied": applied,
+            "observation": env.observe().model_dump() if applied else None,
+            "verification": env.verify().model_dump() if applied else None,
+        }
+
+    @app.get("/api/workspaces")
+    def list_workspaces(created_by: str | None = None) -> list[dict[str, Any]]:
+        return workspaces.list_summaries(created_by=created_by)
+
+    @app.post("/api/workspaces")
+    def save_workspace_design(req: SaveWorkspaceDesignRequest) -> dict[str, Any]:
+        if req.session_id:
+            env = get_env(req.session_id)
+            bench = env.bench.sanitized()
+            eng = env.engine
+        elif req.bench is not None:
+            bench = req.bench.sanitized()
+            eng = LiangGuangEnv().engine
+        else:
+            raise HTTPException(status_code=400, detail="Either session_id or bench is required.")
+        diag = diagnose_bench_manufacturability(bench, engine=eng, compact=True)
+        sim = eng.simulate(bench, seed=42, deterministic_counts=True)
+        item = workspaces.create(
+            name=req.name,
+            bench=bench,
+            description=req.description,
+            created_by=req.created_by,
+            model_name=req.model_name,
+            source_paper_id=req.source_paper_id,
+            tags=req.tags,
+            manufacturability_summary=diag["summary"],
+            simulation_summary={
+                "global_visibility": round(sim.global_visibility, 4),
+                "total_detected_prob": round(sim.total_detected_prob, 4),
+                "chsh_exact": round(sim.chsh_exact, 4),
+                "num_apds": len(sim.apds),
+            },
+            notes=req.notes,
+        )
+        return item.model_dump()
+
+    @app.post("/api/sessions/{session_id}/load-workspace/{design_id}")
+    def load_workspace_into_session(session_id: str, design_id: str) -> dict[str, Any]:
+        env = get_env(session_id)
+        if not env._is_sandbox():
+            raise HTTPException(status_code=403, detail="Loading shared designs is only permitted in Sandbox mode.")
+        try:
+            item = workspaces.load(design_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        env.bench = item.bench.model_copy(deep=True)
+        env.last_sim = env.engine.simulate(env.bench, seed=env.seed)
+        obs = env.observe()
+        return {
+            "session_id": session_id,
+            "design": item.model_dump(),
+            "observation": obs.model_dump(),
+            "verification": env.verify().model_dump(),
+            "simulation_meta": {
+                "spdc_mode": env.last_sim.spdc_mode,
+                "total_detected_prob": env.last_sim.total_detected_prob,
+                "energy_conserved": env.last_sim.energy_conserved,
+                "concurrence": env.last_sim.concurrence,
+                "chsh_exact": env.last_sim.chsh_exact,
+                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
+                "purity": env.last_sim.purity,
+            },
+        }
+
+    @app.delete("/api/workspaces/{design_id}")
+    def delete_workspace_design(design_id: str) -> dict[str, Any]:
+        ok = workspaces.delete(design_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Shared design '{design_id}' not found.")
+        return {"deleted": True, "design_id": design_id}
+
+    @app.post("/api/sessions/from-trajectory/{episode_id}")
+    def create_session_from_trajectory(episode_id: str, step_idx: int | None = None) -> dict[str, Any]:
+        """Open any recorded RL Agent trajectory's optical bench directly in a sandbox session for human inspection & blueprint printing."""
+        try:
+            traj = store.load(episode_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        if not traj.steps:
+            raise HTTPException(status_code=400, detail=f"Trajectory '{episode_id}' has no recorded steps.")
+        idx = (len(traj.steps) - 1) if step_idx is None else max(0, min(step_idx, len(traj.steps) - 1))
+        bench = traj.steps[idx].bench_snapshot.model_copy(deep=True)
+        env = LiangGuangEnv()
+        env.reset(preset_id="blank", seed=traj.seed, actor_type="human", model_name=f"from-{traj.model_name}")
+        env.bench = bench
+        env.last_sim = env.engine.simulate(env.bench, seed=traj.seed)
+        sessions[env.episode_id] = env
+        obs = env.observe()
+        return {
+            "session_id": env.episode_id,
+            "source_episode_id": episode_id,
+            "source_task_id": traj.task_id,
+            "source_model_name": traj.model_name,
+            "observation": obs.model_dump(),
+            "verification": env.verify().model_dump(),
+            "simulation_meta": {
+                "spdc_mode": env.last_sim.spdc_mode,
+                "total_detected_prob": env.last_sim.total_detected_prob,
+                "energy_conserved": env.last_sim.energy_conserved,
+                "concurrence": env.last_sim.concurrence,
+                "chsh_exact": env.last_sim.chsh_exact,
+                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
+                "purity": env.last_sim.purity,
+            },
+        }
+
+    @app.post("/api/sessions/{session_id}/apply-hardware-profile")
+    def session_apply_hardware_profile(session_id: str, req: ApplyHardwareProfileRequest) -> dict[str, Any]:
+        """Inject or reset realistic lab hardware tolerances (Sandbox mode only) for Sim-to-Real preview."""
+        env = get_env(session_id)
+        if not env._is_sandbox():
+            raise HTTPException(status_code=403, detail="Hardware tolerance preview is only permitted in Sandbox mode.")
+        if req.profile_id not in LAB_HARDWARE_PROFILES:
+            raise HTTPException(status_code=400, detail=f"Unknown hardware profile '{req.profile_id}'.")
+        # Reset prior tolerance hidden params cleanly before applying selected profile
+        clean_bench = env.bench.sanitized()
+        env.bench = apply_lab_hardware_profile(clean_bench, req.profile_id, seed=req.seed)
+        env.last_sim = env.engine.simulate(env.bench, seed=env.seed)
+        obs = env.observe()
+        return {
+            "session_id": session_id,
+            "profile_id": req.profile_id,
+            "observation": obs.model_dump(),
+            "simulation_meta": {
+                "spdc_mode": env.last_sim.spdc_mode,
+                "total_detected_prob": env.last_sim.total_detected_prob,
+                "energy_conserved": env.last_sim.energy_conserved,
+                "concurrence": env.last_sim.concurrence,
+                "chsh_exact": env.last_sim.chsh_exact,
+                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
+                "purity": env.last_sim.purity,
+            },
+        }
+
+    @app.post("/api/sessions/{session_id}/auto-solve")
+    def auto_solve_session(session_id: str, req: AutoSolveRequest) -> dict[str, Any]:
+        """Run a built-in agent (expert / heuristic / random) to completion on the current task session!"""
+        env = get_env(session_id)
+        if env._is_sandbox():
+            raise HTTPException(status_code=400, detail="Auto-solve is only available in RLVR Challenge Mode.")
+        assert env.task is not None
+        # Reset fresh copy of same task & seed with selected agent
+        agent = create_agent(req.agent_name)
+        obs = env.reset(
+            task_id=env.task.spec.task_id,
+            seed=env.seed,
+            actor_type=agent.actor_type,
+            model_name=agent.name,
+        )
+        agent.reset(obs)
+        while not obs.done:
+            action = agent.act(obs)
+            obs, _r, term, trunc, _info = env.step(action)
+            if term or trunc:
+                break
+        if env.last_verification is None:
+            env.verify()
+        traj = env.get_trajectory()
+        store.save(traj)
+        return {
+            "session_id": env.episode_id,
+            "episode_id": traj.episode_id,
+            "observation": obs.model_dump(),
+            "verification": env.last_verification.model_dump() if env.last_verification else None,
+            "trajectory": traj.model_dump(),
+            "simulation_meta": {
+                "spdc_mode": env.last_sim.spdc_mode,
+                "total_detected_prob": env.last_sim.total_detected_prob,
+                "energy_conserved": env.last_sim.energy_conserved,
+                "concurrence": env.last_sim.concurrence,
+                "chsh_exact": env.last_sim.chsh_exact,
+                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
+                "purity": env.last_sim.purity,
+            },
+        }
+
+    # ---------- Trajectory & Dataset Pipeline ----------
+
+    @app.get("/api/trajectories")
+    def list_trajectories(
+        task_id: str | None = None,
+        tier: str | None = None,
+        actor_type: str | None = None,
+        passed: bool | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "stats": store.stats(),
+            "items": store.list_summaries(task_id=task_id, tier=tier, actor_type=actor_type, passed=passed),
+        }
+
+    @app.get("/api/trajectories/{episode_id}")
+    def get_trajectory_detail(episode_id: str) -> dict[str, Any]:
+        try:
+            traj = store.load(episode_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Trajectory '{episode_id}' not found.")
+        return traj.model_dump()
+
+    @app.post("/api/trajectories/{episode_id}/simulate-step/{step_idx}")
+    def simulate_trajectory_step(episode_id: str, step_idx: int) -> dict[str, Any]:
+        """Re-simulate any historical trajectory step on the authoritative physics engine for live GUI replay."""
+        try:
+            traj = store.load(episode_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail=f"Trajectory '{episode_id}' not found.")
+        if step_idx < 0 or step_idx >= len(traj.steps):
+            raise HTTPException(status_code=400, detail="Step index out of range.")
+        step_obj = traj.steps[step_idx]
+        env = LiangGuangEnv()
+        sim = env.engine.simulate(step_obj.bench_snapshot, seed=traj.seed + step_idx * 131, deterministic_counts=True)
+        return {
+            "step": step_obj.model_dump(),
+            "simulation": sim.model_dump(),
+        }
+
+    @app.delete("/api/trajectories/{episode_id}")
+    def delete_trajectory(episode_id: str) -> dict[str, Any]:
+        ok = store.delete(episode_id)
+        if not ok:
+            raise HTTPException(status_code=404, detail=f"Trajectory '{episode_id}' not found.")
+        return {"deleted": True, "episode_id": episode_id}
+
+    @app.get("/api/datasets/export")
+    def export_dataset(
+        fmt: str = Query("sft", pattern="^(raw|sft|dpo|grpo)$"),
+        task_id: str | None = None,
+        tier: str | None = None,
+        min_reward: float = 0.75,
+        min_margin: float = 0.15,
+        download: bool = False,
+    ):
+        trajs = store.list_all(task_id=task_id, tier=tier)
+        if fmt == "raw":
+            content, meta = export_raw_jsonl(trajs)
+        elif fmt == "sft":
+            content, meta = export_sft_jsonl(trajs, only_passed=True, min_reward=min_reward)
+        elif fmt == "dpo":
+            content, meta = export_dpo_jsonl(trajs, min_margin=min_margin)
+        else:
+            content, meta = export_grpo_jsonl(trajs)
+
+        if download:
+            return PlainTextResponse(
+                content,
+                media_type="application/x-ndjson",
+                headers={"Content-Disposition": f'attachment; filename="liangguang_{fmt}.jsonl"'},
+            )
+        preview_lines = content.splitlines()[:5]
+        return {
+            "meta": meta,
+            "preview_lines": preview_lines,
+            "byte_size": len(content.encode("utf-8")),
+        }
+
+    # ---------- Benchmark Harness ----------
+
+    @app.post("/api/benchmarks/run")
+    def api_run_benchmark(req: BenchmarkRequest) -> dict[str, Any]:
+        result = run_benchmark(
+            task_ids=req.task_ids,
+            seeds=req.seeds,
+            agent_names=req.agent_names,
+            max_workers=max(1, min(8, req.max_workers)),
+            store=store,
+            save_trajectories=req.save_trajectories,
+        )
+        benchmark_history.insert(0, result)
+        del benchmark_history[10:]
+        try:
+            import json as _json
+
+            bench_history_file.parent.mkdir(parents=True, exist_ok=True)
+            bench_history_file.write_text(_json.dumps(benchmark_history, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+        return result
+
+    @app.get("/api/benchmarks/history")
+    def api_benchmark_history() -> list[dict[str, Any]]:
+        return benchmark_history
+
+    # ---------- Level 1 & Level 2 Physics Validation ----------
+    val_dir = Path(trajectory_dir).parent / "validation"
+
+    @app.get("/api/validation/latest")
+    def api_validation_latest() -> dict[str, Any]:
+        report_file = val_dir / "report.json"
+        if report_file.exists():
+            import json as _json
+
+            return _json.loads(report_file.read_text(encoding="utf-8"))
+        return run_full_validation(output_dir=val_dir)
+
+    @app.post("/api/validation/run")
+    def api_validation_run() -> dict[str, Any]:
+        return run_full_validation(output_dir=val_dir)
+
+    @app.post("/api/validation/calibrate")
+    def api_validation_calibrate(req: CalibrateLabRequest) -> dict[str, Any]:
+        """Partner-lab System-ID endpoint: fit hardware tolerances from uploaded APD probability data."""
+        return calibrate_from_lab_distribution(req.bench, req.measured_probs)
+
+    # ---------- Advanced Physics: 3D Gaussian ABCD, HOM/Boson Sampling, High-Dim OAM & Sub-0.3% System-ID ----------
+
+    @app.post("/api/physics/gaussian-3d")
+    def api_physics_gaussian_3d(req: Gaussian3DRequest) -> dict[str, Any]:
+        bench = req.bench.sanitized() if req.bench is not None else build_preset(req.preset_id or "quantum_walk_3step")
+        for comp in bench.components:
+            if comp.type == ComponentType.LENS and abs(req.lens_tilt_deg) > 1e-6:
+                comp.params["tilt_deg"] = float(req.lens_tilt_deg)
+            if comp.type == ComponentType.FC:
+                if abs(req.fc_offset_um) > 1e-6:
+                    comp.params["align_x_um"] = float(req.fc_offset_um)
+                if req.coupler_f_mm is not None:
+                    comp.params["collimator_f_mm"] = float(req.coupler_f_mm)
+        return trace_3d_gaussian_bench(
+            bench,
+            initial_waist_um=req.initial_waist_um,
+            ambient_delta_temp_c=req.ambient_delta_temp_c,
+            thorlabs_lens_part=req.thorlabs_lens_part,
+        )
+
+    @app.post("/api/physics/hom")
+    def api_physics_hom(req: HomRequest) -> dict[str, Any]:
+        return simulate_hom_jsa(
+            crystal_length_mm=req.crystal_length_mm,
+            pump_fwhm_nm=req.pump_fwhm_nm,
+            filter_s_fwhm_nm=req.filter_s_fwhm_nm,
+            filter_i_fwhm_nm=req.filter_i_fwhm_nm,
+            filter_detune_nm=req.filter_detune_nm,
+            bs_reflectivity=req.bs_reflectivity,
+            pol_angle_diff_deg=req.pol_angle_diff_deg,
+            temporal_compensation=req.temporal_compensation,
+            delay_range_fs=req.delay_range_fs,
+            n_delay_points=max(21, min(161, req.n_delay_points)),
+        )
+
+    @app.post("/api/physics/boson-sampling")
+    def api_physics_boson_sampling(req: BosonSamplingRequest) -> dict[str, Any]:
+        net = req.network.lower().strip()
+        if net == "fourier_3":
+            u, in_modes, label = fourier_unitary(3), [0, 1, 2], "3-Photon Fourier F₃ (3×3)"
+        elif net == "fourier_4":
+            u, in_modes, label = fourier_unitary(4), [0, 1, 2, 3], "4-Photon Fourier F₄ (4×4)"
+        elif net == "haar_4_3ph":
+            u, in_modes, label = haar_random_unitary(4, seed=req.seed), [0, 1, 2], "3-Photon Haar U(4)"
+        elif net == "haar_6_3ph":
+            u, in_modes, label = haar_random_unitary(6, seed=req.seed), [0, 1, 2], "3-Photon Haar U(6)"
+        elif net == "haar_7_5ph":
+            u, in_modes, label = haar_random_unitary(7, seed=req.seed), [0, 1, 2, 3, 4], "5-Photon Haar U(7) (Perceval SLOS)"
+        elif net == "haar_8_6ph":
+            u, in_modes, label = haar_random_unitary(8, seed=req.seed), [0, 1, 2, 3, 4, 5], "6-Photon Haar U(8) (1,716 态 Perceval SLOS)"
+        else:
+            u, in_modes, label = haar_random_unitary(5, seed=req.seed), [0, 1, 2], "3-Photon Haar U(5) (Broome 2013)"
+        res = boson_sampling_distribution(
+            u,
+            in_modes,
+            indistinguishability=req.indistinguishability,
+            g2=req.g2,
+            only_collision_free=req.only_collision_free,
+        )
+        res["network"] = net
+        res["network_label"] = label
+        return res
+
+    @app.post("/api/physics/oam-walk")
+    def api_physics_oam_walk(req: OamWalkRequest) -> dict[str, Any]:
+        return simulate_oam_qplate_walk(
+            steps=req.steps,
+            q=req.q,
+            delta_deg=req.delta_deg,
+            coin_qwp_deg=req.coin_qwp_deg,
+            coin_hwp_deg=req.coin_hwp_deg,
+            init_pol=req.init_pol,
+            init_l=req.init_l,
+            prop_z_mm=req.prop_z_mm,
+        )
+
+    @app.post("/api/physics/oam-cglmp")
+    def api_physics_oam_cglmp(req: OamCglmpRequest) -> dict[str, Any]:
+        return simulate_oam_cglmp_entanglement(
+            dim=req.dim,
+            spiral_bandwidth_sigma=req.spiral_bandwidth_sigma,
+            visibility=req.visibility,
+            optimize_procrustean=req.optimize_procrustean,
+            prop_z_mm=req.prop_z_mm,
+        )
+
+    @app.post("/api/physics/quantum-switch-battery")
+    def api_physics_quantum_switch_battery(req: QuantumSwitchBatteryRequest) -> dict[str, Any]:
+        return simulate_photonic_quantum_switch_battery(
+            depol_p=req.depol_p,
+            switch_visibility=req.switch_visibility,
+        )
+
+    @app.post("/api/physics/causal-bell")
+    def api_physics_causal_bell(req: CausalBellRequest) -> dict[str, Any]:
+        return simulate_causal_bell_switch(visibility=req.visibility)
+
+    @app.post("/api/physics/contextuality-tradeoff")
+    def api_physics_contextuality_tradeoff(req: ContextualityTradeoffRequest) -> dict[str, Any]:
+        return simulate_contextuality_nonlocality_tradeoff(
+            theta_deg=req.theta_deg,
+            visibility=req.visibility,
+        )
+
+    @app.post("/api/calibration/blind-demo")
+    def api_calibration_blind_demo(req: BlindCalibrationRequest) -> dict[str, Any]:
+        """Run blind 27-parameter per-component lmfit System-ID demo (sub-0.3% unseen hold-out TVD)."""
+        return generate_blind_lab_benchmark(seed=req.seed)
+
+    @app.post("/api/calibration/system-id")
+    def api_calibration_system_id(req: SystemIdCalibrationRequest) -> dict[str, Any]:
+        """Fit per-component HWP/QWP/BD/APD parameters from collaborator CSV or JSON counts via lmfit."""
+        bench = req.bench.sanitized() if req.bench is not None else build_preset(req.preset_id)
+        det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
+        cal_settings = req.calibration_settings
+        if req.csv_text and req.csv_text.strip():
+            cal_settings = parse_lab_csv_to_settings(req.csv_text, det_ids)
+        if not cal_settings:
+            raise HTTPException(status_code=400, detail="Provide either csv_text or calibration_settings.")
+        holdout = req.holdout_settings
+        if holdout is None and len(cal_settings) >= 8:
+            holdout = cal_settings[-2:]
+            cal_settings = cal_settings[:-2]
+        return run_per_component_system_id(
+            bench,
+            calibration_settings=cal_settings,
+            holdout_settings=holdout,
+            fit_retardance=req.fit_retardance,
+            fit_bd_phase=req.fit_bd_phase,
+            fit_bd_trans=req.fit_bd_trans,
+            fit_apd_eff=req.fit_apd_eff,
+            fixed_params=req.fixed_params,
+            constraints=req.constraints,
+            reg_weight=req.reg_weight,
+            max_nfev=max(10, min(80, req.max_nfev)),
+        )
+
+    @app.get("/api/validation/report.md")
+    def api_validation_markdown():
+        report_file = val_dir / "report.json"
+        if report_file.exists():
+            import json as _json
+
+            rep = _json.loads(report_file.read_text(encoding="utf-8"))
+        else:
+            rep = run_full_validation(output_dir=val_dir)
+        md = generate_markdown_report(rep)
+        return PlainTextResponse(
+            md,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": 'attachment; filename="LiangGuang_Physics_Validation_Report.md"'},
+        )
+
+    # ---------- Static Production Web UI Hosting ----------
+    dist_dir = Path(frontend_dist) if frontend_dist else Path(__file__).resolve().parents[2] / "frontend" / "dist"
+    if dist_dir.exists() and (dist_dir / "index.html").exists():
+        assets_dir = dist_dir / "assets"
+        if assets_dir.exists():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+        @app.get("/{full_path:path}")
+        def serve_spa(full_path: str):
+            if full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="API endpoint not found.")
+            candidate = dist_dir / full_path
+            if full_path and candidate.exists() and candidate.is_file():
+                return FileResponse(str(candidate))
+            return FileResponse(str(dist_dir / "index.html"))
+
+    return app
+
+
+app = create_app()

@@ -1,0 +1,592 @@
+"""Model Context Protocol (MCP) Server exposing the Quantum Optics Digital Twin to tool-use & RL Agents.
+
+Full Dual-First Agent Parity:
+  - Token-efficient compact observations (`compact=True` by default)
+  - Atomic `batch_edit_bench` with rollback (build a 15-device interferometer in 1 tool call)
+  - All 23 Peng Xue group 13-device paper templates (`list_paper_templates`, `reset_episode(paper_id=...)`)
+  - Physical manufacturability diagnostics (OPL mismatch, mirror shift, mount collisions, aperture clipping)
+  - 2D dual-parameter tolerance sweeps & 13-device robust SciPy inverse experiment designer
+  - Printable 1:1 M6 engineering blueprint SVG + BOM export for experimentalists
+  - Shared Human-Agent Workspace (`publish_shared_design`, `load_shared_design`, `list_shared_designs`)
+  - Full advanced physics & `lmfit` System-ID calibration parity (3D Gaussian, HOM/Perceval, OAM, ICO, System-ID)
+
+Run via: `liangguang mcp` or `liangguang-mcp` (stdio transport).
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # pragma: no cover - mcp 1.x fallback
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
+
+from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.types import Action, ActionType
+from liangguang.env.environment import LiangGuangEnv
+from liangguang.physics.experiment_design import inverse_design_bench, list_sweepable_parameters, run_2d_parameter_sweep
+from liangguang.physics.gaussian_3d import trace_3d_gaussian_bench
+from liangguang.physics.lab_engineering import format_alignment_guide_markdown, generate_alignment_guide
+from liangguang.physics.manufacturability import diagnose_bench_manufacturability, generate_blueprint_svg
+from liangguang.physics.multiphoton_hom import (
+    boson_sampling_distribution,
+    fourier_unitary,
+    haar_random_unitary,
+    simulate_hom_jsa,
+)
+from liangguang.physics.oam import simulate_oam_cglmp_entanglement, simulate_oam_qplate_walk
+from liangguang.physics.paper_templates import list_paper_templates as _list_paper_templates
+from liangguang.physics.quantum_switch import (
+    simulate_causal_bell_switch,
+    simulate_contextuality_nonlocality_tradeoff,
+    simulate_photonic_quantum_switch_battery,
+)
+from liangguang.physics.system_id import (
+    generate_blind_lab_benchmark,
+    parse_lab_csv_to_settings,
+    run_per_component_system_id,
+)
+from liangguang.tasks.curriculum import list_task_specs
+from liangguang.trajectories.store import TrajectoryStore
+from liangguang.trajectories.workspace_store import SharedWorkspaceStore
+
+mcp = _MCPServer("liangguang-quantum-optics-twin")
+
+_SESSIONS: dict[str, LiangGuangEnv] = {}
+_STORE = TrajectoryStore()
+_WORKSPACES = SharedWorkspaceStore()
+
+
+def _get_session(session_id: str) -> LiangGuangEnv:
+    if session_id not in _SESSIONS:
+        raise ValueError(f"Unknown session_id '{session_id}'. Call reset_episode first.")
+    return _SESSIONS[session_id]
+
+
+def _obs_payload(env: LiangGuangEnv, compact: bool = True) -> dict[str, Any]:
+    return env.observe_compact() if compact else env.observe().model_dump()
+
+
+# ---------------------------------------------------------------------------
+# 1. Discovery & Session Lifecycle
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_tasks() -> str:
+    """List all 15 L1–L4 parameterized quantum optics RLVR tasks and their specs."""
+    specs = [s.model_dump() for s in list_task_specs()]
+    return json.dumps(specs, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def list_equipment() -> str:
+    """List all 13 laboratory free-space quantum optics components and their parameter schemas."""
+    items = [meta.model_dump() for meta in COMPONENT_CATALOG.values()]
+    return json.dumps(items, ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def list_paper_templates() -> str:
+    """List all 23 Peng Xue group (2015–2026) verified 13-device paper templates loadable onto the optical bench."""
+    return json.dumps(_list_paper_templates(), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def reset_episode(
+    task_id: str | None = None,
+    preset_id: str | None = None,
+    paper_id: str | None = None,
+    seed: int = 42,
+    model_name: str = "mcp-agent",
+    compact: bool = True,
+) -> str:
+    """Start a new RLVR task episode, sandbox preset, or Peng Xue paper template session. Returns session_id + observation."""
+    env = LiangGuangEnv()
+    eff_preset = paper_id or preset_id
+    obs = env.reset(
+        task_id=task_id,
+        preset_id=eff_preset if not task_id else None,
+        seed=seed,
+        actor_type="agent",
+        model_name=model_name,
+    )
+    _SESSIONS[obs.episode_id] = env
+    return json.dumps(
+        {
+            "session_id": obs.episode_id,
+            "task_prompt": obs.task_prompt,
+            "observation": _obs_payload(env, compact=compact),
+        },
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def get_observation(session_id: str, compact: bool = True) -> str:
+    """Get the current sanitized optical bench state, APD readouts, coincidences, and remaining budgets."""
+    env = _get_session(session_id)
+    return json.dumps(_obs_payload(env, compact=compact), ensure_ascii=False)
+
+
+# ---------------------------------------------------------------------------
+# 2. Optical Bench Editing (Single & Atomic Batch) + Measurements + RLVR Submit
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def place_component(
+    session_id: str,
+    component_type: str,
+    x: int,
+    y: int,
+    component_id: str | None = None,
+    label: str | None = None,
+    params: dict[str, Any] | None = None,
+    thought: str = "",
+    compact: bool = True,
+) -> str:
+    """Place one of the 13 optical components onto the M6 breadboard."""
+    env = _get_session(session_id)
+    act = Action(
+        action_type=ActionType.PLACE_COMPONENT,
+        params={"type": component_type, "x": x, "y": y, "id": component_id, "label": label, "params": params or {}},
+        thought=thought,
+    )
+    _obs, reward, term, trunc, info = env.step(act)
+    return json.dumps(
+        {"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def set_component_param(
+    session_id: str,
+    component_id: str,
+    params: dict[str, Any],
+    thought: str = "",
+    compact: bool = True,
+) -> str:
+    """Update controllable parameters on an optical component (e.g. angle_deg, displacement_dir, tip_tilt_mrad, stage_offset_mm)."""
+    env = _get_session(session_id)
+    act = Action(
+        action_type=ActionType.SET_PARAM,
+        params={"component_id": component_id, "params": params},
+        thought=thought,
+    )
+    _obs, reward, term, trunc, info = env.step(act)
+    return json.dumps(
+        {"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def move_component(session_id: str, component_id: str, x: int, y: int, thought: str = "", compact: bool = True) -> str:
+    """Move an unlocked optical component to a new (x, y) M6 grid cell."""
+    env = _get_session(session_id)
+    act = Action(action_type=ActionType.MOVE_COMPONENT, params={"component_id": component_id, "x": x, "y": y}, thought=thought)
+    _obs, reward, term, _trunc, info = env.step(act)
+    return json.dumps({"reward": reward, "terminated": term, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def remove_component(session_id: str, component_id: str, thought: str = "", compact: bool = True) -> str:
+    """Remove an unlocked component from the optical bench."""
+    env = _get_session(session_id)
+    act = Action(action_type=ActionType.REMOVE_COMPONENT, params={"component_id": component_id}, thought=thought)
+    _obs, reward, term, _trunc, info = env.step(act)
+    return json.dumps({"reward": reward, "terminated": term, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def batch_edit_bench(
+    session_id: str,
+    operations: list[dict[str, Any]],
+    thought: str = "",
+    compact: bool = True,
+) -> str:
+    """Atomically apply multiple place/move/remove/set_param operations in ONE step with full rollback on error.
+
+    Each item in `operations` uses `op` in {"place", "set_param", "move", "remove"}, e.g.:
+      {"op": "place", "type": "HWP", "x": 5, "y": 2, "id": "h1", "params": {"angle_deg": 22.5}}
+      {"op": "set_param", "component_id": "coin_1", "params": {"angle_deg": 15.0}}
+    """
+    env = _get_session(session_id)
+    act = Action(action_type=ActionType.BATCH_EDIT, params={"operations": operations}, thought=thought)
+    _obs, reward, term, trunc, info = env.step(act)
+    return json.dumps(
+        {"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def measure_apd(session_id: str, integration_time_s: float = 0.25, thought: str = "", compact: bool = True) -> str:
+    """Integrate real Poisson single-photon APD counts & coincidences for integration_time_s seconds."""
+    env = _get_session(session_id)
+    act = Action(action_type=ActionType.MEASURE_COUNTS, params={"integration_time_s": integration_time_s}, thought=thought)
+    _obs, reward, term, _trunc, info = env.step(act)
+    return json.dumps({"reward": reward, "terminated": term, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
+
+
+@mcp.tool()
+def scan_waveplate(
+    session_id: str,
+    component_id: str,
+    num_points: int = 37,
+    integration_time_s: float = 0.05,
+    thought: str = "",
+) -> str:
+    """Sweep an HWP or QWP from 0° to 180° and return APD curves and interferometric visibility."""
+    env = _get_session(session_id)
+    act = Action(
+        action_type=ActionType.SCAN_WAVEPLATE,
+        params={"component_id": component_id, "num_points": num_points, "integration_time_s": integration_time_s},
+        thought=thought,
+    )
+    obs, reward, term, _trunc, info = env.step(act)
+    return json.dumps(
+        {"reward": reward, "terminated": term, "info": info, "scan": obs.last_scan.model_dump() if obs.last_scan else None},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def measure_chsh(
+    session_id: str,
+    hwp_a_id: str = "hwp_a",
+    hwp_b_id: str = "hwp_b",
+    integration_time_s: float = 0.28,
+    thought: str = "",
+) -> str:
+    """Execute a genuine 4-setting Bell-CHSH coincidence experiment using Alice & Bob analyzer HWPs."""
+    env = _get_session(session_id)
+    act = Action(
+        action_type=ActionType.MEASURE_CHSH,
+        params={"hwp_a_id": hwp_a_id, "hwp_b_id": hwp_b_id, "integration_time_s": integration_time_s},
+        thought=thought,
+    )
+    obs, reward, term, _trunc, info = env.step(act)
+    return json.dumps(
+        {"reward": reward, "terminated": term, "info": info, "chsh": obs.last_chsh.model_dump() if obs.last_chsh else None},
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def submit_solution(
+    session_id: str,
+    rho_re: list[list[float]] | None = None,
+    rho_im: list[list[float]] | None = None,
+    phase_deg: float | None = None,
+    s_estimate: float | None = None,
+    is_entangled: bool | None = None,
+    thought: str = "",
+) -> str:
+    """Submit final optical bench (or tomography/phase/CHSH estimate) for deterministic RLVR verification and save trajectory."""
+    env = _get_session(session_id)
+    if rho_re is not None and rho_im is not None:
+        act = Action(action_type=ActionType.SUBMIT_TOMOGRAPHY, params={"rho_re": rho_re, "rho_im": rho_im}, thought=thought)
+    elif phase_deg is not None:
+        act = Action(action_type=ActionType.SUBMIT_ESTIMATE, params={"phase_deg": phase_deg}, thought=thought)
+    elif s_estimate is not None:
+        act = Action(
+            action_type=ActionType.SUBMIT_CHSH,
+            params={"s_estimate": s_estimate, "is_entangled": bool(is_entangled if is_entangled is not None else s_estimate > 2.0)},
+            thought=thought,
+        )
+    else:
+        act = Action(action_type=ActionType.SUBMIT_SOLUTION, params={}, thought=thought)
+
+    _obs, reward, term, _trunc, info = env.step(act)
+    traj = env.get_trajectory()
+    _STORE.save(traj)
+    return json.dumps(
+        {
+            "episode_id": traj.episode_id,
+            "reward": reward,
+            "terminated": term,
+            "verification": info.get("verification"),
+            "trajectory_saved": True,
+        },
+        ensure_ascii=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 3. Experimental Design, Physical Manufacturability & 1:1 Blueprint Delivery
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def diagnose_manufacturability(session_id: str, compact: bool = True) -> str:
+    """Run full physical manufacturability self-check: multi-path OPL vs coherence length, mirror shift compensation,
+    25 mm M6 mount collision check, 3D Gaussian clear-aperture clipping, tightest tolerances, and build score [0,1]."""
+    env = _get_session(session_id)
+    diag = diagnose_bench_manufacturability(env.bench, env.engine, compact=compact)
+    return json.dumps(diag, ensure_ascii=False)
+
+
+@mcp.tool()
+def sweep_2d_parameters(
+    session_id: str,
+    comp_x_id: str,
+    param_x: str,
+    comp_y_id: str,
+    param_y: str,
+    metric: str = "contrast_top2",
+    grid_size: int = 11,
+    x_min: float | None = None,
+    x_max: float | None = None,
+    y_min: float | None = None,
+    y_max: float | None = None,
+) -> str:
+    """Sweep any 2 component parameters across a 2D grid to locate high-fidelity tolerance plateaus."""
+    env = _get_session(session_id)
+    xr = (x_min, x_max) if (x_min is not None and x_max is not None) else None
+    yr = (y_min, y_max) if (y_min is not None and y_max is not None) else None
+    res = run_2d_parameter_sweep(
+        env.bench,
+        comp_x_id=comp_x_id,
+        param_x=param_x,
+        comp_y_id=comp_y_id,
+        param_y=param_y,
+        x_range=xr,
+        y_range=yr,
+        grid_size=grid_size,
+        metric=metric,
+        engine=env.engine,
+    )
+    res["sweepable_parameters"] = list_sweepable_parameters(env.bench)[:12]
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def inverse_design_experiment(
+    session_id: str,
+    goal_type: str = "apd_distribution",
+    target_distribution: list[float] | None = None,
+    target_state: str | None = None,
+    target_bloch: list[float] | None = None,
+    robust_sigma_deg: float = 0.35,
+    apply_to_session: bool = False,
+) -> str:
+    """Use SciPy robust optimization to compile optimal 13-device waveplate angles & Thorlabs lens pairing.
+
+    goal_type: 'single_qubit_state' | 'apd_distribution' | 'max_contrast'.
+    Set apply_to_session=True (sandbox sessions) to load the optimized bench directly into the session.
+    """
+    env = _get_session(session_id)
+    res = inverse_design_bench(
+        env.bench,
+        goal_type=goal_type,
+        target_distribution=target_distribution,
+        target_state=target_state,
+        target_bloch=target_bloch,
+        robust_sigma_deg=robust_sigma_deg,
+        engine=env.engine,
+    )
+    if apply_to_session and env._is_sandbox():
+        from liangguang.core.types import BenchState
+
+        env.bench = BenchState.model_validate(res["optimized_bench"])
+        env.last_sim = env.engine.simulate(env.bench, seed=env.seed)
+        res["applied_to_session"] = True
+    else:
+        res["applied_to_session"] = False
+    # Strip verbose bench dump from default compact response while keeping full optimized_params
+    res_out = {k: v for k, v in res.items() if k != "optimized_bench"}
+    return json.dumps(res_out, ensure_ascii=False)
+
+
+@mcp.tool()
+def export_lab_blueprint(
+    session_id: str,
+    title: str = "量光孪生 · 1:1 M6 光学平台装调工程蓝图",
+    theme: str = "print",
+    output_dir: str = "data/blueprints",
+) -> str:
+    """Export a lab-ready 1:1 M6 Engineering Blueprint SVG + Markdown Alignment Guide SOP to disk for experimentalists."""
+    env = _get_session(session_id)
+    out_root = Path(output_dir)
+    out_root.mkdir(parents=True, exist_ok=True)
+    svg = generate_blueprint_svg(env.bench, title=title, theme=theme, engine=env.engine)
+    guide = generate_alignment_guide(env.bench, env.engine)
+    md = format_alignment_guide_markdown(guide, title=title)
+    diag = diagnose_bench_manufacturability(env.bench, env.engine, compact=True)
+
+    svg_path = out_root / f"{session_id}_blueprint_{theme}.svg"
+    md_path = out_root / f"{session_id}_alignment_sop.md"
+    svg_path.write_text(svg, encoding="utf-8")
+    md_path.write_text(md, encoding="utf-8")
+    return json.dumps(
+        {
+            "svg_path": str(svg_path.resolve()),
+            "alignment_sop_md_path": str(md_path.resolve()),
+            "manufacturability_summary": diag["summary"],
+        },
+        ensure_ascii=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Shared Human-Agent Workspace Handoff
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_shared_designs(created_by: str | None = None) -> str:
+    """List saved optical designs in the shared Human-Agent workspace (`data/workspaces/`)."""
+    return json.dumps(_WORKSPACES.list_summaries(created_by=created_by), ensure_ascii=False, indent=2)
+
+
+@mcp.tool()
+def publish_shared_design(
+    session_id: str,
+    name: str,
+    description: str = "",
+    notes: str = "",
+    source_paper_id: str | None = None,
+    tags: list[str] | None = None,
+    model_name: str = "mcp-agent",
+) -> str:
+    """Publish the current session's optical bench into the Shared Workspace so human experimentalists can open, tweak & print it in Web Studio."""
+    env = _get_session(session_id)
+    diag = diagnose_bench_manufacturability(env.bench, env.engine, compact=True)
+    sim = env.last_sim
+    item = _WORKSPACES.create(
+        name=name,
+        bench=env.bench,
+        description=description,
+        created_by="agent",
+        model_name=model_name,
+        source_paper_id=source_paper_id,
+        tags=tags or ["agent-designed"],
+        manufacturability_summary=diag["summary"],
+        simulation_summary={
+            "global_visibility": round(sim.global_visibility, 4),
+            "total_detected_prob": round(sim.total_detected_prob, 4),
+            "chsh_exact": round(sim.chsh_exact, 4),
+            "num_apds": len(sim.apds),
+        },
+        notes=notes,
+    )
+    return json.dumps(
+        {
+            "design_id": item.design_id,
+            "name": item.name,
+            "manufacturability_summary": item.manufacturability_summary,
+            "message": "Design published to Shared Workspace — immediately visible in Web Studio for human inspection & blueprint printing.",
+        },
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def load_shared_design(session_id: str, design_id: str, compact: bool = True) -> str:
+    """Load a human- or agent-created optical design from the Shared Workspace into an active sandbox session."""
+    env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("load_shared_design is only permitted on sandbox sessions.")
+    item = _WORKSPACES.load(design_id)
+    env.bench = item.bench.model_copy(deep=True)
+    env.last_sim = env.engine.simulate(env.bench, seed=env.seed)
+    return json.dumps(
+        {
+            "design_id": item.design_id,
+            "name": item.name,
+            "observation": _obs_payload(env, compact=compact),
+        },
+        ensure_ascii=False,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5. Advanced Physics & Sub-0.3% System-ID Calibration Parity
+# ---------------------------------------------------------------------------
+
+@mcp.tool()
+def simulate_gaussian_3d(
+    session_id: str,
+    initial_waist_um: float = 25.0,
+    ambient_delta_temp_c: float = 0.0,
+    thorlabs_lens_part: str | None = None,
+) -> str:
+    """Run full 3D astigmatic Gaussian ABCD propagation with real Thorlabs NIR doublets & 5 μm SMF coupling on the current bench."""
+    env = _get_session(session_id)
+    res = trace_3d_gaussian_bench(
+        env.bench,
+        initial_waist_um=initial_waist_um,
+        ambient_delta_temp_c=ambient_delta_temp_c,
+        thorlabs_lens_part=thorlabs_lens_part,
+    )
+    return json.dumps(res, ensure_ascii=False)
+
+
+@mcp.tool()
+def simulate_advanced_physics(module: str, params: dict[str, Any] | None = None) -> str:
+    """Unified gateway to advanced mature-library physics modules.
+
+    module:
+      - 'hom': Time-domain 2-photon HOM dip & JSA (`delay_fs`, `filter_s_fwhm_nm`, `filter_i_fwhm_nm`)
+      - 'boson_sampling': Perceval C++ SLOS 3–6 photon Boson Sampling (`n_photons`, `n_modes`, `indistinguishability`, `g2`)
+      - 'oam_walk': LightPipes 2D diffraction + q-plate OAM quantum walk (`steps`, `z_prop_mm`)
+      - 'oam_cglmp': High-dimensional OAM entanglement & CGLMP Bell inequality (`dim`)
+      - 'quantum_switch_battery': 13-device Photonic Quantum Switch ICO quantum battery (`p_depol`)
+      - 'causal_bell': Device-independent Bell-like causal inequality in entangled Quantum Switch (`visibility`)
+      - 'contextuality_tradeoff': Qubit-Qutrit KCBS–CHSH monogamy tradeoff (`theta_deg`, `visibility`)
+    """
+    p = dict(params or {})
+    if module == "hom":
+        out = simulate_hom_jsa(**p)
+    elif module == "boson_sampling":
+        m = int(p.pop("n_modes", 6))
+        n = int(p.pop("n_photons", 3))
+        unitary_type = str(p.pop("unitary", "haar")).lower()
+        seed = int(p.pop("seed", 2013))
+        u = fourier_unitary(m) if unitary_type == "fourier" else haar_random_unitary(m, seed=seed)
+        in_modes = list(p.pop("input_modes", list(range(n))))
+        out = boson_sampling_distribution(u, in_modes, **p)
+    elif module == "oam_walk":
+        out = simulate_oam_qplate_walk(**p)
+    elif module == "oam_cglmp":
+        out = simulate_oam_cglmp_entanglement(**p)
+    elif module == "quantum_switch_battery":
+        out = simulate_photonic_quantum_switch_battery(**p)
+    elif module == "causal_bell":
+        out = simulate_causal_bell_switch(**p)
+    elif module == "contextuality_tradeoff":
+        out = simulate_contextuality_nonlocality_tradeoff(**p)
+    else:
+        raise ValueError(
+            f"Unknown advanced physics module '{module}'. Choose from: "
+            "hom, boson_sampling, oam_walk, oam_cglmp, quantum_switch_battery, causal_bell, contextuality_tradeoff."
+        )
+    return json.dumps(out, ensure_ascii=False)
+
+
+@mcp.tool()
+def run_system_id_calibration(csv_text: str | None = None, preset_id: str = "quantum_walk_3step", seed: int = 2026) -> str:
+    """Run `lmfit` sub-0.3% per-component hardware System-ID inverse calibration (from collaborator CSV or blind benchmark)."""
+    if csv_text:
+        from liangguang.core.types import ComponentType
+        from liangguang.physics.presets import build_preset
+
+        bench = build_preset(preset_id)
+        det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
+        rows = parse_lab_csv_to_settings(csv_text, det_ids)
+        hold = rows[-2:] if len(rows) >= 8 else None
+        cal = rows[:-2] if hold else rows
+        res = run_per_component_system_id(bench, calibration_settings=cal, holdout_settings=hold)
+    else:
+        res = generate_blind_lab_benchmark(seed=seed)
+    return json.dumps(res, ensure_ascii=False)
+
+
+def main() -> None:
+    mcp.run()
+
+
+if __name__ == "__main__":
+    main()

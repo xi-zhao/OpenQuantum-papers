@@ -1,0 +1,769 @@
+"""Core headless deterministic RLVR Environment (reset / step / observe / verify).
+
+Powers:
+  - Gymnasium RL training & parallel rollouts
+  - MCP tool-use agents
+  - Interactive Web Optical Bench GUI (zero physics drift!)
+  - Automatic silent trajectory recording
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from liangguang.core.catalog import get_component_meta
+from liangguang.core.types import (
+    Action,
+    ActionType,
+    APDReadout,
+    BenchState,
+    CHSHMeasurement,
+    CoincidenceEntry,
+    ComponentSpec,
+    ComponentType,
+    EpisodeTrajectory,
+    Observation,
+    SimulationResult,
+    StokesVector,
+    TaskSpec,
+    TaskTier,
+    TrajectoryStep,
+    VerificationReport,
+    WaveplateScanResult,
+)
+from liangguang.physics.engine import (
+    QuantumOpticsEngine,
+    evaluate_chsh_experiment,
+    run_waveplate_scan,
+)
+from liangguang.physics.presets import build_preset
+from liangguang.tasks.curriculum import TaskInstance, build_task_instance, compute_locked_fingerprints
+from liangguang.verifier.verifier import RLVRVerifier
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _bench_hash(bench: BenchState) -> str:
+    raw = json.dumps(bench.sanitized().model_dump(), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+class LiangGuangEnv:
+    """Stateful single-episode quantum optics laboratory environment."""
+
+    def __init__(
+        self,
+        engine: QuantumOpticsEngine | None = None,
+        verifier: RLVRVerifier | None = None,
+    ) -> None:
+        self.engine = engine or QuantumOpticsEngine()
+        self.verifier = verifier or RLVRVerifier(self.engine)
+
+        self.episode_id: str = ""
+        self.task: TaskInstance | None = None
+        self.bench: BenchState = BenchState()
+        self.seed: int = 42
+        self.step_count: int = 0
+        self.done: bool = False
+        self.photons_used: int = 0
+        self.integration_used_s: float = 0.0
+        self.scan_count: int = 0
+        self.submitted_payload: dict[str, Any] = {}
+        self.last_sim: SimulationResult = SimulationResult()
+        self.last_scan: WaveplateScanResult | None = None
+        self.last_chsh: CHSHMeasurement | None = None
+        self.last_action_result: dict[str, Any] = {}
+        self.last_verification: VerificationReport | None = None
+
+        # Trajectory recording state
+        self.actor_type: str = "agent"
+        self.model_name: str = "unknown"
+        self.created_at: str = _utc_now()
+        self.trajectory_steps: list[TrajectoryStep] = []
+        self.cumulative_reward: float = 0.0
+        self._init_component_ids: set[str] = set()
+
+    def reset(
+        self,
+        task_id: str | None = None,
+        preset_id: str | None = None,
+        seed: int = 42,
+        actor_type: str = "agent",
+        model_name: str = "unknown",
+    ) -> Observation:
+        """Reset environment to either a parameterized RLVR task or a free-build sandbox preset."""
+        self.episode_id = f"ep_{uuid.uuid4().hex[:12]}"
+        self.seed = int(seed)
+        self.step_count = 0
+        self.done = False
+        self.photons_used = 0
+        self.integration_used_s = 0.0
+        self.scan_count = 0
+        self.submitted_payload = {}
+        self.last_scan = None
+        self.last_chsh = None
+        self.last_action_result = {"ok": True, "message": "Environment initialized."}
+        self.last_verification = None
+        self.actor_type = actor_type
+        self.model_name = model_name
+        self.created_at = _utc_now()
+        self.trajectory_steps = []
+        self.cumulative_reward = 0.0
+
+        if task_id:
+            self.task = build_task_instance(task_id, seed=self.seed)
+            self.bench = self.task.initial_bench.model_copy(deep=True)
+        else:
+            pid = preset_id or "quantum_walk_3step"
+            bench = build_preset(pid)
+            self.bench = bench
+            self.task = TaskInstance(
+                spec=TaskSpec(
+                    task_id=f"sandbox_{pid}",
+                    title=f"自由实验台 · {pid}",
+                    title_en=f"Sandbox · {pid}",
+                    tier=TaskTier.SANDBOX,
+                    category="自由实验台",
+                    description="自由拖拽全部 13 种器材搭建与仿真光学实验。",
+                    goal_summary="探索光路、波片扫描与 Bell 纠缠仿真。",
+                    max_steps=999,
+                    component_budget={t.value: 20 for t in ComponentType},
+                    max_total_components=64,
+                    hide_exact_probs=False,
+                ),
+                seed=self.seed,
+                initial_bench=bench.model_copy(deep=True),
+                task_prompt="自由实验台模式：可任意放置、移动、调参、扫描与导出配置。",
+                ground_truth={"verifier_type": "sandbox"},
+                locked_fingerprints=compute_locked_fingerprints(bench),
+            )
+
+        self._init_component_ids = {c.id for c in self.bench.components}
+        self.last_sim = self.engine.simulate(self.bench, seed=self.seed)
+        return self.observe()
+
+    def _is_sandbox(self) -> bool:
+        return self.task is None or self.task.spec.tier == TaskTier.SANDBOX
+
+    def _remaining_component_budget(self) -> dict[str, int]:
+        if self.task is None:
+            return {}
+        budget = dict(self.task.spec.component_budget)
+        if not budget:
+            return {}
+        added: dict[str, int] = {}
+        for comp in self.bench.components:
+            if comp.id not in self._init_component_ids:
+                added[comp.type.value] = added.get(comp.type.value, 0) + 1
+        return {k: max(0, v - added.get(k, 0)) for k, v in budget.items()}
+
+    def observe(self) -> Observation:
+        """Return strictly sanitized observation (never leaks hidden faults or masked ground truth)."""
+        assert self.task is not None
+        spec = self.task.spec
+        hide = spec.hide_exact_probs
+
+        sanitized_apds: list[APDReadout] = []
+        for a in self.last_sim.apds:
+            if hide:
+                sanitized_apds.append(
+                    APDReadout(
+                        detector_id=a.detector_id,
+                        label=a.label,
+                        x=a.x,
+                        y=a.y,
+                        arm=a.arm,
+                        exact_prob=0.0,
+                        h_prob=0.0,
+                        v_prob=0.0,
+                        signal_rate_hz=0.0,
+                        pump_leakage_hz=0.0,
+                        dark_count_hz=a.dark_count_hz,
+                        total_rate_hz=round(a.counts / max(a.integration_time_s, 1e-4), 2),
+                        counts=a.counts,
+                        integration_time_s=a.integration_time_s,
+                        visibility_local=0.0,
+                        stokes=StokesVector(),
+                        jones_re_im=[0.0, 0.0, 0.0, 0.0],
+                    )
+                )
+            else:
+                sanitized_apds.append(a.model_copy(deep=True))
+
+        sanitized_coinc: list[CoincidenceEntry] = []
+        for c in self.last_sim.coincidences:
+            if hide:
+                sanitized_coinc.append(
+                    CoincidenceEntry(
+                        apd_a=c.apd_a,
+                        apd_b=c.apd_b,
+                        exact_prob=0.0,
+                        true_rate_hz=0.0,
+                        accidental_rate_hz=0.0,
+                        counts=c.counts,
+                    )
+                )
+            else:
+                sanitized_coinc.append(c.model_copy(deep=True))
+
+        sanitized_beams = self.last_sim.beams
+        if hide:
+            # Mask polarization color & exact intensity on hidden-state tasks so visual cues cannot leak hidden Bloch state
+            sanitized_beams = [
+                b.model_copy(
+                    update={
+                        "pol_label": "PUMP" if b.pol_label == "PUMP" else "SUPER",
+                        "h_fraction": 0.5,
+                        "v_fraction": 0.5,
+                    }
+                )
+                for b in self.last_sim.beams
+            ]
+
+        return Observation(
+            episode_id=self.episode_id,
+            task_id=spec.task_id,
+            tier=spec.tier,
+            seed=self.seed,
+            step=self.step_count,
+            max_steps=spec.max_steps,
+            done=self.done,
+            bench=self.bench.sanitized(),
+            beams=sanitized_beams,
+            apds=sanitized_apds,
+            coincidences=sanitized_coinc,
+            global_visibility=0.0 if hide else self.last_sim.global_visibility,
+            pump_suppression_ok=self.last_sim.pump_suppression_ok,
+            snr_db=round(self.last_sim.snr_db, 2),
+            warnings=list(self.last_sim.warnings),
+            remaining_steps=max(0, spec.max_steps - self.step_count),
+            photons_used=self.photons_used,
+            max_photon_budget=spec.max_photon_budget,
+            integration_used_s=round(self.integration_used_s, 4),
+            max_integration_s=spec.max_integration_s,
+            remaining_components=self._remaining_component_budget(),
+            last_action_result=dict(self.last_action_result),
+            last_scan=self.last_scan,
+            last_chsh=self.last_chsh,
+            task_prompt=self.task.task_prompt,
+            target_metadata=dict(spec.target_metadata),
+            state_hash=_bench_hash(self.bench),
+        )
+
+    def observe_compact(self) -> dict[str, Any]:
+        """Return a token-efficient structured observation tailored for LLM & RL tool-use agents."""
+        obs = self.observe()
+        hide = bool(self.task and self.task.spec.hide_exact_probs)
+        return {
+            "episode_id": obs.episode_id,
+            "task_id": obs.task_id,
+            "tier": obs.tier.value,
+            "step": obs.step,
+            "remaining_steps": obs.remaining_steps,
+            "done": obs.done,
+            "grid": [obs.bench.width, obs.bench.height],
+            "components": [
+                {
+                    "id": c.id,
+                    "type": c.type.value,
+                    "xy": [c.x, c.y],
+                    "params": c.params,
+                    **({"locked": True} if c.locked else {}),
+                    **({"locked_params": c.locked_params} if c.locked_params else {}),
+                }
+                for c in obs.bench.components
+            ],
+            "apds": [
+                {
+                    "id": a.detector_id,
+                    "label": a.label,
+                    "counts": a.counts,
+                    **({} if hide else {"prob": round(a.exact_prob, 5), "stokes": [round(a.stokes.s1, 4), round(a.stokes.s2, 4), round(a.stokes.s3, 4)]}),
+                }
+                for a in obs.apds
+            ],
+            "coincidences": [
+                {
+                    "pair": f"{c.apd_a}-{c.apd_b}",
+                    "counts": c.counts,
+                    **({} if hide else {"prob": round(c.exact_prob, 5)}),
+                }
+                for c in obs.coincidences
+            ],
+            "metrics": {
+                "visibility": round(obs.global_visibility, 4),
+                "pump_ok": obs.pump_suppression_ok,
+                "snr_db": obs.snr_db,
+                "photons_used": obs.photons_used,
+            },
+            "warnings": obs.warnings,
+            "last_action_result": obs.last_action_result,
+            "state_hash": obs.state_hash,
+        }
+
+    def step(self, action: Action | dict[str, Any]) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
+        """Execute one lab action, advance physics, score verifier, and append to trajectory."""
+        assert self.task is not None
+        if isinstance(action, dict):
+            action = Action(**action)
+
+        if self.done and not self._is_sandbox():
+            obs = self.observe()
+            return obs, 0.0, True, False, {"error": "Episode already finished.", "verification": self.last_verification}
+
+        self.step_count += 1
+        spec = self.task.spec
+        at = action.action_type
+        p = action.params
+        step_seed = self.seed + self.step_count * 131
+        action_ok = True
+        msg = ""
+        resimulate = True
+        terminal_submit = False
+
+        try:
+            if at == ActionType.PLACE_COMPONENT:
+                ctype = ComponentType(str(p["type"]))
+                x = int(p["x"])
+                y = int(p["y"])
+                if not (0 <= x < self.bench.width and 0 <= y < self.bench.height):
+                    raise ValueError(f"Position ({x}, {y}) out of breadboard bounds.")
+                if any(c.x == x and c.y == y for c in self.bench.components):
+                    raise ValueError(f"Cell ({x}, {y}) is already occupied.")
+                if not self._is_sandbox():
+                    rem = self._remaining_component_budget()
+                    if rem.get(ctype.value, 0) <= 0:
+                        raise ValueError(f"Component budget exhausted for {ctype.value}.")
+                comp_id = str(p.get("id") or f"{ctype.value.lower()}_{uuid.uuid4().hex[:6]}")
+                if self.bench.get_component(comp_id) is not None:
+                    comp_id = f"{comp_id}_{uuid.uuid4().hex[:4]}"
+                meta = get_component_meta(ctype)
+                merged_params = dict(meta.default_params)
+                merged_params.update(dict(p.get("params") or {}))
+                comp = ComponentSpec(
+                    id=comp_id,
+                    type=ctype,
+                    label=str(p.get("label") or f"{ctype.value} ({x},{y})"),
+                    x=x,
+                    y=y,
+                    params=merged_params,
+                )
+                self.bench.components.append(comp)
+                msg = f"Placed {ctype.value} '{comp_id}' at ({x}, {y})."
+
+            elif at == ActionType.REMOVE_COMPONENT:
+                cid = str(p["component_id"])
+                comp = self.bench.get_component(cid)
+                if comp is None:
+                    raise ValueError(f"Component '{cid}' not found.")
+                if comp.locked and not self._is_sandbox():
+                    raise ValueError(f"Component '{cid}' is locked and cannot be removed.")
+                self.bench.components = [c for c in self.bench.components if c.id != cid]
+                msg = f"Removed component '{cid}'."
+
+            elif at == ActionType.MOVE_COMPONENT:
+                cid = str(p["component_id"])
+                nx, ny = int(p["x"]), int(p["y"])
+                comp = self.bench.get_component(cid)
+                if comp is None:
+                    raise ValueError(f"Component '{cid}' not found.")
+                if comp.locked and not self._is_sandbox():
+                    raise ValueError(f"Component '{cid}' is locked and cannot be moved.")
+                if not (0 <= nx < self.bench.width and 0 <= ny < self.bench.height):
+                    raise ValueError(f"Target ({nx}, {ny}) out of bounds.")
+                if any(c.x == nx and c.y == ny and c.id != cid for c in self.bench.components):
+                    raise ValueError(f"Target ({nx}, {ny}) already occupied.")
+                comp.x, comp.y = nx, ny
+                msg = f"Moved '{cid}' to ({nx}, {ny})."
+
+            elif at == ActionType.SET_PARAM:
+                cid = str(p["component_id"])
+                comp = self.bench.get_component(cid)
+                if comp is None:
+                    raise ValueError(f"Component '{cid}' not found.")
+                updates = dict(p.get("params") or {})
+                if "param" in p and "value" in p:
+                    updates[str(p["param"])] = p["value"]
+                for k, v in updates.items():
+                    if (k in comp.locked_params) and not self._is_sandbox():
+                        raise ValueError(f"Parameter '{k}' on locked component '{cid}' cannot be modified.")
+                    # Normalize numeric string enums like displacement_dir
+                    if k == "displacement_dir":
+                        v = int(v)
+                    comp.params[k] = v
+                msg = f"Updated '{cid}' params: {updates}."
+
+            elif at == ActionType.ROTATE_COMPONENT:
+                cid = str(p["component_id"])
+                comp = self.bench.get_component(cid)
+                if comp is None:
+                    raise ValueError(f"Component '{cid}' not found.")
+                if comp.type in (ComponentType.HWP, ComponentType.QWP):
+                    delta = float(p.get("delta_deg", 15.0))
+                    cur = float(comp.params.get("angle_deg", 0.0))
+                    comp.params["angle_deg"] = round((cur + delta) % 180.0, 2)
+                    msg = f"Rotated '{cid}' to {comp.params['angle_deg']}°."
+                elif comp.type == ComponentType.BD:
+                    if "displacement_dir" in comp.locked_params and not self._is_sandbox():
+                        raise ValueError(f"BD '{cid}' displacement_dir is locked.")
+                    cur = int(comp.params.get("displacement_dir", 1))
+                    comp.params["displacement_dir"] = -1 if cur >= 0 else 1
+                    msg = f"Flipped BD '{cid}' displacement_dir to {comp.params['displacement_dir']}."
+                elif comp.type in (ComponentType.MIRROR, ComponentType.PBS, ComponentType.BS, ComponentType.DM):
+                    if "orientation" in comp.locked_params and not self._is_sandbox():
+                        raise ValueError(f"'{cid}' orientation is locked.")
+                    cur = str(comp.params.get("orientation", "/"))
+                    comp.params["orientation"] = "\\" if cur == "/" else "/"
+                    msg = f"Toggled '{cid}' orientation to '{comp.params['orientation']}'."
+                elif comp.type == ComponentType.PPKTP:
+                    if "emit_dir" in comp.locked_params and not self._is_sandbox():
+                        raise ValueError("Source emit_dir is locked.")
+                    order = ["E", "S", "W", "N"]
+                    cur = str(comp.params.get("emit_dir", "E"))
+                    comp.params["emit_dir"] = order[(order.index(cur) + 1) % 4]
+                    msg = f"Rotated source emit_dir to {comp.params['emit_dir']}."
+                else:
+                    msg = f"Component '{cid}' ({comp.type.value}) has no rotation toggle."
+
+            elif at == ActionType.BATCH_EDIT:
+                ops = list(p.get("operations") or p.get("ops") or [])
+                if not ops:
+                    raise ValueError("batch_edit requires a non-empty 'operations' list.")
+                snapshot = self.bench.model_copy(deep=True)
+                applied = 0
+                try:
+                    for idx, op in enumerate(ops):
+                        kind = str(op.get("op") or op.get("action_type") or "").lower()
+                        if kind in ("place", "place_component"):
+                            ctype = ComponentType(str(op["type"]))
+                            x, y = int(op["x"]), int(op["y"])
+                            if not (0 <= x < self.bench.width and 0 <= y < self.bench.height):
+                                raise ValueError(f"op[{idx}] place ({x},{y}) out of breadboard bounds.")
+                            if any(c.x == x and c.y == y for c in self.bench.components):
+                                raise ValueError(f"op[{idx}] cell ({x},{y}) already occupied.")
+                            if not self._is_sandbox():
+                                rem = self._remaining_component_budget()
+                                if rem.get(ctype.value, 0) <= 0:
+                                    raise ValueError(f"op[{idx}] component budget exhausted for {ctype.value}.")
+                            comp_id = str(op.get("id") or f"{ctype.value.lower()}_{uuid.uuid4().hex[:6]}")
+                            if self.bench.get_component(comp_id) is not None:
+                                comp_id = f"{comp_id}_{uuid.uuid4().hex[:4]}"
+                            meta = get_component_meta(ctype)
+                            merged = dict(meta.default_params)
+                            merged.update(dict(op.get("params") or {}))
+                            self.bench.components.append(
+                                ComponentSpec(
+                                    id=comp_id,
+                                    type=ctype,
+                                    label=str(op.get("label") or f"{ctype.value} ({x},{y})"),
+                                    x=x,
+                                    y=y,
+                                    params=merged,
+                                )
+                            )
+                        elif kind in ("set_param", "set"):
+                            cid = str(op["component_id"])
+                            comp = self.bench.get_component(cid)
+                            if comp is None:
+                                raise ValueError(f"op[{idx}] component '{cid}' not found.")
+                            updates = dict(op.get("params") or {})
+                            if "param" in op and "value" in op:
+                                updates[str(op["param"])] = op["value"]
+                            for k, v in updates.items():
+                                if (k in comp.locked_params) and not self._is_sandbox():
+                                    raise ValueError(f"op[{idx}] param '{k}' on locked component '{cid}' cannot be modified.")
+                                if k == "displacement_dir":
+                                    v = int(v)
+                                comp.params[k] = v
+                        elif kind in ("move", "move_component"):
+                            cid = str(op["component_id"])
+                            nx, ny = int(op["x"]), int(op["y"])
+                            comp = self.bench.get_component(cid)
+                            if comp is None:
+                                raise ValueError(f"op[{idx}] component '{cid}' not found.")
+                            if comp.locked and not self._is_sandbox():
+                                raise ValueError(f"op[{idx}] component '{cid}' is locked.")
+                            if not (0 <= nx < self.bench.width and 0 <= ny < self.bench.height):
+                                raise ValueError(f"op[{idx}] target ({nx},{ny}) out of bounds.")
+                            if any(c.x == nx and c.y == ny and c.id != cid for c in self.bench.components):
+                                raise ValueError(f"op[{idx}] target ({nx},{ny}) already occupied.")
+                            comp.x, comp.y = nx, ny
+                        elif kind in ("remove", "remove_component"):
+                            cid = str(op["component_id"])
+                            comp = self.bench.get_component(cid)
+                            if comp is None:
+                                raise ValueError(f"op[{idx}] component '{cid}' not found.")
+                            if comp.locked and not self._is_sandbox():
+                                raise ValueError(f"op[{idx}] component '{cid}' is locked.")
+                            self.bench.components = [c for c in self.bench.components if c.id != cid]
+                        else:
+                            raise ValueError(f"op[{idx}] unsupported batch op '{kind}'.")
+                        applied += 1
+                    msg = f"Atomically applied {applied} bench edit operations."
+                except Exception:
+                    # Atomic rollback so bench never ends up half-mutated
+                    self.bench = snapshot
+                    raise
+
+            elif at == ActionType.DIAGNOSE_BENCH:
+                from liangguang.physics.manufacturability import diagnose_bench_manufacturability
+
+                diag = diagnose_bench_manufacturability(self.bench, self.engine, compact=True)
+                resimulate = False
+                msg = (
+                    f"Manufacturability verdict={diag['summary']['verdict']} "
+                    f"(score={diag['summary']['manufacturability_score']:.2f}, "
+                    f"ΔOPL={diag['summary']['max_opl_mismatch_um']} μm, "
+                    f"collisions={diag['summary']['mount_collision_count']})."
+                )
+                self._last_diagnostics = diag
+
+            elif at in (ActionType.MEASURE_COUNTS, ActionType.MEASURE_COINCIDENCE):
+                int_t = float(p.get("integration_time_s", self.bench.integration_time_s))
+                int_t = max(0.01, min(10.0, int_t))
+                if spec.max_integration_s > 0 and (self.integration_used_s + int_t > spec.max_integration_s + 1e-6):
+                    raise ValueError(
+                        f"Requested integration {int_t}s exceeds remaining budget "
+                        f"({max(0.0, spec.max_integration_s - self.integration_used_s):.3f}s)."
+                    )
+                self.last_sim = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=int_t)
+                counts_step = sum(a.counts for a in self.last_sim.apds)
+                self.photons_used += counts_step
+                self.integration_used_s += int_t
+                resimulate = False
+                msg = f"Measured APD counts over {int_t:.3f}s (total counts={counts_step})."
+
+            elif at == ActionType.SCAN_WAVEPLATE:
+                cid = str(p["component_id"])
+                num_pts = int(p.get("num_points", 37))
+                int_t = float(p.get("integration_time_s", 0.05 if spec.hide_exact_probs else 0.5))
+                if spec.max_integration_s > 0:
+                    total_scan_t = int_t * num_pts
+                    if self.integration_used_s + total_scan_t > spec.max_integration_s + 1e-6:
+                        raise ValueError(
+                            f"Scan requires {total_scan_t:.2f}s integration, exceeding remaining budget."
+                        )
+                    self.integration_used_s += total_scan_t
+                scan = run_waveplate_scan(
+                    self.engine,
+                    self.bench,
+                    cid,
+                    num_points=num_pts,
+                    seed=step_seed,
+                    integration_time_s=int_t,
+                )
+                if spec.hide_exact_probs:
+                    # Mask exact probabilities in scan if hidden-state task
+                    for pt in scan.points:
+                        pt.detector_probs = {}
+                    scan.visibility_by_detector = {}
+                self.last_scan = scan
+                self.scan_count += 1
+                self.photons_used += sum(sum(pt.detector_counts.values()) for pt in scan.points)
+                msg = f"Completed 0°–180° waveplate scan on '{cid}' ({len(scan.points)} points)."
+
+            elif at == ActionType.MEASURE_CHSH:
+                hwp_a = str(p.get("hwp_a_id") or "hwp_a")
+                hwp_b = str(p.get("hwp_b_id") or "hwp_b")
+                int_t = float(p.get("integration_time_s", 0.35 if spec.hide_exact_probs else 0.5))
+                total_t = 4.0 * int_t
+                if spec.max_integration_s > 0 and (self.integration_used_s + total_t > spec.max_integration_s + 1e-6):
+                    raise ValueError(f"CHSH 4-setting measurement requires {total_t:.2f}s, exceeding remaining budget.")
+                chsh = evaluate_chsh_experiment(
+                    self.engine,
+                    self.bench,
+                    hwp_a,
+                    hwp_b,
+                    a_deg=float(p.get("a_deg", 0.0)),
+                    a_prime_deg=float(p.get("a_prime_deg", 22.5)),
+                    b_deg=float(p.get("b_deg", 11.25)),
+                    b_prime_deg=float(p.get("b_prime_deg", 33.75)),
+                    integration_time_s=int_t,
+                    seed=step_seed,
+                )
+                if spec.hide_exact_probs:
+                    chsh.s_exact = 0.0
+                self.last_chsh = chsh
+                self.integration_used_s += total_t
+                # Account for singles counts across 4 settings
+                sim_now = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=int_t)
+                self.photons_used += 4 * sum(a.counts for a in sim_now.apds)
+                msg = f"Measured 4-setting CHSH S = {chsh.s_measured:.4f} ± {chsh.s_stderr:.4f}."
+
+            elif at == ActionType.SUBMIT_TOMOGRAPHY:
+                self.submitted_payload = {
+                    "rho_re": p["rho_re"],
+                    "rho_im": p["rho_im"],
+                }
+                terminal_submit = True
+                msg = "Submitted reconstructed 2×2 density matrix for RLVR verification."
+
+            elif at == ActionType.SUBMIT_ESTIMATE:
+                val = p.get("phase_deg", p.get("value"))
+                if val is None:
+                    raise ValueError("submit_estimate requires 'phase_deg' or 'value'.")
+                self.submitted_payload = {"phase_deg": float(val)}
+                terminal_submit = True
+                msg = f"Submitted parameter estimate: {float(val):.3f}°."
+
+            elif at == ActionType.SUBMIT_CHSH:
+                self.submitted_payload = {
+                    "s_estimate": float(p["s_estimate"]),
+                    "is_entangled": bool(p["is_entangled"]),
+                }
+                terminal_submit = True
+                msg = f"Submitted CHSH estimate S={float(p['s_estimate']):.4f}, entangled={bool(p['is_entangled'])}."
+
+            elif at == ActionType.SUBMIT_SOLUTION:
+                if "rho_re" in p and "rho_im" in p:
+                    self.submitted_payload = {"rho_re": p["rho_re"], "rho_im": p["rho_im"]}
+                elif "phase_deg" in p:
+                    self.submitted_payload = {"phase_deg": float(p["phase_deg"])}
+                elif "s_estimate" in p:
+                    self.submitted_payload = {
+                        "s_estimate": float(p["s_estimate"]),
+                        "is_entangled": bool(p.get("is_entangled", float(p["s_estimate"]) > 2.0)),
+                    }
+                terminal_submit = True
+                msg = "Submitted optical bench solution for RLVR verification."
+
+        except Exception as exc:
+            action_ok = False
+            msg = str(exc)
+
+        if resimulate:
+            # In hide_exact_probs tasks, only update beam geometry on manipulation actions without giving free high-count readouts
+            sim_t = 0.005 if (spec.hide_exact_probs and at not in (ActionType.MEASURE_COUNTS, ActionType.MEASURE_COINCIDENCE)) else self.bench.integration_time_s
+            self.last_sim = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=sim_t)
+
+        self.last_action_result = {"ok": action_ok, "action_type": at.value, "message": msg}
+
+        terminated = False
+        truncated = False
+        reward = 0.0
+        verification: VerificationReport | None = None
+
+        if not self._is_sandbox():
+            if terminal_submit:
+                verification = self.verify()
+                reward = verification.total_reward
+                terminated = True
+                self.done = True
+            elif self.step_count >= spec.max_steps:
+                verification = self.verify()
+                reward = verification.total_reward
+                truncated = True
+                self.done = True
+            else:
+                # Tiny negative step penalty for illegal actions; sparse RLVR terminal reward otherwise
+                reward = -0.02 if not action_ok else 0.0
+
+        self.cumulative_reward = round(self.cumulative_reward + reward, 5)
+        obs = self.observe()
+
+        # Append canonical trajectory step (silent recorder)
+        self.trajectory_steps.append(
+            TrajectoryStep(
+                step_idx=self.step_count,
+                timestamp=_utc_now(),
+                state_hash=obs.state_hash,
+                thought=action.thought,
+                action=action,
+                observation_summary={
+                    "apd_counts": {a.detector_id: a.counts for a in obs.apds},
+                    "apd_probs": {a.detector_id: a.exact_prob for a in obs.apds} if not spec.hide_exact_probs else {},
+                    "coincidences": {f"{c.apd_a}-{c.apd_b}": c.counts for c in obs.coincidences},
+                    "visibility": obs.global_visibility,
+                    "snr_db": obs.snr_db,
+                    "pump_ok": obs.pump_suppression_ok,
+                    "photons_used": obs.photons_used,
+                    "integration_used_s": obs.integration_used_s,
+                    "action_ok": action_ok,
+                    "message": msg,
+                },
+                bench_snapshot=self.bench.sanitized(),
+                reward=reward,
+                cumulative_reward=self.cumulative_reward,
+                verifier=verification,
+                done=self.done,
+            )
+        )
+
+        info: dict[str, Any] = {
+            "action_ok": action_ok,
+            "message": msg,
+            "verification": verification.model_dump() if verification else None,
+        }
+        if at == ActionType.DIAGNOSE_BENCH and hasattr(self, "_last_diagnostics"):
+            info["diagnostics"] = self._last_diagnostics
+        return obs, reward, terminated, truncated, info
+
+    def verify(self) -> VerificationReport:
+        """Run authoritative zero-hallucination RLVR Verifier against internal physics state."""
+        assert self.task is not None
+        if self._is_sandbox():
+            sim = self.engine.simulate(self.bench, seed=self.seed + 7919, deterministic_counts=True)
+            report = VerificationReport(
+                task_id=self.task.spec.task_id,
+                seed=self.seed,
+                passed=sim.energy_conserved and sim.pump_suppression_ok,
+                hard_constraints_passed=sim.energy_conserved,
+                total_reward=1.0 if (sim.energy_conserved and sim.pump_suppression_ok) else 0.5,
+                physics_score=sim.global_visibility,
+                efficiency_score=1.0,
+                metrics={
+                    "total_detected_prob": sim.total_detected_prob,
+                    "global_visibility": sim.global_visibility,
+                    "snr_db": sim.snr_db,
+                    "chsh_exact": sim.chsh_exact,
+                    "concurrence": sim.concurrence,
+                },
+                summary="自由实验台物理守恒校验通过。" if sim.energy_conserved else "能量守恒异常。",
+                verification_hash="sandbox",
+            )
+            self.last_verification = report
+            return report
+
+        report = self.verifier.verify(
+            task=self.task,
+            bench=self.bench,
+            steps_used=self.step_count,
+            photons_used=self.photons_used,
+            integration_used_s=self.integration_used_s,
+            submitted_payload=self.submitted_payload,
+            scan_count=self.scan_count,
+        )
+        self.last_verification = report
+        return report
+
+    def get_trajectory(self) -> EpisodeTrajectory:
+        """Export the complete canonical episode trajectory."""
+        assert self.task is not None
+        final_v = self.last_verification
+        return EpisodeTrajectory(
+            episode_id=self.episode_id,
+            task_id=self.task.spec.task_id,
+            tier=self.task.spec.tier,
+            seed=self.seed,
+            actor_type=self.actor_type,
+            model_name=self.model_name,
+            created_at=self.created_at,
+            updated_at=_utc_now(),
+            task_prompt=self.task.task_prompt,
+            passed=bool(final_v.passed) if final_v else False,
+            final_reward=float(final_v.total_reward) if final_v else self.cumulative_reward,
+            total_steps=self.step_count,
+            photons_used=self.photons_used,
+            final_verification=final_v,
+            steps=list(self.trajectory_steps),
+            metadata={
+                "integration_used_s": round(self.integration_used_s, 4),
+                "scan_count": self.scan_count,
+            },
+        )
