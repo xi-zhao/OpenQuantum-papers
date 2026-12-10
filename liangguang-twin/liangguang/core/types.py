@@ -87,6 +87,7 @@ class BenchState(BaseModel):
 
     width: int = 16
     height: int = 9
+    graph_metadata: dict[str, Any] = Field(default_factory=dict)
     grid_pitch_mm: float = 25.0  # Standard M6 optical breadboard pitch (25 mm)
     beam_height_mm: float = 100.0  # Standard optical axis height above M6 breadboard (100 mm)
     components: list[ComponentSpec] = Field(default_factory=list)
@@ -99,6 +100,7 @@ class BenchState(BaseModel):
         return BenchState(
             width=self.width,
             height=self.height,
+            graph_metadata=dict(self.graph_metadata),
             grid_pitch_mm=self.grid_pitch_mm,
             beam_height_mm=self.beam_height_mm,
             components=[c.sanitized() for c in self.components],
@@ -293,6 +295,7 @@ class TaskSpec(BaseModel):
 class ActionType(str, Enum):
     """Structured tool / environment action verbs."""
 
+    APPLY_OPTICAL_GRAPH = "apply_optical_graph"
     PLACE_COMPONENT = "place_component"
     REMOVE_COMPONENT = "remove_component"
     MOVE_COMPONENT = "move_component"

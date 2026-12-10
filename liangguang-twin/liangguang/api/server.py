@@ -13,6 +13,8 @@ from pydantic import BaseModel, Field
 
 from liangguang.agents.baselines import create_agent
 from liangguang.agents.benchmark import run_benchmark
+from liangguang.core.optical_graph import OpticalGraph
+from liangguang.physics.layout import compiled_payload, dual_blueprint
 from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import Action, ActionType, BenchState, ComponentType
 from liangguang.env.environment import LiangGuangEnv
@@ -271,6 +273,18 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "tasks_count": len(list_task_specs()),
             "trajectory_stats": store.stats(),
         }
+
+    @app.post("/api/optical-graph/compile")
+    def compile_graph(graph: OpticalGraph) -> dict[str, Any]:
+        try:
+            return compiled_payload(graph)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.get("/api/sessions/{session_id}/dual-blueprint")
+    def get_dual_blueprint(session_id: str, theme: str = Query("print", pattern="^(print|dark)$")) -> dict[str, Any]:
+        env = get_env(session_id)
+        return dual_blueprint(env.observe().bench, env.last_sim if env._is_sandbox() else None, theme)
 
     @app.get("/api/catalog")
     def get_catalog() -> list[dict[str, Any]]:

@@ -1,0 +1,516 @@
+"""Port-level optical netlist and composable spatial routing primitives."""
+
+from __future__ import annotations
+
+import math
+from collections import defaultdict, deque
+from graphlib import CycleError, TopologicalSorter
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.types import BenchState, ComponentType as T, Direction
+from liangguang.physics.engine import bd_displacement_delta, reflect_dir
+
+STOCK = ("16x9", "24x9", "28x9", "32x12", "36x14")
+Stock = Literal["16x9", "24x9", "28x9", "32x12", "36x14"]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False, validate_assignment=True)
+
+
+class OpticalNode(StrictModel):
+    node_id: str = Field(min_length=1)
+    type: T
+    label: str = ""
+    params: dict[str, Any] = Field(default_factory=dict)
+    physical_id: str | None = None
+    tunable_params: list[str] = Field(default_factory=list)
+    slot_id: str | None = None
+    role: Literal["source", "optic", "detect", "reject", "dump"] = "optic"
+    rail: int | None = Field(default=None, ge=-63, le=63)
+    stage_hint: int | None = Field(default=None, ge=-63, le=63)
+
+
+class OpticalEdge(StrictModel):
+    src_node: str
+    src_port: Literal["out", "t", "r", "o", "e", "signal", "idler"]
+    dst_node: str
+    dst_port: Literal["in", "in_a", "in_b"] = "in"
+    arm: str = "signal"
+
+
+class OpticalGraph(StrictModel):
+    graph_id: str = Field(min_length=1)
+    family: Literal["bd_array", "mzi", "entangled_dual_arm", "general"] = "general"
+    breadboard_stock: Stock = "16x9"
+    nodes: list[OpticalNode] = Field(default_factory=list, max_length=36 * 14)
+    edges: list[OpticalEdge] = Field(default_factory=list, max_length=4 * 36 * 14)
+    protocol: dict[str, Any] = Field(default_factory=dict)
+
+
+class LayoutConflict(StrictModel):
+    code: str
+    severity: Literal["error", "warning"] = "error"
+    node_ids: list[str] = Field(default_factory=list)
+    message: str
+    suggestion: str
+
+
+class GraphValidation(StrictModel):
+    valid: bool
+    logical_node_count: int
+    physical_optic_count: int
+    conflicts: list[LayoutConflict]
+
+
+def output_rays(node, incoming, reverse=False):
+    """Yield port, propagation direction and first grid step (including walkoff).
+
+    A splitter's t/r labels name fixed spatial exits relative to input A.
+    """
+    d = incoming
+    if node.type == T.PPKTP:
+        d = Direction(node.params.get("emit_dir", "E"))
+        yield "signal", d, d.delta()
+        if node.params.get("spdc_mode") == "entangled":
+            d = Direction(node.params.get("idler_dir", "S"))
+            yield "idler", d, d.delta()
+    elif node.type == T.BD:
+        yield "o", d, d.delta()
+        yield "e", d, bd_displacement_delta(d, node.params.get("displacement_dir", 1))
+    elif node.type in (T.BS, T.PBS, T.MIRROR):
+        r = reflect_dir(d, node.params.get("orientation", "/"))
+        if node.type == T.MIRROR:
+            yield "out", r, r.delta()
+        else:
+            yield "r" if reverse else "t", d, d.delta()
+            if not node.params.get("beam_dump_reflected"):
+                yield "t" if reverse else "r", r, r.delta()
+    elif node.type != T.APD:
+        yield "out", d, d.delta()
+
+
+def open_inputs(graph):
+    """Entrance nodes of passive subassemblies that have no attached PPKTP."""
+    destinations = {e.dst_node for e in graph.edges}
+    sources = {n.node_id for n in graph.nodes if n.type == T.PPKTP}
+    return sorted({e.src_node for e in graph.edges} - destinations - sources)
+
+
+def trace_connections(nodes, positions, open_entrances=()):
+    """Trace nearest intersections independently of input polarization or intensity."""
+    grid = {positions[n.node_id]: n for n in nodes}
+    if not grid:
+        return []
+    xs, ys = zip(*grid)
+    xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+    queue = deque(
+        (n, Direction.E, "signal") for n in nodes if n.type == T.PPKTP or n.node_id in open_entrances
+    )
+    visited, links = set(), {}
+    while queue:
+        n, d, arm = queue.popleft()
+        key = n.node_id, d, arm
+        if key in visited:
+            continue
+        visited.add(key)
+        # Horizontal incidence defines the A input of a two-input cube.
+        reverse = n.type in (T.PBS, T.BS) and d in (Direction.N, Direction.S)
+        for port, direction, (dx, dy) in output_rays(n, d, reverse):
+            x, y = positions[n.node_id]
+            x, y = x + dx, y + dy
+            sx, sy = direction.delta()
+            next_arm = port if n.type == T.PPKTP else arm
+            while xmin <= x <= xmax and ymin <= y <= ymax:
+                dest = grid.get((x, y))
+                if dest:
+                    if dest.type in (T.BS, T.PBS):
+                        dp = "in_a" if sx else "in_b"
+                    else:
+                        dp = "in"
+                    links[n.node_id, port, dest.node_id, next_arm] = OpticalEdge(
+                        src_node=n.node_id, src_port=port, dst_node=dest.node_id, dst_port=dp, arm=next_arm
+                    )
+                    queue.append((dest, direction, next_arm))
+                    break
+                x, y = x + sx, y + sy
+    return list(links.values())
+
+
+def resolved_physical_ids(graph):
+    """Infer contiguous uniform plates or crystals in BD arrays unless IDs are explicit."""
+    resolved = {n.node_id: n.physical_id or n.node_id for n in graph.nodes}
+    if graph.family != "bd_array":
+        return resolved
+    layers = defaultdict(list)
+    for n in graph.nodes:
+        if (
+            n.physical_id is None
+            and n.type in (T.HWP, T.QWP, T.BD)
+            and n.rail is not None
+            and n.stage_hint is not None
+        ):
+            layers[n.stage_hint, n.type].append(n)
+    for layer in layers.values():
+        prev = first = None
+        for n in sorted(layer, key=lambda node: node.rail):
+            if prev and n.rail == prev.rail + 1 and n.params == prev.params:
+                resolved[n.node_id] = first.node_id
+            else:
+                first = n
+            prev = n
+    return resolved
+
+
+def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
+    try:
+        graph = OpticalGraph.model_validate(graph)
+    except ValidationError as exc:
+        return GraphValidation(
+            valid=False,
+            logical_node_count=0,
+            physical_optic_count=0,
+            conflicts=[
+                LayoutConflict(
+                    code="INVALID_SCHEMA",
+                    message=str(exc),
+                    suggestion="Correct the indicated optical graph fields.",
+                )
+            ],
+        )
+    nodes, physical, conflicts = {}, {}, []
+
+    def issue(code, ids, message):
+        conflicts.append(
+            LayoutConflict(
+                code=code,
+                node_ids=ids,
+                message=message,
+                suggestion="Check the indicated nodes and port assignments.",
+            )
+        )
+
+    resolved = resolved_physical_ids(graph)
+    for n in graph.nodes:
+        # Routing and transfer settings must have the same types as engine inputs.
+        for k, v in n.params.items():
+            schema = next((s for s in COMPONENT_CATALOG[n.type].param_schemas if s.name == k), None)
+            if (
+                schema
+                and schema.kind in ("float", "int")
+                and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v))
+            ):
+                issue("INVALID_SETTING", [n.node_id], f"{k} must be a finite number.")
+        if n.type == T.PPKTP and any(
+            n.params.get(key, default) not in ("E", "S", "N", "W")
+            for key, default in [("emit_dir", "E"), ("idler_dir", "S")]
+        ):
+            issue("INVALID_SETTING", [n.node_id], "Invalid source direction.")
+        if n.type == T.BD and (
+            n.params.get("displaced_pol", "V") not in ("H", "V")
+            or n.params.get("displacement_dir", 1) not in (-1, 1)
+        ):
+            issue("INVALID_SETTING", [n.node_id], "Invalid crystal displacement.")
+        if "clear_aperture_mm" in n.params:
+            diameter = n.params["clear_aperture_mm"]
+            if not isinstance(diameter, (float, int)) or not math.isfinite(diameter) or diameter <= 0:
+                issue("INVALID_SETTING", [n.node_id], "Aperture diameter must be positive and finite.")
+        if n.node_id in nodes:
+            issue("DUPLICATE_NODE", [n.node_id], "Logical node ID is repeated.")
+        nodes[n.node_id] = n
+        pid = resolved[n.node_id]
+        if pid in physical:
+            first = physical[pid]
+            if (first.type, first.params) != (n.type, n.params):
+                issue(
+                    "PHYSICAL_SETTING_CONFLICT",
+                    [first.node_id, n.node_id],
+                    f"Incompatible settings on {pid}.",
+                )
+            if first.stage_hint != n.stage_hint:
+                issue(
+                    "PHYSICAL_STATION_CONFLICT",
+                    [first.node_id, n.node_id],
+                    "Shared optic spans multiple stations.",
+                )
+        physical[pid] = n
+    sources = [n.node_id for n in graph.nodes if n.type == T.PPKTP]
+    if len(sources) > 1:
+        issue("MULTIPLE_SOURCES", sources, "The engine supports one heralded or entangled PPKTP input.")
+    # Use a shared optic only when the group fits even before mount packing.
+    by_id = defaultdict(list)
+    for n in graph.nodes:
+        by_id[resolved[n.node_id]].append(n)
+    for group in by_id.values():
+        if len(group) < 2 or any(n.rail is None for n in group):
+            continue
+        node = group[0]
+        aperture = node.params.get("clear_aperture_mm", 16.0 if node.type == T.BD else 22.0)
+        span = (max(n.rail for n in group) - min(n.rail for n in group)) * (
+            4.0 if graph.family == "bd_array" else 25.0
+        )
+        if not isinstance(aperture, (float, int)) or span >= aperture:
+            issue(
+                "APERTURE_EXCEEDED",
+                [n.node_id for n in group],
+                "Beam center span exceeds the shared clear aperture.",
+            )
+    seen, inputs = {}, defaultdict(list)
+    order = TopologicalSorter()
+    for e in graph.edges:
+        if e.src_node not in nodes or e.dst_node not in nodes:
+            issue("UNKNOWN_NODE", [e.src_node, e.dst_node], "Edge references a missing node.")
+            continue
+        src, dst = nodes[e.src_node], nodes[e.dst_node]
+        key = src.node_id, e.src_port, e.arm
+        if key in seen or any(
+            a == src.node_id and p == e.src_port and dest != dst.node_id for (a, p, _), dest in seen.items()
+        ):
+            issue("PORT_FAN_OUT", [src.node_id], "A spatial exit has multiple destinations.")
+        seen[key] = dst.node_id
+        ports = {
+            T.PPKTP: {"signal", "idler"} if src.params.get("spdc_mode") == "entangled" else {"signal"},
+            T.BD: {"o", "e"},
+            T.PBS: {"r", "t"},
+            T.BS: {"r", "t"},
+            T.APD: set(),
+        }.get(src.type, {"out"})
+        if e.arm not in ("signal", "idler") or (src.type == T.PPKTP and e.arm != e.src_port):
+            issue("INVALID_ARM", [src.node_id], "Edge arm disagrees with the source output.")
+        if e.src_port not in ports or dst.type == T.PPKTP:
+            issue("INVALID_PORT", [src.node_id, dst.node_id], "Port unavailable on this device.")
+        if dst.type not in (T.BS, T.PBS) and e.dst_port != "in":
+            issue("INVALID_INPUT", [dst.node_id], "Use the single spatial input.")
+        inputs[
+            dst.node_id, "in_a" if dst.type in (T.BS, T.PBS) and e.dst_port == "in" else e.dst_port, e.arm
+        ].append(e)
+        order.add(dst.node_id, src.node_id)
+    for (nid, port, arm), edges in inputs.items():
+        # Two adjacent BD exits can coherently occupy one spatial mode.
+        if len(edges) > 1 and sum(e.src_port != "e" for e in edges) > 1:
+            issue("PORT_FAN_IN", [nid], f"Conflicting inputs on {port} ({arm}).")
+    try:
+        tuple(order.static_order())
+    except CycleError:
+        issue("CYCLIC_GRAPH", [], "A finite single-pass layout requires an acyclic port graph.")
+    return GraphValidation(
+        valid=not conflicts,
+        logical_node_count=len(graph.nodes),
+        physical_optic_count=len(physical),
+        conflicts=conflicts,
+    )
+
+
+def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
+    """Import visible component settings and trace their actual spatial connectivity."""
+    stock = next(
+        (s for s in STOCK if all(a <= int(b) for a, b in zip((bench.width, bench.height), s.split("x")))),
+        STOCK[-1],
+    )
+    nodes = []
+    for c in bench.components:
+        params = dict(c.params)
+        role = {T.PPKTP: "source", T.APD: "detect"}.get(c.type, "optic")
+        annotations = bench.graph_metadata.get("node_annotations", {}).get(c.id, {"role": role})
+        nodes.append(
+            OpticalNode(
+                node_id=c.id,
+                type=c.type,
+                label=c.label,
+                physical_id=params.pop("physical_id", None),
+                rail=c.y,
+                stage_hint=c.x,
+                params=params,
+                **annotations,
+            )
+        )
+    family = "bd_array" if any(n.type == T.BD for n in nodes) else "general"
+    if any(n.params.get("spdc_mode") == "entangled" for n in nodes):
+        family = "entangled_dual_arm"
+    elif sum(n.type == T.BS for n in nodes) >= 2:
+        family = "mzi"
+    meta = bench.graph_metadata
+    protocol = dict(meta.get("protocol", {}))
+    protocol["bench_environment"] = bench.model_dump(
+        include={
+            "width",
+            "height",
+            "grid_pitch_mm",
+            "beam_height_mm",
+            "ambient_temp_c",
+            "integration_time_s",
+            "coincidence_window_ns",
+        }
+    )
+    graph = OpticalGraph(
+        graph_id=meta.get("graph_id", "bench"),
+        family=meta.get("family", family),
+        breadboard_stock=meta.get("breadboard_stock", stock),
+        nodes=nodes,
+        protocol=protocol,
+    )
+    graph.protocol.update(retain_walkoff=True, retain_stage_setting=True)
+    graph.edges = trace_connections(
+        nodes, {n.node_id: (n.stage_hint, n.rail) for n in nodes}, meta.get("open_inputs", ())
+    )
+    return graph
+
+
+def _append(graph, nodes):
+    combined = graph.nodes + nodes
+    positions = {n.node_id: (n.stage_hint, n.rail) for n in combined}
+    if len(set(positions.values())) != len(combined) or any(None in xy for xy in positions.values()):
+        raise ValueError("Block attachment needs distinct, positioned rail/stage intersections.")
+    edges = trace_connections(combined, positions, open_inputs(graph))
+    if any(e not in edges for e in graph.edges):
+        raise ValueError("New block would intercept an existing connection.")
+    graph.nodes, graph.edges = combined, edges
+    return graph
+
+
+def _next(graph):
+    return 1 + max((n.stage_hint for n in graph.nodes if n.stage_hint is not None), default=-1)
+
+
+def add_source_chain(graph, rail=0, with_lens=False, source_params=None, prefix=""):
+    types = [T.PPKTP, T.DM, T.IF] + ([T.LENS] if with_lens else [])
+    return _append(
+        graph,
+        [
+            OpticalNode(
+                node_id=prefix + t.value.lower(),
+                type=t,
+                stage_hint=i,
+                rail=rail,
+                params=(source_params or {}) if i == 0 else {},
+                role="optic" if i else "source",
+            )
+            for i, t in enumerate(types)
+        ],
+    )
+
+
+def add_bd_rail_layer(
+    graph,
+    rails,
+    coin_angles_by_rail,
+    bd_displaced_pol,
+    bd_dir,
+    ppbs_loss_by_rail=None,
+    share_uniform_optics=True,
+):
+    """Add optional local HWP coins, PPBS transmission and a conditional displacement."""
+    col, nodes = _next(graph), []
+    rails = list(rails)
+    layers = [
+        (T.HWP, {r: {"angle_deg": a} for r, a in coin_angles_by_rail.items()}),
+        (
+            T.PBS,
+            {
+                r: {"t_h": 1.0, "t_v": v, "beam_dump_reflected": True}
+                for r, v in (ppbs_loss_by_rail or {}).items()
+            },
+        ),
+        (T.BD, {r: {"displaced_pol": bd_displaced_pol, "displacement_dir": bd_dir} for r in rails}),
+    ]
+    for typ, settings in layers:
+        groups = {}
+        for r, params in sorted(settings.items()):
+            nid = f"{typ.value.lower()}_{col}_{r}"
+            pid = groups.setdefault(tuple(sorted(params.items())), nid) if share_uniform_optics else nid
+            nodes.append(
+                OpticalNode(node_id=nid, type=typ, rail=r, stage_hint=col, params=params, physical_id=pid)
+            )
+        col += bool(settings)
+    return _append(graph, nodes)
+
+
+def add_detector_bank(graph, rails, with_fc_smf=True, stage=None, prefix="", direction="E"):
+    col = _next(graph) if stage is None else stage
+    types = ([T.FC, T.SMF] if with_fc_smf else []) + [T.APD]
+    dx, dy = Direction(direction).delta()
+    return _append(
+        graph,
+        [
+            OpticalNode(
+                node_id=f"{prefix}{t.value.lower()}_{r}",
+                type=t,
+                rail=r + i * dy,
+                stage_hint=col + i * dx,
+                role="detect" if t == T.APD else "optic",
+            )
+            for r in rails
+            for i, t in enumerate(types)
+        ],
+    )
+
+
+def add_polarization_analyzer(
+    graph,
+    rail=0,
+    qwp_angle_deg=None,
+    hwp_angle_deg=0.0,
+    prefix="an_",
+    reflected_clearance=1,
+    orientation="\\",
+):
+    col = _next(graph)
+    nodes = []
+    for t, a in [(T.QWP, qwp_angle_deg), (T.HWP, hwp_angle_deg)]:
+        if a is not None:
+            nodes.append(
+                OpticalNode(
+                    node_id=prefix + t.value, type=t, rail=rail, stage_hint=col, params={"angle_deg": a}
+                )
+            )
+            col += 1
+    nodes.append(
+        OpticalNode(
+            node_id=prefix + "PBS", type=T.PBS, rail=rail, stage_hint=col, params={"orientation": orientation}
+        )
+    )
+    sign = 1 if orientation == "\\" else -1
+    for i, t in enumerate((T.FC, T.SMF, T.APD), 1):
+        for port, x, y in [("t", col + i, rail), ("r", col, rail + sign * (reflected_clearance + i - 1))]:
+            nodes.append(
+                OpticalNode(
+                    node_id=f"{prefix}{port}_{t.value}",
+                    type=t,
+                    stage_hint=x,
+                    rail=y,
+                    role="detect" if t == T.APD else "optic",
+                )
+            )
+    return _append(graph, nodes)
+
+
+def add_mzi_core(
+    graph, upper_optics, lower_optics, ref_mirror_stage_mm=0.0, rail=None, separation=3, prefix=""
+):
+    """Rectangular MZI with horizontal inserts. OpticalNode inserts retain their IDs."""
+    x = _next(graph)
+    y = graph.nodes[-1].rail if rail is None and graph.nodes else (rail or 0)
+    end = x + max(1, len(upper_optics), len(lower_optics)) + 1
+    upper = y - separation
+
+    def fixed(name, t, col, row, **params):
+        return OpticalNode(
+            node_id=prefix + name, type=t, stage_hint=col, rail=row, params={"orientation": "/", **params}
+        )
+
+    nodes = [
+        fixed("BS1", T.BS, x, y),
+        fixed("M_ref", T.MIRROR, x, upper, stage_offset_mm=ref_mirror_stage_mm),
+        fixed("M_evo", T.MIRROR, end, y),
+        fixed("BS2", T.BS, end, upper),
+    ]
+    for row, optics in [(upper, upper_optics), (y, lower_optics)]:
+        for i, optic in enumerate(optics, 1):
+            n = OpticalNode.model_validate(optic).model_copy(deep=True)
+            n.rail, n.stage_hint = row, x + i
+            nodes.append(n)
+    _append(graph, nodes)
+    return graph

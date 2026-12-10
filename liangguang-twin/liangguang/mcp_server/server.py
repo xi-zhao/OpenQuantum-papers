@@ -25,6 +25,10 @@ except ImportError:  # pragma: no cover - mcp 1.x fallback
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
 from liangguang.core.catalog import COMPONENT_CATALOG
+from fastapi.encoders import jsonable_encoder
+from liangguang.core.optical_graph import OpticalGraph
+from liangguang.physics.layout import compiled_payload, dual_blueprint
+from liangguang.physics.experiment_design import optimize_optical_graph_continuous
 from liangguang.core.types import Action, ActionType
 from liangguang.env.environment import LiangGuangEnv
 from liangguang.physics.experiment_design import inverse_design_bench, list_sweepable_parameters, run_2d_parameter_sweep
@@ -410,6 +414,82 @@ def inverse_design_experiment(
     # Strip verbose bench dump from default compact response while keeping full optimized_params
     res_out = {k: v for k, v in res.items() if k != "optimized_bench"}
     return json.dumps(res_out, ensure_ascii=False)
+
+
+@mcp.tool()
+def compile_optical_graph(
+    graph_json: str,
+    optimize_continuous: bool = False,
+    goal_type: str = "apd_distribution",
+    target_distribution: list[float] | None = None,
+    target_state: str | None = None,
+    target_bloch: list[float] | None = None,
+    max_iter: int = 100,
+    robust_sigma_deg: float = 0.35,
+    stage_travel_mm: float = 25.0,
+) -> str:
+    """Compile a standalone sandbox netlist, optionally with a bounded continuous search."""
+    graph = OpticalGraph.model_validate_json(graph_json)
+    if optimize_continuous:
+        result = optimize_optical_graph_continuous(
+            graph,
+            goal_type,
+            target_distribution,
+            target_state,
+            target_bloch,
+            robust_sigma_deg,
+            stage_travel_mm,
+            max_iter,
+        )
+    else:
+        result = compiled_payload(graph, stage_travel_mm)
+    return json.dumps(jsonable_encoder(result), ensure_ascii=False)
+
+
+@mcp.tool()
+def apply_optical_graph(session_id: str, graph_json: str, thought: str = "") -> str:
+    """Apply one budgeted graph action to an active episode."""
+    env = _get_session(session_id)
+    _, reward, terminated, truncated, info = env.step(
+        Action(
+            action_type=ActionType.APPLY_OPTICAL_GRAPH,
+            params={"graph_json": graph_json},
+            thought=thought,
+        )
+    )
+    return json.dumps(
+        {
+            "info": jsonable_encoder(info),
+            "reward": reward,
+            "terminated": terminated,
+            "truncated": truncated,
+            "observation": env.observe_compact(),
+        },
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def export_dual_blueprint(session_id: str, output_dir: str = "data/blueprints", theme: str = "print") -> str:
+    """Write the linked logical and millimetre drawings and complete physical BOM."""
+    env = _get_session(session_id)
+    data = dual_blueprint(env.observe().bench, env.last_sim if env._is_sandbox() else None, theme)
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for key, suffix, content in [
+        ("schematic_svg", "schematic.svg", data["schematic_svg"]),
+        ("physical_mm_svg", "physical_mm.svg", data["physical_mm_svg"]),
+        (
+            "bom_json",
+            "bom.json",
+            json.dumps(data["physical_layout_summary"]["physical_optics"], ensure_ascii=False, indent=2),
+        ),
+    ]:
+        path = root / f"{session_id}_{suffix}"
+        path.write_text(content, encoding="utf-8")
+        paths[key] = str(path.resolve())
+    return json.dumps(paths, ensure_ascii=False)
 
 
 @mcp.tool()

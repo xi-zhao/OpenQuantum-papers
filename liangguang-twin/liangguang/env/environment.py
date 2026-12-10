@@ -16,6 +16,8 @@ from datetime import datetime, timezone
 from typing import Any
 
 from liangguang.core.catalog import get_component_meta
+from liangguang.core.optical_graph import OpticalGraph, LayoutConflict
+from liangguang.physics.layout import compile_physical_layout
 from liangguang.core.types import (
     Action,
     ActionType,
@@ -100,8 +102,8 @@ class LiangGuangEnv:
         bench_size: tuple[int, int] | None = None,
     ) -> Observation:
         """Reset environment to either a parameterized RLVR task or a free-build sandbox preset."""
-        if bench_size is not None and (task_id or tuple(bench_size) not in {(16, 9), (24, 9), (28, 9), (32, 12)}):
-            raise ValueError("Choose a stocked sandbox breadboard: 16×9, 24×9, 28×9, or 32×12.")
+        if bench_size is not None and (task_id or tuple(bench_size) not in {(16, 9), (24, 9), (28, 9), (32, 12), (36, 14)}):
+            raise ValueError("Choose a stocked sandbox breadboard: 16×9, 24×9, 28×9, 32×12, or 36×14.")
         self.episode_id = f"ep_{uuid.uuid4().hex[:12]}"
         self.seed = int(seed)
         self.step_count = 0
@@ -352,8 +354,80 @@ class LiangGuangEnv:
         resimulate = True
         terminal_submit = False
 
+        layout_conflicts = []
         try:
-            if at == ActionType.PLACE_COMPONENT:
+            if at == ActionType.APPLY_OPTICAL_GRAPH:
+                raw = p.get("graph", p.get("graph_json"))
+                graph = (
+                    OpticalGraph.model_validate_json(raw)
+                    if isinstance(raw, str)
+                    else OpticalGraph.model_validate(raw)
+                )
+                layout = compile_physical_layout(graph)
+                layout_conflicts = list(layout.conflicts)
+                candidate = layout.bench
+                if candidate is None:
+                    raise ValueError("; ".join(c.message for c in layout_conflicts))
+                if not self._is_sandbox():
+                    initial = self.task.initial_bench
+                    violations = []
+                    if (candidate.width, candidate.height) != (initial.width, initial.height) or (
+                        graph.breadboard_stock != f"{initial.width}x{initial.height}"
+                    ):
+                        layout_conflicts.append(
+                            LayoutConflict(
+                                code="BREADBOARD_STOCK",
+                                message="Challenge board size is fixed.",
+                                suggestion="Select the challenge board.",
+                            )
+                        )
+                    for c in candidate.components:
+                        old = initial.get_component(c.id)
+                        if old is None:
+                            continue
+                        if old.type != c.type:
+                            layout_conflicts.append(
+                                LayoutConflict(
+                                    code="COMPONENT_ID_REUSED",
+                                    node_ids=[c.id],
+                                    message="Initial component ID has changed device type.",
+                                    suggestion="Use a new component ID.",
+                                )
+                            )
+                        c.hidden_params = dict(old.hidden_params)
+                        c.locked, c.locked_params = old.locked, list(old.locked_params)
+                    self.verifier._check_locked_integrity(self.task, candidate, violations)
+                    self.verifier._check_legality_and_geometry(candidate, violations)
+                    self.verifier._check_budgets(
+                        self.task,
+                        candidate,
+                        self.step_count,
+                        self.photons_used,
+                        self.integration_used_s,
+                        violations,
+                    )
+                    layout_conflicts.extend(
+                        LayoutConflict(
+                            code=v.code,
+                            message=v.message,
+                            node_ids=[v.component_id] if v.component_id else [],
+                            suggestion="Respect the challenge constraints.",
+                        )
+                        for v in violations
+                    )
+                if any(c.severity == "error" for c in layout_conflicts):
+                    raise ValueError("; ".join(c.message for c in layout_conflicts))
+                # Complete the simulation before swapping either half of the episode state.
+                integration = 0.005 if spec.hide_exact_probs else self.bench.integration_time_s
+                candidate.integration_time_s = self.bench.integration_time_s
+                candidate.coincidence_window_ns = self.bench.coincidence_window_ns
+                candidate.ambient_temp_c = self.bench.ambient_temp_c
+                simulation = self.engine.simulate(candidate, seed=step_seed, integration_time_s=integration)
+                self.bench, self.last_sim = candidate, simulation
+                self._counts_available = False
+                resimulate = False
+                msg = f"Applied {graph.graph_id} with {len(candidate.components)} logical components."
+            elif at == ActionType.PLACE_COMPONENT:
                 ctype = ComponentType(str(p["type"]))
                 x = int(p["x"])
                 y = int(p["y"])
@@ -667,6 +741,11 @@ class LiangGuangEnv:
         except Exception as exc:
             action_ok = False
             msg = str(exc)
+            if at == ActionType.APPLY_OPTICAL_GRAPH:
+                resimulate = False
+                if not layout_conflicts:
+                    layout_conflicts.append(LayoutConflict(code="INVALID_GRAPH", message=msg,
+                                                           suggestion="Check the graph schema and device parameters."))
 
         if resimulate:
             self._counts_available = False
@@ -732,6 +811,8 @@ class LiangGuangEnv:
             "message": msg,
             "verification": verification.model_dump() if verification else None,
         }
+        if at == ActionType.APPLY_OPTICAL_GRAPH:
+            info["layout_conflicts"] = [c.model_dump() for c in layout_conflicts]
         if action_ok and at == ActionType.DIAGNOSE_BENCH and hasattr(self, "_last_diagnostics"):
             info["diagnostics"] = self._last_diagnostics
         return obs, reward, terminated, truncated, info

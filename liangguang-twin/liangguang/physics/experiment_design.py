@@ -277,6 +277,58 @@ def _synthesize_minimal_state_prep_bench() -> BenchState:
     )
 
 
+def _loss_function(initial, goal_type, target_distribution, target_state, target_bloch):
+
+    target_rho = None
+    target_probs = None
+    apd_ids = [a.detector_id for a in initial.apds]
+
+    if goal_type == "single_qubit_state":
+        sx, sy, sz = _preset_state_to_bloch(target_state, target_bloch)
+        # Note: in jones.py, bloch_to_rho(s1, s2, s3) uses Stokes (s1=H-V, s2=D-A, s3=R-L)
+        target_rho = bloch_to_rho(sx, sy, sz)
+    elif goal_type == "apd_distribution":
+        if not apd_ids:
+            raise ValueError("实验台上没有 APD 探测器，无法按分布做逆向设计。")
+        if target_distribution and len(target_distribution) == len(apd_ids):
+            arr = np.maximum(0.0, np.array(target_distribution, dtype=float))
+        else:
+            # Default: uniform distribution across all active APDs
+            arr = np.ones(len(apd_ids), dtype=float)
+        s_arr = float(np.sum(arr))
+        target_probs = (arr / s_arr) if s_arr > 1e-12 else np.ones(len(apd_ids)) / len(apd_ids)
+
+    def loss(sim):
+        if goal_type == "single_qubit_state":
+            assert target_rho is not None
+            if not sim.single_qubit_rho_re:
+                return 1.0
+            rho = np.array(sim.single_qubit_rho_re) + 1j * np.array(sim.single_qubit_rho_im)
+            fid = float(uhlmann_fidelity(rho, target_rho))
+            return 1.0 - fid
+        if goal_type == "apd_distribution":
+            assert target_probs is not None
+            raw = np.array([a.exact_prob for a in sim.apds], dtype=float)
+            tot = float(np.sum(raw))
+            if tot < 1e-9:
+                return 1.0
+            p_norm = raw / tot
+            tvd = 0.5 * float(np.sum(np.abs(p_norm - target_probs)))
+            # Mild photon throughput preservation so optimizer doesn't extinguish beam
+            loss_pen = 0.05 * max(0.0, 0.25 - tot)
+            return tvd + loss_pen
+        # max_contrast (or CHSH if entangled)
+        if sim.spdc_mode == "entangled":
+            return max(0.0, 2.828427 - float(sim.chsh_exact)) / 2.828427
+        if len(sim.apds) >= 2:
+            ps = sorted([a.exact_prob for a in sim.apds], reverse=True)
+            contrast = (ps[0] - ps[1]) / max(ps[0] + ps[1], 1e-12)
+            return (1.0 - contrast) + 0.1 * (1.0 - sim.global_visibility)
+        return 1.0 - sim.total_detected_prob
+
+    return loss
+
+
 def inverse_design_bench(
     bench: BenchState,
     goal_type: str = "apd_distribution",
@@ -316,32 +368,12 @@ def inverse_design_bench(
         elif c.type == ComponentType.MIRROR and goal_type != "single_qubit_state" and "phase_shift_deg" not in c.locked_params:
             tunables.append((c.id, "phase_shift_deg", -180.0, 180.0))
 
-    # Cap to first 12 tunable elements for fast sub-second optimization
-    tunables = tunables[:12]
     if not tunables:
         raise ValueError("当前实验台没有可调的未锁定波片或相位反射镜，无法进行逆向参数优化。")
 
     sim_before = eng.simulate(work, seed=42, deterministic_counts=True)
 
-    # Prepare target vectors
-    target_rho = None
-    target_probs = None
-    apd_ids = [a.detector_id for a in sim_before.apds]
-
-    if goal_type == "single_qubit_state":
-        sx, sy, sz = _preset_state_to_bloch(target_state, target_bloch)
-        # Note: in jones.py, bloch_to_rho(s1, s2, s3) uses Stokes (s1=H-V, s2=D-A, s3=R-L)
-        target_rho = bloch_to_rho(sx, sy, sz)
-    elif goal_type == "apd_distribution":
-        if not apd_ids:
-            raise ValueError("实验台上没有 APD 探测器，无法按分布做逆向设计。")
-        if target_distribution and len(target_distribution) == len(apd_ids):
-            arr = np.maximum(0.0, np.array(target_distribution, dtype=float))
-        else:
-            # Default: uniform distribution across all active APDs
-            arr = np.ones(len(apd_ids), dtype=float)
-        s_arr = float(np.sum(arr))
-        target_probs = (arr / s_arr) if s_arr > 1e-12 else np.ones(len(apd_ids)) / len(apd_ids)
+    loss = _loss_function(sim_before, goal_type, target_distribution, target_state, target_bloch)
 
     def _apply_vec(vec: np.ndarray) -> BenchState:
         b = work.model_copy(deep=True)
@@ -356,32 +388,7 @@ def inverse_design_bench(
 
     def _raw_loss(vec: np.ndarray) -> float:
         sim = eng.simulate(_apply_vec(vec), seed=42, deterministic_counts=True)
-        if goal_type == "single_qubit_state":
-            assert target_rho is not None
-            if not sim.single_qubit_rho_re:
-                return 1.0
-            rho = np.array(sim.single_qubit_rho_re) + 1j * np.array(sim.single_qubit_rho_im)
-            fid = float(uhlmann_fidelity(rho, target_rho))
-            return 1.0 - fid
-        if goal_type == "apd_distribution":
-            assert target_probs is not None
-            raw = np.array([a.exact_prob for a in sim.apds], dtype=float)
-            tot = float(np.sum(raw))
-            if tot < 1e-9:
-                return 1.0
-            p_norm = raw / tot
-            tvd = 0.5 * float(np.sum(np.abs(p_norm - target_probs)))
-            # Mild photon throughput preservation so optimizer doesn't extinguish beam
-            loss_pen = 0.05 * max(0.0, 0.25 - tot)
-            return tvd + loss_pen
-        # max_contrast (or CHSH if entangled)
-        if sim.spdc_mode == "entangled":
-            return max(0.0, 2.828427 - float(sim.chsh_exact)) / 2.828427
-        if len(sim.apds) >= 2:
-            ps = sorted([a.exact_prob for a in sim.apds], reverse=True)
-            contrast = (ps[0] - ps[1]) / max(ps[0] + ps[1], 1e-12)
-            return (1.0 - contrast) + 0.1 * (1.0 - sim.global_visibility)
-        return 1.0 - sim.total_detected_prob
+        return loss(sim)
 
     def _robust_objective(vec: np.ndarray) -> float:
         base = _raw_loss(vec)
@@ -389,7 +396,7 @@ def inverse_design_bench(
             return base
         # Perturbation robustness: evaluate ±sigma shift on active angles (keeps optimization fast & deterministic)
         worst_delta = 0.0
-        for idx in range(min(len(vec), 4)):
+        for idx in range(len(vec)):
             p_plus = vec.copy()
             p_plus[idx] += robust_sigma_deg
             p_minus = vec.copy()
@@ -400,7 +407,7 @@ def inverse_design_bench(
     x0 = np.array([float(work.get_component(cid).params.get(pname, 0.0)) for cid, pname, _, _ in tunables], dtype=float)  # type: ignore[union-attr]
     loss_before = _raw_loss(x0)
 
-    # Multi-start Powell optimization (fast, derivative-free, exact for periodic trigonometric objectives)
+    # Search the bounded nominal loss and rank each start by its worst single-control perturbation.
     best_x = x0.copy()
     best_obj = _robust_objective(x0)
     rng = np.random.default_rng(2026)
@@ -411,19 +418,21 @@ def inverse_design_bench(
 
     for init_v in starts:
         res = minimize(
-            _robust_objective,
+            _raw_loss,
             init_v,
             method="Powell",
-            options={"maxiter": max(25, int(max_iter)), "ftol": 1e-5, "xtol": 1e-3},
+            bounds=[(lo, hi) for _, _, lo, hi in tunables],
+            options={"maxiter": max(1, int(max_iter)), "maxfev": max(40, 8*int(max_iter)+4*len(tunables)), "ftol": 1e-5, "xtol": 1e-3},
         )
-        if float(res.fun) < best_obj:
-            best_obj = float(res.fun)
+        candidate = _robust_objective(res.x)
+        if candidate < best_obj:
+            best_obj = candidate
             best_x = np.asarray(res.x, dtype=float)
             if _raw_loss(best_x) < 1e-4:
                 break
 
     opt_bench = _apply_vec(best_x)
-    # Round final angles cleanly to 0.05° (real PRM1Z8 motorized rotation mount resolution)
+    # Report and evaluate the same two-decimal settings returned to the caller.
     optimized_params: list[dict[str, Any]] = []
     for (cid, pname, _, _), val in zip(tunables, best_x):
         c = opt_bench.get_component(cid)
@@ -458,15 +467,17 @@ def inverse_design_bench(
         }
 
     sim_after = eng.simulate(opt_bench, seed=42, deterministic_counts=True)
-    loss_after = _raw_loss(best_x)
+    best_x = np.asarray([p["after"] for p in optimized_params])
+    loss_after = loss(sim_after)
 
     # Measure achieved perturbation robustness (max loss drift under ±robust_sigma_deg)
     max_jitter_drift = 0.0
     if robust_sigma_deg > 1e-6:
         for idx in range(len(best_x)):
-            v_p = best_x.copy()
-            v_p[idx] += robust_sigma_deg
-            max_jitter_drift = max(max_jitter_drift, abs(_raw_loss(v_p) - loss_after))
+            for sign in (-1, 1):
+                probe = best_x.copy()
+                probe[idx] += sign * robust_sigma_deg
+                max_jitter_drift = max(max_jitter_drift, abs(_raw_loss(probe) - loss_after))
 
     mfg_compact = diagnose_bench_manufacturability(opt_bench, eng, compact=True)
 
@@ -509,3 +520,172 @@ def inverse_design_bench(
         "manufacturability_summary": mfg_compact["summary"],
         "optimized_bench": opt_bench.model_dump(),
     }
+
+
+def optimize_optical_graph_continuous(
+    graph,
+    goal_type,
+    target_distribution=None,
+    target_state=None,
+    target_bloch=None,
+    robust_sigma_deg=0.35,
+    stage_travel_mm=25.0,
+    max_iter=100,
+):
+    """Search physical controls once per shared optic and compile every candidate.
+
+    Report one-at-a-time bounded perturbations in native units. A stage or
+    transmission tolerance is specified separately from angular jitter.
+    """
+    from liangguang.core.optical_graph import OpticalGraph, resolved_physical_ids, validate_optical_graph
+    from liangguang.physics.layout import compile_physical_layout
+
+    if goal_type not in {"single_qubit_state", "apd_distribution", "max_contrast"}:
+        raise ValueError("Unknown design objective.")
+    if not (1 <= max_iter <= 1000 and 0 <= robust_sigma_deg <= 180 and 0 <= stage_travel_mm <= 25):
+        raise ValueError("Invalid evaluation budget, stage travel or angular tolerance.")
+    graph = OpticalGraph.model_validate(graph).model_copy(deep=True)
+    audit = validate_optical_graph(graph)
+    if not audit.valid:
+        raise ValueError(str(audit.conflicts))
+    inferred = resolved_physical_ids(graph)
+    for n in graph.nodes:
+        n.physical_id = inferred[n.node_id]
+    bounds_by_type = {
+        ComponentType.HWP: {"angle_deg": (0.0, 180.0)},
+        ComponentType.QWP: {"angle_deg": (0.0, 180.0)},
+        ComponentType.MIRROR: {
+            "phase_shift_deg": (-180.0, 180.0),
+            "stage_offset_mm": (-stage_travel_mm, stage_travel_mm),
+        },
+        ComponentType.BD: {"phase_offset_deg": (-180.0, 180.0)},
+        ComponentType.PBS: {"t_v": (0.0, 1.0)},
+    }
+    groups, controls = {}, {}
+    for n in graph.nodes:
+        pid = n.physical_id or n.node_id
+        groups.setdefault(pid, []).append(n)
+        for key in n.tunable_params:
+            if key not in bounds_by_type.get(n.type, {}):
+                raise ValueError(f"Unsupported continuous control {n.node_id}.{key}")
+            controls[pid, key] = bounds_by_type[n.type][key]
+    bounds = list(controls.values())
+    initial = np.array(
+        [np.clip(groups[pid][0].params.get(key, 0.0), *limits) for (pid, key), limits in controls.items()]
+    )
+    engine = QuantumOpticsEngine()
+    indices = {}
+    for i, n in enumerate(graph.nodes):
+        indices.setdefault(n.physical_id, []).append(i)
+
+    def evaluate(vector):
+        candidate = graph.model_copy(deep=True)
+        for (pid, key), value in zip(controls, vector):
+            for i in indices[pid]:
+                candidate.nodes[i].params[key] = float(value)
+        layout = compile_physical_layout(candidate, stage_travel_mm)
+        sim = engine.simulate(layout.bench, seed=42, deterministic_counts=True) if layout.feasible else None
+        return candidate, layout, sim
+
+    if target_distribution is not None and goal_type == "apd_distribution":
+        if (
+            len(target_distribution) != sum(n.type == ComponentType.APD for n in graph.nodes)
+            or any(not math.isfinite(v) or v < 0 for v in target_distribution)
+            or sum(target_distribution) <= 0
+        ):
+            raise ValueError(
+                "Target distribution must have one nonnegative weight per detector and a positive sum."
+            )
+    _, initial_layout, before = evaluate(initial)
+    if before is None:
+        raise ValueError(str(initial_layout.conflicts))
+    loss = _loss_function(before, goal_type, target_distribution, target_state, target_bloch)
+    evaluations = 0
+
+    def objective(vector):
+        nonlocal evaluations
+        evaluations += 1
+        sim = evaluate(vector)[2]
+        return loss(sim) if sim else 1e3
+
+    initial_loss = loss(before)
+    tolerance = graph.protocol.get("control_tolerances", {})
+    sigmas = [
+        robust_sigma_deg if key.endswith("_deg") else float(tolerance.get(key, 0.001))
+        for pid, key in controls
+    ]
+    if any(not math.isfinite(s) or s < 0 for s in sigmas):
+        raise ValueError("Control tolerances must be finite and nonnegative.")
+
+    def margin(vec, nominal):
+        margins = []
+        for i, ((pid, key), (lo, hi), sigma) in enumerate(zip(controls, bounds, sigmas)):
+            worst = 0.0
+            for sign in (-1, 1):
+                trial = vec.copy()
+                trial[i] = np.clip(trial[i] + sign * sigma, lo, hi)
+                if trial[i] != vec[i]:
+                    worst = max(worst, objective(trial) - nominal)
+            margins.append(dict(physical_id=pid, param=key, sigma=sigma, worst_loss_increase=float(worst)))
+        return margins
+
+    best = initial.copy()
+    margins = margin(best, initial_loss)
+
+    def penalized(nominal, probes):
+        return nominal + 0.35 * max((p["worst_loss_increase"] for p in probes), default=0.0)
+
+    if controls and initial_loss > 1e-12:
+        # One finite Powell sweep across every control fits even a single-iteration run.
+        result = minimize(
+            objective,
+            initial,
+            method="Powell",
+            bounds=bounds,
+            options={
+                "maxiter": max_iter,
+                "maxfev": max(32 * len(controls), 8 * max_iter),
+                "xtol": 1e-4,
+                "ftol": 1e-7,
+            },
+        )
+        tested = margin(result.x, result.fun)
+        if penalized(result.fun, tested) < penalized(initial_loss, margins):
+            best, margins = result.x, tested
+    candidate, layout, after = evaluate(best)
+    ref = layout.opl_summary.get("reference_id")
+    if ref:
+        mirror = layout.bench.get_component(ref)
+        n = next(n for n in candidate.nodes if n.node_id == ref)
+        for key in ("stage_offset_mm", "piezo_nm"):
+            if key in mirror.params:
+                n.params[key] = mirror.params[key]
+    source = next((o for o in layout.physical_optics if o.type == ComponentType.PPKTP), None)
+    lens = next((o for o in layout.physical_optics if o.type == ComponentType.LENS), None)
+    matched = (
+        match_thorlabs_nir_lens(math.dist(source.beam_axes_mm[0], lens.beam_axes_mm[0]))
+        if source and lens
+        else None
+    )
+
+    def metrics(sim):
+        return dict(
+            loss=float(loss(sim)),
+            visibility=sim.global_visibility,
+            apd_probs={a.detector_id: a.exact_prob for a in sim.apds},
+        )
+
+    return dict(
+        optimized_graph=candidate,
+        physical_layout=layout,
+        before=metrics(before),
+        after=metrics(after),
+        optimized_params=[
+            dict(physical_id=p, param=k, before=float(a), after=float(b))
+            for (p, k), a, b in zip(controls, initial, best)
+        ],
+        robustness=margins,
+        max_loss_increase=max((p["worst_loss_increase"] for p in margins), default=0.0),
+        objective_evaluations=evaluations,
+        lens_recommendation=matched,
+    )
