@@ -7,32 +7,64 @@ and counts with a shared least-squares readout. Reproduce with python -m lianggu
 
 from __future__ import annotations
 
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
+from functools import lru_cache
 from itertools import permutations, product
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
-from scipy.stats import binomtest
+from scipy.stats import binomtest, t as student_t
 
 from liangguang.paths import data_dir
+from liangguang.env.environment import LiangGuangEnv
 from liangguang.env.gym_wrapper import GymnasiumOpticalEnv, KINDS
 from liangguang.physics.jones import hwp_matrix, qwp_matrix, PAULI_X, PAULI_Y, PAULI_Z
-from liangguang.tasks import sample_procedural_design_task
+from liangguang.physics.jones import jones_to_stokes
+from liangguang.tasks.custom import ComplexMatrix, CustomDesignSpec
 
 
 ORDERS = list(permutations(("PPKTP", "plate", "APD")))
-STACKS = [("HWP",), ("QWP",), ("HWP", "QWP"), ("QWP", "HWP")]
+STACKS = [("HWP",), ("QWP", "HWP")]
 ANGLES = np.arange(0, 91, 2)
 BASES = list(product((0, 45), (0, 22)))
 KIND = {k.value: i for i, k in enumerate(KINDS)}
-DIM = 70
+DIM = 10
 TRAIN = tuple(range(24))
-TEST = tuple(range(4100, 4132))
-QST_TEST = tuple(range(6100, 6132))
-OOD = tuple(range(5100, 5132))
-SEED = 732
+TEST = tuple(range(8100, 8132))
+QST_TEST = tuple(range(9100, 9132))
+INIT_SEEDS = (101, 202, 303, 404, 505)
+DOMAINS = (
+    "same_angle_single_plate",
+    "shifted_angle_single_plate",
+    "same_angle_double_plate",
+    "shifted_angle_double_plate",
+)
+EPOCHS, BATCH = 28, 24
+
+
+def stokes(angle, double):
+    operator = hwp_matrix(angle)
+    if double:
+        operator = operator @ qwp_matrix(22)
+    s = jones_to_stokes(operator[:, 0])
+    return [s.s1, s.s2, s.s3]
+
+
+CALIBRATION = np.array(
+    [[stokes(a, double) for a in ANGLES] for double in (False, True)]
+)
+
+
+@lru_cache(maxsize=256)
+def target(seed, domain):
+    bounds = (25, 40) if domain.startswith("shifted") else (3, 20)
+    angle = np.random.default_rng(seed).uniform(*bounds)
+    return CustomDesignSpec(
+        family="target_state", bloch=stokes(angle, "double" in domain)
+    ), angle
 
 
 def basis_axes():
@@ -108,26 +140,23 @@ def categorical(n, offset):
 
 
 def design(ep):
-    # Rail stock and component menu are priors. Every permutation, both plate
-    # orders, and the whole half-wave period have support, including bad layouts.
+    # The common menu includes disconnected rail orders and both calibrated stacks.
     order = ORDERS[ep.choose(categorical(len(ORDERS), 0))]
-    inventory = ep.obs["inventory_mask"]
-    available = [all(inventory[KIND[name]] for name in stack) for stack in STACKS]
-    stack = STACKS[ep.choose(categorical(len(STACKS), 6), available)]
+    goal = ep.obs["custom_goal_tensor"][6:9]
+    # Calibrated option features are public for all arms. PPO fits both the
+    # topology logits and the weight assigned to angular alignment.
+    features = categorical(2, 6)
+    features[1, 8] = 4 * abs(goal[2])
+    double = ep.choose(features)
+    stack = STACKS[double]
     parts = [p for slot in order for p in (stack if slot == "plate" else [slot])]
     for i, name in enumerate(parts):
         ep.step(0, kind=KIND[name], x=2 * i, y=4)
-    goal = ep.obs["goal_features"][11:14]
-    # Separable radial basis functions smooth across nearby angles and goals.
-    radial = np.exp(-0.5 * ((ANGLES[:, None] - np.arange(0, 91, 10)) / 7) ** 2)
-    context = np.array([1, goal[0] - goal[1], goal[2]])
-    for name in stack:
-        features = np.zeros((len(ANGLES), DIM))
-        start = 10 if name == "HWP" else 40
-        features[:, start : start + 30] = (radial[:, :, None] * context).reshape(
-            len(ANGLES), -1
-        )
-        ep.angle(name, ANGLES[ep.choose(features)])
+    if double:
+        ep.angle("QWP", 22)
+    features = np.zeros((len(ANGLES), DIM))
+    features[:, 9] = CALIBRATION[double] @ goal
+    ep.angle("HWP", ANGLES[ep.choose(features)])
     ep.step(6)
 
 
@@ -163,9 +192,9 @@ def tomography(ep):
     ep.step(10, x=x, y=y, setting=setting)
 
 
-def rollout(env, task, theta, rng, seed, holdout=False, mode="sample"):
+def rollout(env, task, theta, rng, seed, domain=DOMAINS[0], mode="sample"):
     options = (
-        {"custom_spec": sample_procedural_design_task("target_state", seed, holdout)}
+        {"custom_spec": target(seed, domain)[0]}
         if task == "design"
         else {"task_id": "l3_single_qubit_qst"}
     )
@@ -198,8 +227,8 @@ def summarize(episodes):
     )
 
 
-def train(task, shaped=False, epochs=24, batch=24):
-    rng = np.random.default_rng(SEED)
+def train(task, init, shaped=False, mixed=False, epochs=EPOCHS, batch=BATCH):
+    rng = np.random.default_rng(init)
     theta = rng.normal(0, 0.015, DIM)
     initial = theta.copy()
     env = GymnasiumOpticalEnv(
@@ -213,7 +242,12 @@ def train(task, shaped=False, epochs=24, batch=24):
     gamma = 0.95 if task == "design" else 1.0
     for epoch in range(epochs):
         seeds = np.resize(rng.permutation(TRAIN), batch)
-        episodes = [rollout(env, task, theta, rng, int(seed)) for seed in seeds]
+        episodes = [
+            rollout(
+                env, task, theta, rng, int(seed), DOMAINS[2 if mixed and i % 2 else 0]
+            )
+            for i, seed in enumerate(seeds)
+        ]
         curve.append(dict(epoch=epoch + 1, **summarize(episodes)))
         samples, by_step = [], {}
         for ep in episodes:
@@ -246,16 +280,19 @@ def train(task, shaped=False, epochs=24, batch=24):
     return initial, theta, curve
 
 
-def evaluate(task, params, seeds, holdout, mode):
+def evaluate(task, params, seeds, domain, mode, init):
     env = GymnasiumOpticalEnv(obs_mode="numeric_graph")
     episodes = [
-        rollout(env, task, params, np.random.default_rng(s + SEED), s, holdout, mode)
+        rollout(env, task, params, np.random.default_rng(s + init), s, domain, mode)
         for s in seeds
     ]
     result = summarize(episodes)
     result["episodes"] = [
         dict(
             seed=seed,
+            fidelity=e.report["metrics"].get(
+                "fidelity", e.report["metrics"].get("qst_fidelity", 0)
+            ),
             passed=e.report["passed"],
             net_return=sum(e.rewards),
             steps=len(e.rewards),
@@ -266,152 +303,308 @@ def evaluate(task, params, seeds, holdout, mode):
     return result
 
 
-def paired_return_test(trained, baseline):
-    differences = [
-        a["net_return"] - b["net_return"]
-        for a, b in zip(trained["episodes"], baseline["episodes"], strict=True)
-    ]
-    wins = sum(d > 0 for d in differences)
-    losses = sum(d < 0 for d in differences)
-    p = binomtest(wins, wins + losses).pvalue if wins + losses else 1.0
-    return dict(
-        wins=wins, losses=losses, ties=len(differences) - wins - losses, sign_test_p=p
-    )
-
-
-def generate():
-    report = {
-        "seed": SEED,
-        "train_seeds": TRAIN,
-        "test_seeds": TEST,
-        "tomography_test_seeds": QST_TEST,
-        "topology_seeds": OOD,
-        "experiments": {},
-        "training": {},
-        "protocol": {
-            "algorithm": "PPO-Clip",
-            "gamma": {"design": 0.95, "tomography": 1.0},
-            "clip": 0.2,
-            "epochs": 24,
-            "batch": 24,
-            "shaping_weight": 0.2,
-            "evaluation_shaping": False,
-            "design_step_cap": 7,
-            "tomography_step_cap": 10,
-            "evaluation": "uniform over shared options or greedy trained/untrained",
-        },
-        "paired_net_return": {},
-    }
+def run_initialization(init):
+    training, experiments = {}, {}
     for task in ("design", "tomography"):
+        arms = (
+            ("policy_ppo_sparse", "policy_ppo_shaped", "policy_ppo_mixed_topology")
+            if task == "design"
+            else ("policy_ppo_trained",)
+        )
         params = {}
-        for shaped in [False, True] if task == "design" else [False]:
-            name = (
-                ("policy_ppo_shaped" if shaped else "policy_ppo_sparse")
-                if task == "design"
-                else "policy_ppo_trained"
+        training[task] = {}
+        for name in arms:
+            initial, theta, curve = train(
+                task,
+                init,
+                shaped=name.endswith(("shaped", "topology")),
+                mixed=name.endswith("topology"),
             )
-            initial, theta, curve = train(task, shaped)
             params.update(random_masked=initial, policy_untrained=initial)
             params[name] = theta
-            report["training"].setdefault(task, {})[name] = dict(
+            training[task][name] = dict(
                 curve=curve,
                 theta_before=initial.tolist(),
                 theta_after=theta.tolist(),
                 parameter_delta_l2=float(np.linalg.norm(theta - initial)),
             )
-        splits = report["experiments"][task] = {}
-        for split, seeds in (
-            [("unseen", TEST), ("topology", OOD)]
-            if task == "design"
-            else [("unseen", QST_TEST)]
-        ):
-            splits[split] = {
+        experiments[task] = {}
+        for domain in DOMAINS if task == "design" else ("unseen",):
+            seeds = TEST if task == "design" else QST_TEST
+            experiments[task][domain] = {
                 name: evaluate(
                     task,
-                    p,
+                    theta,
                     seeds,
-                    split == "topology",
+                    domain,
                     "random" if name == "random_masked" else "greedy",
+                    init,
                 )
-                for name, p in params.items()
+                for name, theta in params.items()
             }
-            rows = splits[split]
-            report["paired_net_return"].setdefault(task, {})[split] = {
-                name: {
-                    base: paired_return_test(row, rows[base])
-                    for base in ("random_masked", "policy_untrained")
+    return dict(init_seed=init, training=training, experiments=experiments)
+
+
+def statistics(values):
+    mean, std = float(np.mean(values)), float(np.std(values, ddof=1))
+    half = float(student_t.ppf(0.975, len(values) - 1)) * std / np.sqrt(len(values))
+    return dict(mean=mean, std=std, ci95=[mean - half, mean + half])
+
+
+def verify_domains():
+    env = GymnasiumOpticalEnv(obs_mode="numeric_graph")
+    witnesses = {}
+    for domain in DOMAINS:
+        rows = []
+        for seed in TEST:
+            spec, angle = target(seed, domain)
+            obs, _ = env.reset(seed=seed, options={"custom_spec": spec})
+            ep = Episode(env, obs, np.zeros(DIM), np.random.default_rng(seed), "greedy")
+            double = "double" in domain
+            for i, name in enumerate(("PPKTP", *STACKS[int(double)], "APD")):
+                ep.step(0, kind=KIND[name], x=i * 2, y=4)
+            if double:
+                ep.angle("QWP", 22)
+            ep.angle("HWP", round(angle))
+            ep.step(6)
+            if not ep.report["passed"]:
+                raise ValueError((seed, domain, ep.report))
+            rows.append(
+                dict(
+                    seed=seed,
+                    angle_deg=angle,
+                    passed=True,
+                    fidelity=ep.report["metrics"]["fidelity"],
+                )
+            )
+        witnesses[domain] = rows
+    return witnesses
+
+
+def verify_families():
+    """Bracket the first verifier failure along one physical knob per family."""
+    diagonal = np.diag([0.75, 0.25])
+    specs = [
+        CustomDesignSpec(family="target_state", bloch=[0, 1, 0]),
+        CustomDesignSpec(
+            family="target_transfer", matrix=ComplexMatrix.from_array(qwp_matrix(0))
+        ),
+        CustomDesignSpec(
+            family="target_distribution",
+            distributions={"H": [0.75, 0.25], "V": [0.25, 0.75], "D": [0.5, 0.5]},
+        ),
+        CustomDesignSpec(
+            family="target_povm",
+            effects=[
+                ComplexMatrix.from_array(x) for x in (diagonal, np.eye(2) - diagonal)
+            ],
+        ),
+    ]
+    rows = {}
+    for spec in specs:
+        env = LiangGuangEnv()
+        env.reset(custom_spec=spec, seed=71)
+        splitter = spec.family in ("target_povm", "target_distribution")
+        kind = "PBS" if splitter else "HWP" if spec.bloch else "QWP"
+        initial = 0.75 if splitter else 22.5 if spec.bloch else 0.0
+        knob = "t_h" if splitter else "angle_deg"
+        params = {"orientation": "/", "t_v": 0.25} if splitter else {}
+        parts = [
+            ("PPKTP", "src", 0, 5, {}),
+            (kind, "optic", 2, 5, {knob: initial, **params}),
+            ("APD", "a", 4, 5, {}),
+        ]
+        if splitter:
+            parts.append(("APD", "b", 2, 3, {}))
+        for part, label, x, y, settings in parts:
+            info = env.step(
+                dict(
+                    action_type="place_component",
+                    params=dict(type=part, id=label, x=x, y=y, params=settings),
+                )
+            )[-1]
+            if not info["action_ok"]:
+                raise ValueError(info)
+
+        def measure(offset):
+            env.bench.get_component("optic").params[knob] = initial + offset
+            report = env.verifier.verify(env.task, env.bench)
+            return dict(
+                passed=report.passed,
+                knob_value=initial + offset,
+                metrics=report.metrics,
+            )
+
+        lo, hi = 0.0, 0.2 if splitter else 25.0
+        positive, negative = measure(lo), measure(hi)
+        if not positive["passed"] or negative["passed"]:
+            raise ValueError((spec.family, positive, negative))
+        for _ in range(16):
+            mid = (lo + hi) / 2
+            if measure(mid)["passed"]:
+                lo = mid
+            else:
+                hi = mid
+        rows[spec.family] = dict(
+            knob=knob,
+            positive=positive,
+            just_inside=measure(lo),
+            just_outside=measure(hi),
+        )
+    return rows
+
+
+def generate():
+    witnesses = verify_domains()
+    with ProcessPoolExecutor(max_workers=len(INIT_SEEDS)) as pool:
+        runs = list(pool.map(run_initialization, INIT_SEEDS))
+    experiments = {}
+    for task, splits in runs[0]["experiments"].items():
+        experiments[task] = {}
+        for domain, policies in splits.items():
+            rows = experiments[task][domain] = {}
+            for name in policies:
+                samples = [r["experiments"][task][domain][name] for r in runs]
+                stats = {
+                    k: statistics([s[k] for s in samples])
+                    for k in (
+                        "pass_rate",
+                        "mean_return",
+                        "mean_fidelity",
+                        "mean_physics_score",
+                        "invalid_action_rate",
+                    )
                 }
-                for name, row in rows.items()
-                if name.startswith("policy_ppo")
-            }
-    return report
+                rows[name] = dict(
+                    n=samples[0]["n"],
+                    across_initializations=stats,
+                    **{k: v["mean"] for k, v in stats.items()},
+                )
+    contrasts = {}
+    for domain in DOMAINS[2:]:
+        contrasts[domain] = {}
+        for baseline in ("policy_ppo_shaped", "policy_ppo_sparse"):
+            contrast = contrasts[domain][baseline] = {}
+            for metric in ("pass_rate", "mean_fidelity"):
+                pairs = [r["experiments"]["design"][domain] for r in runs]
+                deltas = [
+                    p["policy_ppo_mixed_topology"][metric] - p[baseline][metric]
+                    for p in pairs
+                ]
+                wins, losses = sum(x > 0 for x in deltas), sum(x < 0 for x in deltas)
+                contrast[metric] = dict(
+                    deltas=deltas,
+                    **statistics(deltas),
+                    sign_test_p_one_sided=binomtest(
+                        wins, wins + losses, alternative="greater"
+                    ).pvalue
+                    if wins + losses
+                    else 1.0,
+                )
+    return dict(
+        init_seeds=INIT_SEEDS,
+        train_seeds=TRAIN,
+        test_seeds=TEST,
+        tomography_test_seeds=QST_TEST,
+        protocol=dict(
+            algorithm="PPO-Clip",
+            epochs=EPOCHS,
+            batch=BATCH,
+            evaluation_shaping=False,
+            clip=0.2,
+            shaping_weight=0.2,
+            gamma={"design": 0.95, "tomography": 1.0},
+        ),
+        mixed_minus_single=contrasts,
+        domain_witnesses=witnesses,
+        initializations=runs,
+        experiments=experiments,
+        family_witnesses=verify_families(),
+    )
 
 
 def save(report, directory):
     directory.mkdir(parents=True, exist_ok=True)
     encoded = json.dumps(report, indent=2, allow_nan=False) + "\n"
     lines = [
-        "# 数值策略训练与留出评测",
+        "# 五次 PPO 初始化的留出评测",
         "",
-        "NumPy PPO-Clip 使用按步数拟合的价值基线。每轮随机排列 24 个训练目标，各策略共享固定布局动作集或测量动作集。训练使用采样，参数策略评测使用最大概率动作，随机对照均匀采样。评测关闭塑形。",
+        "每臂每次训练使用 %d × %d 条轨迹，评测关闭塑形。表中为五次初始化的均值 ± 样本标准差，各域共用 32 个冻结种子。JSON 含逐次训练参数、曲线、逐目标结果与初始化均值的双侧 95%% Student t 区间。"
+        % (EPOCHS, BATCH),
         "",
-        "合成在直线上选取源、波片组、探测器的排列，波片组可选 H、Q、HQ、QH，并从 0–90° 调角。层析策略可提交或从四组分析器设置中选取下一个计数基，最多三次，所有策略共用 Jones 校准的最小二乘读出。",
+        "设计策略共享六种元件排列、单 HWP 或固定 22° QWP 后接 HWP，以及 0–90° 的两度角度网格。所有臂共享 Jones 前向校准特征，PPO 学习选项权重。混合臂采用与塑形臂相同奖励，双拓扑各占一半训练预算。角度留出检验固定校准先验下的迁移。层析策略最多选择三次测量，共享最小二乘读出。",
         "",
-        "物理得分取自验证器。不可达光路缺失的保真度计为零。",
-        "",
-        "| 任务 | 留出域 | 策略 | 种子数 | 通过率 | 净回报 | 物理得分 | 保真度 | 无效动作率 |",
-        "|---|---|---|---:|---:|---:|---:|---:|---:|",
+        "| 任务 | 留出域 | 策略 | 通过率 | 保真度 | 净回报 |",
+        "|---|---|---|---:|---:|---:|",
     ]
     for task, splits in report["experiments"].items():
-        for split, policies in splits.items():
+        for domain, policies in splits.items():
             for name, row in policies.items():
-                lines.append(
-                    f"| {task} | {split} | {name} | {row['n']} | {row['pass_rate']:.2%} | "
-                    f"{row['mean_return']:.6f} | {row['mean_physics_score']:.6f} | "
-                    f"{row['mean_fidelity']:.6f} | {row['invalid_action_rate']:.1%} |"
-                )
+                stats = row["across_initializations"]
+                cells = [
+                    f"{stats[k]['mean']:.3f} ± {stats[k]['std']:.3f}"
+                    for k in ("pass_rate", "mean_fidelity", "mean_return")
+                ]
+                lines.append("| " + " | ".join([task, domain, name, *cells]) + " |")
     lines.extend(
         [
             "",
-            "## 实验条件与消融",
+            "预算和椭圆率特征尺度经过开发域预实验选择，最终留出使用独立种子。",
             "",
-            "每臂 24 轮，每轮 24 条轨迹，合成折扣 0.95，层析折扣 1.0，PPO 裁剪 0.2。塑形臂的势能权重为 0.2。"
-            "训练曲线记录每次更新前的采样轨迹。所有臂使用共同的训练种子和初始化。",
-            "",
-            "训练器开发阶段检查过一批预实验样本，最终测试另取连续 32 个种子。"
-            "统计单位是配对的目标种子，单次训练初始化。下表给出同域测试的净回报配对符号检验（双侧、未校正）。",
-            "",
-            "| 任务 | 训练策略 | 对照 | 胜 / 负 / 平 | p |",
-            "|---|---|---|---:|---:|",
+            "四个合成域各有 32 个通过物理验证的构造。四族自定义任务的正构造与临界负例实测指标见 JSON。",
         ]
     )
-    for task, splits in report["paired_net_return"].items():
-        for name, comparisons in splits["unseen"].items():
-            for base, stats in comparisons.items():
-                lines.append(
-                    f"| {task} | {name} | {base} | {stats['wins']} / {stats['losses']} / "
-                    f"{stats['ties']} | {stats['sign_test_p']:.3g} |"
-                )
-    design_rows = report["experiments"]["design"]
-    for split, desc in [("unseen", "同域新目标"), ("topology", "未见双波片域")]:
-        rows = design_rows[split]
-        delta = (
-            rows["policy_ppo_shaped"]["pass_rate"]
-            - rows["policy_ppo_sparse"]["pass_rate"]
-        )
-        lines.extend(
-            [
-                "",
-                f"{desc}上，塑形相对稀疏奖励的通过率差为 {delta * 100:+.2f} 个百分点。",
-            ]
+    lines.extend(
+        [
+            "",
+            "## L3 主动层析逐初始化结果",
+            "",
+            "| 策略 | "
+            + " | ".join(str(n) for n in report["init_seeds"])
+            + " | 均值的 95% t 区间 |",
+            "|---|" + "---:|" * (len(report["init_seeds"]) + 1),
+        ]
+    )
+    for name, row in report["experiments"]["tomography"]["unseen"].items():
+        rates = [
+            run["experiments"]["tomography"]["unseen"][name]["pass_rate"]
+            for run in report["initializations"]
+        ]
+        lo, hi = row["across_initializations"]["pass_rate"]["ci95"]
+        lines.append(
+            "| "
+            + " | ".join([name, *[f"{v:.2%}" for v in rates], f"{lo:.2%}–{hi:.2%}"])
+            + " |"
         )
     lines.extend(
         [
             "",
-            "复现命令为 `.venv/bin/python -m liangguang.agents.rl_trainer`。"
-            "JSON 保留参数、训练曲线、分种子结果及配对检验。",
+            "区间描述固定测试集上不同训练初始化的均值。光路未连接而验证器缺失保真度时按零计。",
+            "",
         ]
     )
+    for domain, controls in report["mixed_minus_single"].items():
+        contrast = controls["policy_ppo_shaped"]
+        p = contrast["pass_rate"]["sign_test_p_one_sided"]
+        lines.append(
+            f"- {domain}：混合训练相对同奖励单拓扑训练，通过率差 {contrast['pass_rate']['mean']:+.3f}，"
+            f"保真度差 {contrast['mean_fidelity']['mean']:+.4f}，通过率的单侧配对符号检验 p={p:.5f}。"
+        )
+    lines.append(
+        "配对单位为初始化。各域共用训练参数和目标种子，探索性检验未作多重比较校正。"
+    )
+    lines.extend(
+        [
+            "",
+            "| 自定义目标 | 物理旋钮 | 正构造 | 临界内通过值 | 临界外拒绝值 |",
+            "|---|---|---:|---:|---:|",
+        ]
+    )
+    for family, row in report["family_witnesses"].items():
+        lines.append(
+            f"| {family} | {row['knob']} | {row['positive']['knob_value']:.6f} | "
+            f"{row['just_inside']['knob_value']:.6f} | {row['just_outside']['knob_value']:.6f} |"
+        )
     # The Studio can request the JSON during a fresh training run.
     for extension, body in (("md", "\n".join(lines) + "\n"), ("json", encoded)):
         with NamedTemporaryFile(
@@ -422,4 +615,4 @@ def save(report, directory):
 
 
 if __name__ == "__main__":
-    save(generate(), data_dir() / "benchmarks/runs")
+    save(generate(), data_dir() / "benchmarks")

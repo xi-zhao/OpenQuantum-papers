@@ -1023,6 +1023,7 @@ export interface DesignKey {
 }
 
 export interface LearningMetrics {
+  across_initializations?: Record<string, {mean: number; std: number; ci95: number[]}>;
   n: number;
   pass_rate: number;
   mean_return: number;
@@ -1032,6 +1033,7 @@ export interface LearningMetrics {
 }
 
 export interface LearningProof {
+  init_seeds?: number[];
   experiments: Record<string, Record<string, Record<string, LearningMetrics>>>;
 }
 

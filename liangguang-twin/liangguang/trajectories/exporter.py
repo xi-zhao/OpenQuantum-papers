@@ -92,61 +92,88 @@ def export_sft_jsonl(
 def export_dpo_jsonl(
     trajectories: list[EpisodeTrajectory],
     min_margin: float = 0.15,
+    max_cross_seed_pairs_per_task: int = 64,
 ) -> tuple[str, dict[str, Any]]:
     """DPO preference-pair JSONL pairing passing/high-reward vs failing/low-reward trajectories."""
-    by_key: dict[tuple[str, int], list[EpisodeTrajectory]] = defaultdict(list)
-    by_task: dict[str, list[EpisodeTrajectory]] = defaultdict(list)
-    for t in trajectories:
-        if not t.steps:
-            continue
-        by_key[(t.task_id, t.seed)].append(t)
-        by_task[t.task_id].append(t)
+    if max_cross_seed_pairs_per_task < 0:
+        raise ValueError("Cross-seed limit must be nonnegative")
+    by_task = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    for row in trajectories:
+        if row.steps:
+            context = json.dumps([row.task_prompt, row.target_metadata], sort_keys=True)
+            by_task[row.task_id][context][row.seed].append(row)
 
-    pairs: list[dict[str, Any]] = []
-    seen_pairs: set[tuple[str, str]] = set()
-
-    def build_pairs(group: list[EpisodeTrajectory], exact_seed_match: bool) -> None:
-        ordered = sorted(group, key=lambda x: x.final_reward, reverse=True)
-        for i, win in enumerate(ordered):
-            for lose in ordered[i + 1 :]:
+    def ranked_pairs(winners, losers):
+        for win in winners:
+            for lose in losers:
                 margin = win.final_reward - lose.final_reward
-                if win.target_metadata != lose.target_metadata or win.task_prompt != lose.task_prompt:
-                    continue
                 if margin <= 0 or margin < min_margin:
-                    continue
-                pair_key = (win.episode_id, lose.episode_id)
-                if pair_key in seen_pairs:
-                    continue
-                seen_pairs.add(pair_key)
-                pairs.append(
-                    {
-                        "task_id": win.task_id,
-                        "tier": win.tier.value,
-                        "seed": win.seed,
-                        "exact_seed_match": exact_seed_match,
-                        "prompt": _prompt(win),
-                        "chosen": _trajectory_to_messages(win)[2:],
-                        "rejected": _trajectory_to_messages(lose)[2:],
-                        "chosen_episode_id": win.episode_id,
-                        "rejected_episode_id": lose.episode_id,
-                        "chosen_reward": win.final_reward,
-                        "chosen_terminal_reward": win.terminal_reward,
-                        "rejected_terminal_reward": lose.terminal_reward,
-                        "rejected_reward": lose.final_reward,
-                        "reward_margin": round(margin, 4),
-                        "rejected_violations": [
-                            v.code for v in lose.final_verification.violations
-                        ]
-                        if lose.final_verification
-                        else [],
-                    }
-                )
+                    break
+                yield win, lose
 
-    for grp in by_key.values():
-        build_pairs(grp, exact_seed_match=True)
-    # Fallback cross-seed task-level pairing if same-seed pairs are scarce
-    for grp in by_task.values():
-        build_pairs(grp, exact_seed_match=False)
+    def cross_seed_pairs(pools):
+        # Lowest-reward seeds first. Once a margin fails, higher minima fail too.
+        ordered = sorted(pools.values(), key=lambda pool: pool[0].final_reward)
+        for winners in ordered:
+            for losers in ordered:
+                if (
+                    winners[-1].final_reward - losers[0].final_reward < min_margin
+                    or winners[-1].final_reward <= losers[0].final_reward
+                ):
+                    break
+                if winners is not losers:
+                    yield from ranked_pairs(reversed(winners), losers)
+
+    pairs = []
+    seen = set()
+    for contexts in by_task.values():
+        remaining = max_cross_seed_pairs_per_task
+        for seed_groups in contexts.values():
+            for group in seed_groups.values():
+                group.sort(key=lambda x: x.final_reward)
+            exact = (
+                pair
+                for group in seed_groups.values()
+                for pair in ranked_pairs(reversed(group), group)
+            )
+            for same_seed, candidates in (
+                (True, exact),
+                (False, cross_seed_pairs(seed_groups)),
+            ):
+                for win, lose in candidates:
+                    if not same_seed and remaining == 0:
+                        break
+                    key = (win.episode_id, lose.episode_id)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    if not same_seed:
+                        remaining -= 1
+                    pairs.append(
+                        {
+                            "task_id": win.task_id,
+                            "tier": win.tier.value,
+                            "seed": win.seed,
+                            "exact_seed_match": same_seed,
+                            "prompt": _prompt(win),
+                            "chosen": _trajectory_to_messages(win)[2:],
+                            "rejected": _trajectory_to_messages(lose)[2:],
+                            "chosen_episode_id": win.episode_id,
+                            "rejected_episode_id": lose.episode_id,
+                            "chosen_reward": win.final_reward,
+                            "chosen_terminal_reward": win.terminal_reward,
+                            "rejected_reward": lose.final_reward,
+                            "rejected_terminal_reward": lose.terminal_reward,
+                            "reward_margin": round(
+                                win.final_reward - lose.final_reward, 4
+                            ),
+                            "rejected_violations": [
+                                v.code for v in lose.final_verification.violations
+                            ]
+                            if lose.final_verification
+                            else [],
+                        }
+                    )
 
     lines = [json.dumps(p, ensure_ascii=False) for p in pairs]
     return "\n".join(lines), {"format": "dpo_jsonl", "records": len(lines)}
@@ -165,13 +192,15 @@ def export_grpo_jsonl(trajectories: list[EpisodeTrajectory]) -> tuple[str, dict[
         rewards = [g.final_reward for g in grp]
         mean_r = sum(rewards) / len(rewards)
         var_r = sum((r - mean_r) ** 2 for r in rewards) / max(len(rewards), 1)
-        std_r = (var_r**0.5) if var_r > 1e-12 else 1.0
+        varies = len(grp) > 1 and max(rewards) > min(rewards)
+        std_r = var_r**0.5 if varies else 1.0
 
         rec = {
             "task_id": task_id,
             "tier": grp[0].tier.value,
             "seed": seed,
             "prompt": _prompt(grp[0]),
+            "has_group_variance": varies,
             "group_size": len(grp),
             "mean_reward": round(mean_r, 4),
             "pass_rate": round(sum(1 for g in grp if g.passed) / len(grp), 4),
@@ -183,7 +212,7 @@ def export_grpo_jsonl(trajectories: list[EpisodeTrajectory]) -> tuple[str, dict[
                     "passed": g.passed,
                     "reward": g.final_reward,
                     "terminal_reward": g.terminal_reward,
-                    "advantage": round((g.final_reward - mean_r) / std_r, 4),
+                    "advantage": round((g.final_reward - mean_r) / std_r, 4) if varies else 0.0,
                     "total_steps": g.total_steps,
                     "verification_hash": g.final_verification.verification_hash if g.final_verification else "",
                     "messages": _trajectory_to_messages(g)[2:],

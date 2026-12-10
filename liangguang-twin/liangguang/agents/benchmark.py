@@ -19,6 +19,7 @@ def run_benchmark(
     max_workers: int = 4,
     store: TrajectoryStore | None = None,
     save_trajectories: bool = True,
+    agent_kwargs: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run a concurrent multi-agent, multi-seed RLVR evaluation benchmark."""
     t0 = time.perf_counter()
@@ -30,7 +31,7 @@ def run_benchmark(
     for ag in selected_agents:
         for tid in selected_tasks:
             for sd in selected_seeds:
-                jobs.append((tid, sd, ag, {}))
+                jobs.append((tid, sd, ag, (agent_kwargs or {}).get(ag, {})))
 
     runner = ParallelRolloutRunner(max_workers=max_workers)
     trajectories: list[EpisodeTrajectory] = []
@@ -115,5 +116,6 @@ def run_benchmark(
         "seeds": selected_seeds,
         "leaderboard": agent_summaries,
         "errors": runner.errors,
+        "agent_diagnostics": {t.episode_id: t.metadata["agent_diagnostics"] for t in trajectories if t.metadata.get("agent_diagnostics")},
         "episode_ids": [t.episode_id for t in trajectories],
     }

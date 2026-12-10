@@ -1,6 +1,6 @@
 """Public, seedable blank-board specifications for single-photon optical instruments."""
 
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from pydantic import BaseModel, ConfigDict, model_validator
@@ -53,6 +53,14 @@ class CustomDesignSpec(BaseModel):
     matrix: ComplexMatrix | None = None
     interferometric: bool = False
 
+    @model_validator(mode="before")
+    @classmethod
+    def strip_response_diagnostic(cls, value):
+        # A sample response can be posted verbatim. Recompute its diagnostic.
+        if isinstance(value, dict) and "feasibility" in value:
+            return {k: v for k, v in value.items() if k != "feasibility"}
+        return value
+
     @model_validator(mode="after")
     def physical(self):
         fields = {
@@ -89,6 +97,77 @@ class CustomDesignSpec(BaseModel):
         if self.matrix is not None and np.linalg.norm(self.matrix.array(), 2) > 1 + 1e-9:
             raise ValueError("Transfer must be passive")
         return self
+
+
+def diagnose_custom_spec_feasibility(spec: CustomDesignSpec) -> dict[str, Any]:
+    """Existence of a normalized qubit POVM on the supplied Pauli eigenstates.
+
+    For each port E=(tI+r·σ)/2. With one input on an axis, r is fixed
+    up to the unknown t. Missing axes can be set to zero. Normalized input
+    rows then ensure sum(r)=0 whenever sum(t)=2.
+    """
+    rows = spec.distributions
+    if rows is None:
+        return {
+            "status": "physical_contract",
+            "reason": "Validated target operator or state.",
+        }
+
+    def reject(reason):
+        return {
+            "status": "unreachable",
+            "model": "normalized_qubit_povm",
+            "reason": reason,
+        }
+
+    lower, upper = [], []
+    tol = 1e-9
+    for k in range(len(next(iter(rows.values())))):
+        if (
+            "H" in rows
+            and "V" in rows
+            and rows["H"][k] == rows["V"][k] == 0
+            and any(row[k] > 0 for row in rows.values())
+        ):
+            return reject(
+                f"Port {k}: H and V both have zero probability, so positivity forces the entire effect to vanish."
+            )
+        lo, hi = 0.0, 2.0
+        observed = []
+        for plus, minus in (("H", "V"), ("D", "A"), ("R", "L")):
+            if plus in rows and minus in rows:
+                trace = rows[plus][k] + rows[minus][k]
+                lo, hi = max(lo, trace), min(hi, trace)
+            if plus in rows or minus in rows:
+                observed.append(rows[plus if plus in rows else minus][k])
+        # ||r||² <= t² gives a quadratic (linear on a single known axis).
+        a = len(observed) - 1
+        total = sum(observed)
+        squares = sum(x * x for x in observed)
+        if a:
+            disc = total**2 - a * squares
+            if disc < -tol:
+                return reject(
+                    f"Port {k}: Born probabilities violate positivity (Bloch norm exceeds trace)."
+                )
+            root = np.sqrt(max(0.0, disc))
+            lo = max(lo, 2 * (total - root) / a)
+            hi = min(hi, 2 * (total + root) / a)
+        elif total:
+            lo = max(lo, squares / total)
+        if lo > hi + tol:
+            return reject(
+                f"Port {k}: incompatible Pauli-pair traces or Bloch norm exceeds trace; a zero-trace effect must vanish."
+            )
+        lower.append(lo)
+        upper.append(hi)
+    if sum(lower) > 2 + tol or sum(upper) < 2 - tol:
+        return reject("Port traces cannot sum to two for a complete POVM.")
+    return {
+        "status": "povm_feasible",
+        "model": "normalized_qubit_povm",
+        "reason": "A normalized positive qubit POVM exists for the supplied inputs.",
+    }
 
 
 def sample_procedural_design_task(

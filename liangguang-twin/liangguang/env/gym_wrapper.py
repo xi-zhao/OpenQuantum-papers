@@ -56,7 +56,24 @@ class JSONTextSpace(gym.Space[str]):
         return list(sample_n)
 
     def __eq__(self, other):
-        return isinstance(other, JSONTextSpace) and self.max_length == other.max_length
+        return type(self) is type(other) and self.max_length == other.max_length
+
+
+class JSONActionSpace(JSONTextSpace):
+    def __init__(self, max_length=sys.maxsize, seed=None):
+        if max_length < len('{"action_type":"submit_solution"}'):
+            raise ValueError("Space must fit an executable action")
+        super().__init__(max_length, seed)
+
+    def contains(self, x):
+        if not isinstance(x, str) or len(x) > self.max_length:
+            return False
+        try:
+            payload = json.loads(x, parse_constant=self._invalid_constant)
+            Action.model_validate(payload)
+            return True
+        except (ValueError, TypeError, RecursionError):
+            return False
 
 
 KINDS = list(ComponentType)
@@ -173,6 +190,59 @@ def _goal(obs):
     return goal.clip(-1, 1)
 
 
+CUSTOM_FAMILIES = (
+    "target_state",
+    "target_povm",
+    "target_distribution",
+    "target_transfer",
+)
+CUSTOM_INPUTS = ("H", "V", "D", "A", "R", "L")
+CUSTOM_LIMITS = (
+    ("min_fidelity",),
+    ("max_prob_err", "completeness_residual"),
+    ("tvd_max", "max_prob_err"),
+    ("transfer_error", "max_fringe_error", "blocked_fringe", "shifted_fringe"),
+)
+
+
+def _custom_goal(metadata):
+    """Slices: family, phase, ports/8, Stokes, Pauli IXYZ, Born rows, Re/Im J, limits, reserved."""
+    tensor, mask = np.zeros(96, np.float32), np.zeros(16, np.int8)
+    spec = metadata.get("custom_spec")
+    if spec:
+        family = CUSTOM_FAMILIES.index(spec["family"])
+        tensor[family] = 1
+        tensor[4] = spec["interferometric"]
+        tensor[6:9] = spec.get("bloch", [0] * 3)
+        ports = (
+            (1 + int(spec["interferometric"]))
+            if "matrix" in spec
+            else len(spec.get("effects", []))
+        )
+        for i, effect in enumerate(spec.get("effects", [])):
+            a, b = effect["real"]
+            tensor[9 + 4 * i : 13 + 4 * i] = [
+                (a[0] + b[1]) / 2,
+                a[1],
+                -effect["imag"][0][1],
+                (a[0] - b[1]) / 2,
+            ]
+        for i, label in enumerate(CUSTOM_INPUTS):
+            row = spec.get("distributions", {}).get(label)
+            if row:
+                ports = len(row)
+                mask[i] = 1
+                tensor[33 + 8 * i : 33 + 8 * i + ports] = row
+        tensor[5] = ports / 8
+        mask[6 : 6 + ports] = 1
+        mask[14:] = [family & 1, family >> 1]
+        if "matrix" in spec:
+            tensor[81:89] = np.ravel([spec["matrix"]["real"], spec["matrix"]["imag"]])
+        for i, key in enumerate((*CUSTOM_LIMITS[family], "min_throughput")):
+            tensor[89 + i] = metadata["thresholds"][key]
+    return {"custom_goal_tensor": tensor, "custom_goal_mask": mask}
+
+
 def _potential(obs):
     """Fraction of public detectors reachable from an installed source."""
     graph = bench_to_optical_graph(obs.bench)
@@ -233,7 +303,7 @@ class GymnasiumOpticalEnv(gym.Env):
             raise ValueError("shaping_weight must be finite and nonnegative")
         self.shaping_weight = shaping_weight
         self._env = LiangGuangEnv()
-        self.action_space = JSONTextSpace(max_length=sys.maxsize)
+        self.action_space = JSONActionSpace()
         self.observation_space = JSONTextSpace(max_length=sys.maxsize)
 
         if self.obs_mode == "numeric_graph":
@@ -249,6 +319,8 @@ class GymnasiumOpticalEnv(gym.Env):
                     "coincidence_readouts": spaces.Box(0.0, 1.0, (16, 4), np.float32),
                     "measurement_summary": spaces.Box(-1.0, 1.0, (8,), np.float32),
                     "remaining_inventory": spaces.Box(0.0, 1.0, (13,), np.float32),
+                    "custom_goal_tensor": spaces.Box(-1.0, 1.0, (96,), np.float32),
+                    "custom_goal_mask": spaces.MultiBinary(16),
                     "goal_features": spaces.Box(-1.0, 1.0, (48,), np.float32),
                     "node_action_mask": spaces.MultiBinary((6, 64)),
                     "inventory_mask": spaces.MultiBinary(13),
@@ -379,6 +451,7 @@ class GymnasiumOpticalEnv(gym.Env):
             measurement_summary=np.clip(summary, -1, 1).astype(np.float32),
             remaining_inventory=inventory,
             goal_features=_goal(obs),
+            **_custom_goal(obs.target_metadata),
             budget_vec=np.clip(budgets, 0, 1).astype(np.float32),
             action_mask=np.asarray(mask, np.int8) * int(not obs.done),
             node_action_mask=node_mask * int(not obs.done),
@@ -448,6 +521,7 @@ class GymnasiumOpticalEnv(gym.Env):
                 graph[k].copy() for k in ("action_mask", "node_action_mask", "inventory_mask")
             )
             return graph
+        obs = obs.model_copy(update={"episode_id": f"ep_s{obs.seed}"})
         if self.compact_obs:
             return json.dumps(compact_observation(obs), ensure_ascii=False)
         return obs.model_dump_json()
@@ -465,7 +539,8 @@ class GymnasiumOpticalEnv(gym.Env):
         if opts.get("custom_spec") is not None:
             tid = opts.get("task_id")
             preset_opt = opts.get("paper_id") or opts.get("preset_id")
-        ep_seed = int(seed if seed is not None else opts.get("seed", 42))
+        ep_seed = seed if seed is not None else opts.get("seed")
+        ep_seed = int(self.np_random.integers(2**31) if ep_seed is None else ep_seed)
         obs = self._env.reset(
             task_id=str(tid) if tid else None,
             preset_id=str(preset_opt) if preset_opt else None,
@@ -571,6 +646,8 @@ def _run_worker_rollout(args: tuple[str, int, str, dict[str, Any]]) -> dict[str,
     if env.last_verification is None:
         env.verify()
     traj = env.get_trajectory()
+    if diagnostics := getattr(agent, "diagnostics", []):
+        traj.metadata["agent_diagnostics"] = diagnostics
     return traj.model_dump()
 
 

@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, computed_field
 
 from liangguang.paths import data_dir
 from liangguang.agents.baselines import create_agent
@@ -63,7 +63,7 @@ from liangguang.physics.system_id import (
     split_lab_settings,
     run_per_component_system_id,
 )
-from liangguang.tasks.custom import CustomDesignTask, CustomDesignSpec, Family, sample_procedural_design_task
+from liangguang.tasks.custom import CustomDesignTask, CustomDesignSpec, diagnose_custom_spec_feasibility, Family, sample_procedural_design_task
 from liangguang.tasks.curriculum import TASK_REGISTRY, list_task_specs
 from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 from liangguang.trajectories.exporter import (
@@ -84,8 +84,16 @@ class CustomSampleRequest(BaseModel):
     holdout_topology: bool = False
 
 
+class SampledDesignSpec(CustomDesignSpec):
+    @computed_field
+    @property
+    def feasibility(self) -> dict[str, Any]:
+        return diagnose_custom_spec_feasibility(self)
+
+
 class CreateSessionRequest(BaseModel):
     custom_spec: CustomDesignSpec | None = None
+    strict_feasibility: bool = False
     bench_size: tuple[int, int] | None = None
     task_id: str | None = None
     preset_id: str | None = None
@@ -462,12 +470,16 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         return get_tasks(tier="L5", include_frontier=True)
 
     @app.post("/api/custom-tasks/sample")
-    def sample_custom(req: CustomSampleRequest) -> CustomDesignSpec:
-        return sample_procedural_design_task(**req.model_dump())
+    def sample_custom(req: CustomSampleRequest) -> SampledDesignSpec:
+        spec = sample_procedural_design_task(**req.model_dump())
+        return SampledDesignSpec.model_validate(spec.model_dump())
 
     @app.post("/api/sessions")
     def create_session(req: CreateSessionRequest) -> dict[str, Any]:
         try:
+            diagnostic = diagnose_custom_spec_feasibility(req.custom_spec) if req.custom_spec else None
+            if diagnostic and req.strict_feasibility and diagnostic["status"] == "unreachable":
+                raise HTTPException(status_code=422, detail=diagnostic)
             env = LiangGuangEnv()
             obs = env.reset(
                 bench_size=req.bench_size,
@@ -484,6 +496,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
                 register(env)
             v = None if env.task.spec.hide_exact_probs or env.task.spec.blind_mode else env.verify()
             return {
+                **({"feasibility": diagnostic} if diagnostic else {}),
                 "session_id": obs.episode_id,
                 "observation": obs.model_dump(),
                 "verification": v.model_dump() if v else None,

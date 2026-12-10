@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { DesignKey, DualBlueprint, FrontierReport, LearningProof } from '../types';
+import type { DesignKey, DualBlueprint, FrontierReport, LearningMetrics, LearningProof } from '../types';
 
 export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; step: number }) {
   const [drawings, setDrawings] = useState<DualBlueprint | null>(null);
@@ -182,12 +182,33 @@ export function FrontierScorecard({ onLoad }: { onLoad: (key: DesignKey) => Prom
 }
 
 const policies: Record<string, string> = {
+  policy_ppo_mixed_topology: 'PPO · 混合拓扑塑形',
   random_masked: '掩码随机', policy_untrained: '训练前', policy_ppo_sparse: 'PPO · 稀疏 RLVR',
   policy_ppo_shaped: 'PPO · 势能塑形', policy_ppo_trained: 'PPO · 主动测量',
 };
 
+const domains: Record<string, string> = {
+  same_angle_single_plate: '单波片 · 3–20°', shifted_angle_single_plate: '单波片 · 25–40°',
+  same_angle_double_plate: '双波片 · 3–20°', shifted_angle_double_plate: '双波片 · 25–40°',
+  unseen: '同域新种子', topology: '双波片拓扑',
+};
+
+const learningMetrics = {
+  pass_rate: '通过率', mean_fidelity: '平均保真度', mean_return: '平均净回报', invalid_action_rate: '无效动作率',
+};
+type LearningMetric = keyof typeof learningMetrics;
+
+function metricCell(row: LearningMetrics | undefined, metric: LearningMetric) {
+  if (!row) return '—';
+  const percent = metric === 'pass_rate' || metric === 'invalid_action_rate';
+  const format = (value: number) => percent ? (100 * value).toFixed(1) : value.toFixed(4);
+  const stats = row.across_initializations?.[metric];
+  return format(row[metric]) + (stats ? ` ± ${format(stats.std)}` : '') + (percent ? '%' : '');
+}
+
 export function RLLearningProofCard() {
   const [proof, setProof] = useState<LearningProof | null>(null);
+  const [metric, setMetric] = useState<LearningMetric>('pass_rate');
   const [error, setError] = useState('');
   useEffect(() => {
     let active = true;
@@ -197,24 +218,34 @@ export function RLLearningProofCard() {
   }, []);
   return <section className="panel-surface" style={{ marginBottom: 16 }}>
     <strong>数值策略训练 · 留出集对照</strong>
+    {proof?.init_seeds && <p>{proof.init_seeds.length} 次独立初始化，各域报告均值 ± 样本标准差。评测关闭奖励塑形。</p>}
     {error && <p role="alert">{error}</p>}
     {!error && !proof && <p role="status">正在读取训练结果…</p>}
     {proof && !Object.keys(proof.experiments).length && <p>暂无训练记录。</p>}
-    {proof && Object.entries(proof.experiments).map(([task, splits]) =>
-      <div key={task} style={{ overflowX: 'auto' }}>
-        <h3>{task === 'design' ? '未见目标光路合成' : '有限光子主动层析'}</h3>
-        <table className="data-table"><thead><tr>
-          <th>留出集</th><th>策略</th>
-          {['种子数', '通过率', '平均净回报', '平均保真度', '无效动作率'].map(h => <th key={h} className="num-col">{h}</th>)}
-        </tr></thead><tbody>
-          {Object.entries(splits).flatMap(([split, rows]) => Object.entries(rows).map(([name, row]) =>
-            <tr key={split + name}>
-              <td>{split === 'topology' ? '双波片拓扑' : '同域新种子'}</td><td>{policies[name] || name}</td>
-              <td className="num-col">{row.n}</td><td className="num-col">{(100*row.pass_rate).toFixed(1)}%</td>
-              <td className="num-col">{row.mean_return.toFixed(4)}</td><td className="num-col">{row.mean_fidelity.toFixed(4)}</td>
-              <td className="num-col">{(100*row.invalid_action_rate).toFixed(1)}%</td>
-            </tr>))}
-        </tbody></table>
-      </div>)}
+    {proof && Object.keys(proof.experiments).length > 0 && <label>比较指标{' '}
+      <select className="select" value={metric} onChange={event => setMetric(event.target.value as LearningMetric)}>
+        {Object.entries(learningMetrics).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+      </select>
+    </label>}
+    {proof && Object.entries(proof.experiments).map(([task, splits]) => {
+      const names = Array.from(new Set(Object.values(splits).flatMap(rows => Object.keys(rows))));
+      const heading = task === 'design' ? '未见目标光路合成' : 'L3 有限光子主动层析';
+      return <div key={task}>
+        <h3>{heading}</h3>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="data-table" aria-label={heading} style={{ whiteSpace: 'nowrap' }}>
+            <thead><tr><th>策略</th>{Object.entries(splits).map(([split, rows]) =>
+              <th key={split} className="num-col" scope="col">{domains[split] || split}<br/>
+                {Object.values(rows)[0]?.n ?? 0} 个目标
+              </th>)}</tr></thead>
+            <tbody>{names.map(name => <tr key={name}>
+              <th scope="row">{policies[name] || name}</th>
+              {Object.entries(splits).map(([split, rows]) =>
+                <td key={split} className="num-col">{metricCell(rows[name], metric)}</td>)}
+            </tr>)}</tbody>
+          </table>
+        </div>
+      </div>;
+    })}
   </section>;
 }

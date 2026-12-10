@@ -1,42 +1,56 @@
-# 数值策略训练与留出评测
+# 五次 PPO 初始化的留出评测
 
-NumPy PPO-Clip 使用按步数拟合的价值基线。每轮随机排列 24 个训练目标，各策略共享固定布局动作集或测量动作集。训练使用采样，参数策略评测使用最大概率动作，随机对照均匀采样。评测关闭塑形。
+每臂每次训练使用 28 × 24 条轨迹，评测关闭塑形。表中为五次初始化的均值 ± 样本标准差，各域共用 32 个冻结种子。JSON 含逐次训练参数、曲线、逐目标结果与初始化均值的双侧 95% Student t 区间。
 
-合成在直线上选取源、波片组、探测器的排列，波片组可选 H、Q、HQ、QH，并从 0–90° 调角。层析策略可提交或从四组分析器设置中选取下一个计数基，最多三次，所有策略共用 Jones 校准的最小二乘读出。
+设计策略共享六种元件排列、单 HWP 或固定 22° QWP 后接 HWP，以及 0–90° 的两度角度网格。所有臂共享 Jones 前向校准特征，PPO 学习选项权重。混合臂采用与塑形臂相同奖励，双拓扑各占一半训练预算。角度留出检验固定校准先验下的迁移。层析策略最多选择三次测量，共享最小二乘读出。
 
-物理得分取自验证器。不可达光路缺失的保真度计为零。
+| 任务 | 留出域 | 策略 | 通过率 | 保真度 | 净回报 |
+|---|---|---|---:|---:|---:|
+| design | same_angle_single_plate | random_masked | 0.056 ± 0.026 | 0.325 ± 0.024 | 0.056 ± 0.026 |
+| design | same_angle_single_plate | policy_untrained | 0.000 ± 0.000 | 0.000 ± 0.000 | 0.000 ± 0.000 |
+| design | same_angle_single_plate | policy_ppo_sparse | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.996 ± 0.000 |
+| design | same_angle_single_plate | policy_ppo_shaped | 0.825 ± 0.391 | 0.968 ± 0.071 | 0.822 ± 0.390 |
+| design | same_angle_single_plate | policy_ppo_mixed_topology | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.996 ± 0.000 |
+| design | shifted_angle_single_plate | random_masked | 0.013 ± 0.017 | 0.170 ± 0.031 | 0.012 ± 0.017 |
+| design | shifted_angle_single_plate | policy_untrained | 0.000 ± 0.000 | 0.000 ± 0.000 | 0.000 ± 0.000 |
+| design | shifted_angle_single_plate | policy_ppo_sparse | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.996 ± 0.000 |
+| design | shifted_angle_single_plate | policy_ppo_shaped | 0.800 ± 0.447 | 0.842 ± 0.351 | 0.797 ± 0.446 |
+| design | shifted_angle_single_plate | policy_ppo_mixed_topology | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.996 ± 0.000 |
+| design | same_angle_double_plate | random_masked | 0.019 ± 0.017 | 0.348 ± 0.018 | 0.019 ± 0.017 |
+| design | same_angle_double_plate | policy_untrained | 0.000 ± 0.000 | 0.193 ± 0.264 | 0.000 ± 0.000 |
+| design | same_angle_double_plate | policy_ppo_sparse | 0.000 ± 0.000 | 0.859 ± 0.000 | 0.000 ± 0.000 |
+| design | same_angle_double_plate | policy_ppo_shaped | 0.000 ± 0.000 | 0.854 ± 0.011 | 0.000 ± 0.000 |
+| design | same_angle_double_plate | policy_ppo_mixed_topology | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.995 ± 0.000 |
+| design | shifted_angle_double_plate | random_masked | 0.006 ± 0.014 | 0.269 ± 0.027 | 0.006 ± 0.014 |
+| design | shifted_angle_double_plate | policy_untrained | 0.000 ± 0.000 | 0.193 ± 0.264 | 0.000 ± 0.000 |
+| design | shifted_angle_double_plate | policy_ppo_sparse | 0.000 ± 0.000 | 0.859 ± 0.000 | 0.000 ± 0.000 |
+| design | shifted_angle_double_plate | policy_ppo_shaped | 0.000 ± 0.000 | 0.795 ± 0.143 | 0.000 ± 0.000 |
+| design | shifted_angle_double_plate | policy_ppo_mixed_topology | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.995 ± 0.000 |
+| tomography | unseen | random_masked | 0.281 ± 0.080 | 0.869 ± 0.023 | 0.766 ± 0.028 |
+| tomography | unseen | policy_untrained | 0.125 ± 0.038 | 0.826 ± 0.006 | 0.698 ± 0.008 |
+| tomography | unseen | policy_ppo_trained | 1.000 ± 0.000 | 1.000 ± 0.000 | 0.972 ± 0.000 |
 
-| 任务 | 留出域 | 策略 | 种子数 | 通过率 | 净回报 | 物理得分 | 保真度 | 无效动作率 |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| design | unseen | random_masked | 32 | 9.38% | 0.093372 | 0.093750 | 0.493207 | 0.0% |
-| design | unseen | policy_untrained | 32 | 0.00% | 0.000000 | 0.000000 | 0.000000 | 0.0% |
-| design | unseen | policy_ppo_sparse | 32 | 81.25% | 0.809656 | 0.812500 | 0.990147 | 0.0% |
-| design | unseen | policy_ppo_shaped | 32 | 100.00% | 0.996500 | 1.000000 | 0.996984 | 0.0% |
-| design | topology | random_masked | 32 | 0.00% | 0.000000 | 0.000000 | 0.228928 | 0.0% |
-| design | topology | policy_untrained | 32 | 0.00% | 0.000000 | 0.000000 | 0.000000 | 0.0% |
-| design | topology | policy_ppo_sparse | 32 | 0.00% | 0.000000 | 0.000000 | 0.743347 | 0.0% |
-| design | topology | policy_ppo_shaped | 32 | 0.00% | 0.000000 | 0.000000 | 0.745225 | 0.0% |
-| tomography | unseen | random_masked | 32 | 25.00% | 0.742866 | 0.847334 | 0.847334 | 0.0% |
-| tomography | unseen | policy_untrained | 32 | 0.00% | 0.619141 | 0.728394 | 0.728397 | 0.0% |
-| tomography | unseen | policy_ppo_trained | 32 | 100.00% | 0.972294 | 0.999500 | 0.999496 | 0.0% |
+预算和椭圆率特征尺度经过开发域预实验选择，最终留出使用独立种子。
 
-## 实验条件与消融
+四个合成域各有 32 个通过物理验证的构造。四族自定义任务的正构造与临界负例实测指标见 JSON。
 
-每臂 24 轮，每轮 24 条轨迹，合成折扣 0.95，层析折扣 1.0，PPO 裁剪 0.2。塑形臂的势能权重为 0.2。训练曲线记录每次更新前的采样轨迹。所有臂使用共同的训练种子和初始化。
+## L3 主动层析逐初始化结果
 
-训练器开发阶段检查过一批预实验样本，最终测试另取连续 32 个种子。统计单位是配对的目标种子，单次训练初始化。下表给出同域测试的净回报配对符号检验（双侧、未校正）。
+| 策略 | 101 | 202 | 303 | 404 | 505 | 均值的 95% t 区间 |
+|---|---:|---:|---:|---:|---:|---:|
+| random_masked | 31.25% | 40.62% | 21.88% | 25.00% | 21.88% | 18.23%–38.02% |
+| policy_untrained | 15.62% | 6.25% | 12.50% | 15.62% | 12.50% | 7.75%–17.25% |
+| policy_ppo_trained | 100.00% | 100.00% | 100.00% | 100.00% | 100.00% | 100.00%–100.00% |
 
-| 任务 | 训练策略 | 对照 | 胜 / 负 / 平 | p |
-|---|---|---|---:|---:|
-| design | policy_ppo_sparse | random_masked | 26 / 3 / 3 | 1.52e-05 |
-| design | policy_ppo_sparse | policy_untrained | 26 / 0 / 6 | 2.98e-08 |
-| design | policy_ppo_shaped | random_masked | 30 / 0 / 2 | 1.86e-09 |
-| design | policy_ppo_shaped | policy_untrained | 32 / 0 / 0 | 4.66e-10 |
-| tomography | policy_ppo_trained | random_masked | 31 / 1 / 0 | 1.54e-08 |
-| tomography | policy_ppo_trained | policy_untrained | 32 / 0 / 0 | 4.66e-10 |
+区间描述固定测试集上不同训练初始化的均值。光路未连接而验证器缺失保真度时按零计。
 
-同域新目标上，塑形相对稀疏奖励的通过率差为 +18.75 个百分点。
+- same_angle_double_plate：混合训练相对同奖励单拓扑训练，通过率差 +1.000，保真度差 +0.1453，通过率的单侧配对符号检验 p=0.03125。
+- shifted_angle_double_plate：混合训练相对同奖励单拓扑训练，通过率差 +1.000，保真度差 +0.2043，通过率的单侧配对符号检验 p=0.03125。
+配对单位为初始化。各域共用训练参数和目标种子，探索性检验未作多重比较校正。
 
-未见双波片域上，塑形相对稀疏奖励的通过率差为 +0.00 个百分点。
-
-复现命令为 `.venv/bin/python -m liangguang.agents.rl_trainer`。JSON 保留参数、训练曲线、分种子结果及配对检验。
+| 自定义目标 | 物理旋钮 | 正构造 | 临界内通过值 | 临界外拒绝值 |
+|---|---|---:|---:|---:|
+| target_state | angle_deg | 22.500000 | 26.564941 | 26.565323 |
+| target_transfer | angle_deg | 0.000000 | 1.004028 | 1.004410 |
+| target_distribution | t_h | 0.750000 | 0.779999 | 0.780002 |
+| target_povm | t_h | 0.750000 | 0.779999 | 0.780002 |

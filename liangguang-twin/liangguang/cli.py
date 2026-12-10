@@ -114,6 +114,10 @@ def evaluate(
     agents: str = typer.Option("random,heuristic,expert", help="Comma-separated agent names"),
     seeds: str = typer.Option("42,101,202", help="Comma-separated seeds"),
     tasks_filter: Optional[str] = typer.Option(None, "--tasks", help="Comma-separated task IDs"),
+    llm_model: Optional[str] = typer.Option(None),
+    llm_base_url: Optional[str] = typer.Option(None),
+    llm_timeout_s: float = typer.Option(60.0),
+    llm_max_parse_retries: int = typer.Option(1, min=0),
     workers: int = typer.Option(4, help="Parallel rollout workers"),
     save: bool = typer.Option(True, help="Persist trajectories into data/trajectories"),
     out: Optional[Path] = typer.Option(None, help="Optional JSON report output path"),
@@ -121,13 +125,31 @@ def evaluate(
     """Run concurrent RLVR benchmark evaluation and print Pass@1 leaderboard."""
     agent_list = [a.strip() for a in agents.split(",") if a.strip()]
     seed_list = [int(s.strip()) for s in seeds.split(",") if s.strip()]
-    task_list = [t.strip() for t in tasks_filter.split(",") if t.strip()] if tasks_filter else None
+    task_list = (
+        [t.strip() for t in tasks_filter.split(",") if t.strip()]
+        if tasks_filter
+        else None
+    )
 
     store = TrajectoryStore()
     report = run_benchmark(
         task_ids=task_list,
         seeds=seed_list,
         agent_names=agent_list,
+        agent_kwargs={
+            name: {
+                k: v
+                for k, v in dict(
+                    model=llm_model,
+                    base_url=llm_base_url,
+                    timeout_s=llm_timeout_s,
+                    max_parse_retries=llm_max_parse_retries,
+                ).items()
+                if v is not None
+            }
+            for name in agent_list
+            if name.lower() in ("llm", "openai")
+        },
         max_workers=workers,
         store=store,
         save_trajectories=save,

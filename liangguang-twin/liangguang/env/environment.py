@@ -365,6 +365,15 @@ class LiangGuangEnv:
         """Return a token-efficient structured observation tailored for LLM & RL tool-use agents."""
         return compact_observation(self.observe())
 
+    def _component_id(self, requested, kind):
+        base = str(requested or f"{kind.value.lower()}_{self.step_count}")
+        candidate = base
+        suffix = 1
+        while self.bench.get_component(candidate) is not None:
+            candidate = f"{base}_{suffix}"
+            suffix += 1
+        return candidate
+
     def step(self, action: Action | dict[str, Any], *, rejection: str | None = None) -> tuple[Observation, float, bool, bool, dict[str, Any]]:
         """Execute one lab action, advance physics, score verifier, and append to trajectory."""
         assert self.task is not None
@@ -477,9 +486,7 @@ class LiangGuangEnv:
                     rem = self._remaining_component_budget()
                     if rem.get(ctype.value, 0) <= 0:
                         raise ValueError(f"Component budget exhausted for {ctype.value}.")
-                comp_id = str(p.get("id") or f"{ctype.value.lower()}_{uuid.uuid4().hex[:6]}")
-                if self.bench.get_component(comp_id) is not None:
-                    comp_id = f"{comp_id}_{uuid.uuid4().hex[:4]}"
+                comp_id = self._component_id(p.get("id"), ctype)
                 meta = get_component_meta(ctype)
                 merged_params = dict(meta.default_params)
                 if spec.task_id.endswith("chiral_dissipation") and ctype == ComponentType.PPKTP:
@@ -592,9 +599,7 @@ class LiangGuangEnv:
                                 rem = self._remaining_component_budget()
                                 if rem.get(ctype.value, 0) <= 0:
                                     raise ValueError(f"op[{idx}] component budget exhausted for {ctype.value}.")
-                            comp_id = str(op.get("id") or f"{ctype.value.lower()}_{uuid.uuid4().hex[:6]}")
-                            if self.bench.get_component(comp_id) is not None:
-                                comp_id = f"{comp_id}_{uuid.uuid4().hex[:4]}"
+                            comp_id = self._component_id(op.get("id"), ctype)
                             meta = get_component_meta(ctype)
                             merged = dict(meta.default_params)
                             if spec.task_id.endswith("chiral_dissipation") and ctype == ComponentType.PPKTP:

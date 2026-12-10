@@ -11,6 +11,7 @@ import math
 import os
 from abc import ABC, abstractmethod
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
@@ -1314,16 +1315,25 @@ class OpenAICompatibleLLMAgent(BaseAgent):
         base_url: str | None = None,
         api_key: str | None = None,
         temperature: float = 0.2,
+        timeout_s: float = 60.0,
+        max_parse_retries: int = 1,
     ) -> None:
         self.name = model
         self.actor_type = "agent"
         self.model = model
         self.base_url = (base_url or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
+        self.local_endpoint = urlsplit(self.base_url).hostname in {"localhost", "127.0.0.1", "::1"}
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY") or ""
+        if not 0 < timeout_s < float("inf") or max_parse_retries < 0:
+            raise ValueError("Require positive finite timeout_s and nonnegative max_parse_retries")
+        self.timeout_s = timeout_s
+        self.max_parse_retries = max_parse_retries
+        self.diagnostics = []
         self.temperature = temperature
         self.messages: list[dict[str, Any]] = []
 
     def reset(self, obs: Observation) -> None:
+        self.diagnostics.clear()
         self.messages = [
             {
                 "role": "system",
@@ -1339,7 +1349,7 @@ class OpenAICompatibleLLMAgent(BaseAgent):
         ]
 
     def act(self, obs: Observation) -> Action:
-        if not self.api_key:
+        if not self.api_key and not self.local_endpoint:
             raise RuntimeError("OPENAI_API_KEY is not set for OpenAICompatibleLLMAgent.")
         if "hide_exact_probs" not in obs.model_fields_set and all(a.exact_prob == 0 for a in obs.apds):
             obs = obs.model_copy(update={"hide_exact_probs": True})
@@ -1351,27 +1361,53 @@ class OpenAICompatibleLLMAgent(BaseAgent):
         if not obs.hide_exact_probs:
             for row, detector in zip(compact_obs["apds"], obs.apds):
                 row["exact_prob"] = detector.exact_prob
-        self.messages.append({"role": "user", "content": json.dumps(compact_obs, ensure_ascii=False)})
-        resp = httpx.post(
-            f"{self.base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {self.api_key}"},
-            json={
-                "model": self.model,
-                "messages": self.messages,
-                "temperature": self.temperature,
-                "response_format": {"type": "json_object"},
-            },
-            timeout=60.0,
+        self.messages.append(
+            {"role": "user", "content": json.dumps(compact_obs, ensure_ascii=False)}
         )
-        resp.raise_for_status()
-        content = resp.json()["choices"][0]["message"]["content"]
-        self.messages.append({"role": "assistant", "content": content})
-        parsed = json.loads(content)
-        return Action(
-            action_type=ActionType(parsed["action_type"]),
-            params=parsed.get("params", {}),
-            thought=parsed.get("thought", ""),
-        )
+        for attempt in range(1, self.max_parse_retries + 2):
+            try:
+                resp = httpx.post(
+                    f"{self.base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self.api_key}"}
+                    if self.api_key
+                    else {},
+                    trust_env=not self.local_endpoint,
+                    json={
+                        "model": self.model,
+                        "messages": self.messages,
+                        "temperature": self.temperature,
+                        "response_format": {"type": "json_object"},
+                    },
+                    timeout=self.timeout_s,
+                )
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                action = Action.model_validate_json(content)
+            except (
+                ValueError,
+                TypeError,
+                KeyError,
+                IndexError,
+                httpx.HTTPError,
+            ) as exc:
+                diagnostic = {
+                    "step": obs.step,
+                    "attempt": attempt,
+                    "error": type(exc).__name__,
+                }
+                self.diagnostics.append(diagnostic)
+                if isinstance(exc, httpx.HTTPError) or attempt > self.max_parse_retries:
+                    return Action(
+                        action_type=ActionType.SUBMIT_SOLUTION,
+                        params={"llm_error": diagnostic},
+                        thought="Provider response unavailable. Submit current bench for verification.",
+                    )
+                self.messages.append(
+                    {"role": "user", "content": "Return a valid JSON action object."}
+                )
+            else:
+                self.messages.append({"role": "assistant", "content": content})
+                return action
 
 
 LLMToolUseAgent = OpenAICompatibleLLMAgent
