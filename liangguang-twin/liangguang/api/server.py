@@ -60,6 +60,7 @@ from liangguang.physics.quantum_switch import (
 from liangguang.physics.system_id import (
     generate_blind_lab_benchmark,
     parse_lab_csv_to_settings,
+    split_lab_settings,
     run_per_component_system_id,
 )
 from liangguang.tasks.custom import CustomDesignTask, CustomDesignSpec, Family, sample_procedural_design_task
@@ -191,7 +192,8 @@ class QuantumSwitchBatteryRequest(BaseModel):
 
 
 class CausalBellRequest(BaseModel):
-    visibility: float = 0.985
+    visibility: float = Field(0.985, ge=0, le=1)
+    target_error: float = Field(0.015, ge=0, le=1)
 
 
 class ContextualityTradeoffRequest(BaseModel):
@@ -245,8 +247,8 @@ class SystemIdCalibrationRequest(BaseModel):
     fit_apd_eff: bool = True
     fixed_params: list[str] | None = None
     constraints: dict[str, str] | None = None
-    reg_weight: float = 0.35
-    max_nfev: int = 35
+    reg_weight: float = Field(0.35, ge=0, allow_inf_nan=False)
+    max_nfev: int = Field(35, ge=1, le=80)
 
 
 def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
@@ -997,14 +999,17 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     # ---------- Level 1 & Level 2 Physics Validation ----------
     val_dir = Path(trajectory_dir).parent / "validation"
 
-    @app.get("/api/validation/latest")
-    def api_validation_latest() -> dict[str, Any]:
+    def cached_validation():
         report_file = val_dir / "report.json"
         if report_file.exists():
-            import json as _json
+            report = json.loads(report_file.read_text(encoding="utf-8"))
+            if "published_exp_mean_gap_pct" in report.get("level3", {}):
+                return report
+        return None
 
-            return _json.loads(report_file.read_text(encoding="utf-8"))
-        return {"available": False, "message": "尚无物理验证缓存报告，请点击运行验证。"}
+    @app.get("/api/validation/latest")
+    def api_validation_latest() -> dict[str, Any]:
+        return cached_validation() or {"available": False, "message": "尚无当前版本验证报告，请运行全量物理验证。"}
 
     @app.post("/api/validation/run")
     def api_validation_run() -> dict[str, Any]:
@@ -1110,7 +1115,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
 
     @app.post("/api/physics/causal-bell")
     def api_physics_causal_bell(req: CausalBellRequest) -> dict[str, Any]:
-        return simulate_causal_bell_switch(visibility=req.visibility)
+        return simulate_causal_bell_switch(**req.model_dump())
 
     @app.post("/api/physics/contextuality-tradeoff")
     def api_physics_contextuality_tradeoff(req: ContextualityTradeoffRequest) -> dict[str, Any]:
@@ -1127,40 +1132,37 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     @app.post("/api/calibration/system-id")
     def api_calibration_system_id(req: SystemIdCalibrationRequest) -> dict[str, Any]:
         """Fit per-component HWP/QWP/BD/APD parameters from collaborator CSV or JSON counts via lmfit."""
-        bench = req.bench.sanitized() if req.bench is not None else build_preset(req.preset_id)
-        det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
-        cal_settings = req.calibration_settings
-        if req.csv_text and req.csv_text.strip():
-            cal_settings = parse_lab_csv_to_settings(req.csv_text, det_ids)
-        if not cal_settings:
-            raise HTTPException(status_code=400, detail="Provide either csv_text or calibration_settings.")
-        holdout = req.holdout_settings
-        if holdout is None and len(cal_settings) >= 8:
-            holdout = cal_settings[-2:]
-            cal_settings = cal_settings[:-2]
-        return run_per_component_system_id(
-            bench,
-            calibration_settings=cal_settings,
-            holdout_settings=holdout,
-            fit_retardance=req.fit_retardance,
-            fit_bd_phase=req.fit_bd_phase,
-            fit_bd_trans=req.fit_bd_trans,
-            fit_apd_eff=req.fit_apd_eff,
-            fixed_params=req.fixed_params,
-            constraints=req.constraints,
-            reg_weight=req.reg_weight,
-            max_nfev=max(10, min(80, req.max_nfev)),
-        )
+        try:
+            bench = req.bench.sanitized() if req.bench is not None else build_preset(req.preset_id)
+            det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
+            cal_settings = req.calibration_settings
+            if req.csv_text is not None:
+                cal_settings = parse_lab_csv_to_settings(req.csv_text, det_ids, valid_component_ids={c.id for c in bench.components})
+            if not cal_settings:
+                raise HTTPException(status_code=422, detail="Provide either csv_text or calibration_settings.")
+            cal_settings, holdout = split_lab_settings(cal_settings, req.holdout_settings)
+            result = run_per_component_system_id(
+                bench,
+                calibration_settings=cal_settings,
+                holdout_settings=holdout,
+                fit_retardance=req.fit_retardance,
+                fit_bd_phase=req.fit_bd_phase,
+                fit_bd_trans=req.fit_bd_trans,
+                fit_apd_eff=req.fit_apd_eff,
+                fixed_params=req.fixed_params,
+                constraints=req.constraints,
+                reg_weight=req.reg_weight,
+                max_nfev=req.max_nfev,
+            )
+        except (ValueError, KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if not result["converged"]:
+            raise HTTPException(status_code=422, detail={"converged": False, "message": "System-ID 未收敛，请检查组态或增加迭代预算"})
+        return result
 
     @app.get("/api/validation/report.md")
     def api_validation_markdown():
-        report_file = val_dir / "report.json"
-        if report_file.exists():
-            import json as _json
-
-            rep = _json.loads(report_file.read_text(encoding="utf-8"))
-        else:
-            rep = run_full_validation(output_dir=val_dir)
+        rep = cached_validation() or run_full_validation(output_dir=val_dir)
         md = generate_markdown_report(rep)
         return PlainTextResponse(
             md,

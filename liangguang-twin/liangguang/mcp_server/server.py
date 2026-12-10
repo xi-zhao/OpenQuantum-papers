@@ -53,6 +53,7 @@ from liangguang.physics.quantum_switch import (
 from liangguang.physics.system_id import (
     generate_blind_lab_benchmark,
     parse_lab_csv_to_settings,
+    split_lab_settings,
     run_per_component_system_id,
 )
 from liangguang.tasks.custom import CustomDesignSpec, Family, sample_procedural_design_task
@@ -729,16 +730,15 @@ def simulate_advanced_physics(module: str, params: dict[str, Any] | None = None)
 
 @mcp.tool()
 def run_system_id_calibration(csv_text: str | None = None, preset_id: str = "quantum_walk_3step", seed: int = 2026) -> str:
-    """Run `lmfit` sub-0.3% per-component hardware System-ID inverse calibration (from collaborator CSV or blind benchmark)."""
-    if csv_text:
+    """Fit per-component parameters to a laboratory CSV, or run the synthetic holdout benchmark."""
+    if csv_text is not None:
         from liangguang.core.types import ComponentType
         from liangguang.physics.presets import build_preset
 
         bench = build_preset(preset_id)
         det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
-        rows = parse_lab_csv_to_settings(csv_text, det_ids)
-        hold = rows[-2:] if len(rows) >= 8 else None
-        cal = rows[:-2] if hold else rows
+        rows = parse_lab_csv_to_settings(csv_text, det_ids, valid_component_ids={c.id for c in bench.components})
+        cal, hold = split_lab_settings(rows)
         res = run_per_component_system_id(bench, calibration_settings=cal, holdout_settings=hold)
     else:
         res = generate_blind_lab_benchmark(seed=seed)

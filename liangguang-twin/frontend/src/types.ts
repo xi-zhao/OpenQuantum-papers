@@ -610,6 +610,8 @@ export interface ValidationPaperCheck {
   threshold: string;
   chart_type?: 'broome' | 'topo_compare' | 'xue_revival' | 'fedrizzi_fringe' | 'james_scaling' | 'bar_pair' | 'dual_line';
   x_label?: string;
+  reference_bound?: number;
+  method_note?: string;
   curve_a_label?: string;
   curve_b_label?: string;
   series?: Array<Record<string, number>>;
@@ -617,18 +619,24 @@ export interface ValidationPaperCheck {
   fringes?: Array<Record<string, number>>;
   scaling?: Array<Record<string, number>>;
   bars?: Array<{ outcome: string; engine: number; qutip: number }>;
-  points?: Array<{ x: number; a_eng: number; a_qt: number; b_eng: number }>;
+  points?: Array<{ x: number; a_eng: number; a_qt?: number; b_eng: number }>;
   decoherence_crossover?: Array<Record<string, number>>;
 }
 
 export interface ValidationLevel3Check {
+  evidence_type: 'published_experiment' | 'literature_envelope' | 'synthetic_self_benchmark';
+  evidence_label_zh: string;
+  source_reference_detail: string;
+  unit: string;
   id: string;
   paper_id: string;
   citation: string;
   observable: string;
   hardware_profile: string;
-  published_exp: number;
-  published_err: number;
+  published_exp: number | null;
+  published_err: number | null;
+  envelope_center?: number;
+  envelope_half_width?: number;
   ideal_twin: number;
   calibrated_twin_mean: number;
   calibrated_twin_std: number;
@@ -738,6 +746,8 @@ export interface ValidationReport {
     passed_count: number;
     total_count: number;
     all_passed: boolean;
+    published_exp_mean_gap_pct: number;
+    synthetic_system_id_holdout_tvd_pct: number;
     mean_sim2real_gap_pct: number;
     checks: ValidationLevel3Check[];
   };
@@ -898,7 +908,8 @@ export interface SystemIdSplitStats {
   uncalibrated_tvd_pct: number;
   calibrated_tvd_pct: number;
   poisson_floor_tvd_pct: number;
-  reduced_chi2: number;
+  dof: number;
+  reduced_chi2: number | null;
   per_setting: Array<{
     setting_id: string;
     tvd: number;
@@ -917,6 +928,8 @@ export interface SystemIdResult {
   aic?: number | null;
   bic?: number | null;
   lmfit_report?: string;
+  covariance_estimated: boolean;
+  unidentifiable_params: string[];
   num_calibration_settings: number;
   num_holdout_settings: number;
   train: SystemIdSplitStats;
@@ -928,7 +941,9 @@ export interface SystemIdResult {
     parameter: string;
     unit: string;
     fitted_value: number;
-    uncertainty_1sigma: number;
+    stderr: number | null;
+    identifiable: boolean;
+    uncertainty_1sigma: number | null;
   }>;
   true_faults_summary?: Record<string, number>;
   sample_csv?: string;
@@ -953,16 +968,26 @@ export interface QuantumSwitchBatteryResult {
 }
 
 export interface CausalBellResult {
+  target_error: number;
+  joint_probability_axes: string[];
+  joint_probabilities: number[][][][][][][][];
   devices_used: string[];
   visibility: number;
   metrics: {
+    I_VBC_ICO: number;
+    I_VBC_DCO_dephased: number;
+    vbc_term1_a1_to_a2: number;
+    vbc_term2_a2_to_a1: number;
+    vbc_term3_chsh_win: number;
+    max_norm_err: number;
+    vbc_definite_causal_bound: number;
     S_causal_ICO: number;
     S_causal_DCO_dephased: number;
     definite_causal_bound: number;
     causal_inequality_violated: boolean;
     tsirelson_quantum_max: number;
   };
-  sweep: Array<{ visibility: number; s_ico: number; s_dco: number; causal_bound: number }>;
+  sweep: Array<{ visibility: number; I_VBC_ICO: number; I_VBC_DCO_dephased: number; s_ico: number; s_dco: number; causal_bound: number }>;
 }
 
 export interface ContextualityTradeoffResult {
@@ -1016,3 +1041,7 @@ export interface FrontierReport {
     manufacturable_pass_rate: number; build_ready_rate: number; mean_sim_calls: number;
     failure_taxonomy: Record<string, number>}[];
 }
+
+
+export type DesignFamily = 'target_state' | 'target_povm' | 'target_distribution' | 'target_transfer';
+export type CustomDesignSpec = { family: DesignFamily } & Record<string, unknown>;

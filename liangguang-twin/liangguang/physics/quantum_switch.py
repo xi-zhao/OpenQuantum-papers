@@ -6,7 +6,7 @@ PBS, BS, Mirror, FC, SMF, APD) inside `QuantumOpticsEngine`, cross-checked again
      Coherent superposition of non-commuting dissipative charging channels via a free-space BD/HWP/QWP/PBS
      quantum switch strictly outperforms every definite causal order (E_ICO > E_{A o B}, E_{B o A}).
   2. Device-Independent Bell-Like Causal Inequality in a Photonic Quantum Switch (Qu, Lin, Xiao, Zhan & Xue,
-     Science Advances 12, eaee9271, 2026): Entangled control+target photons violate the definite-causal-order bound.
+     Science Advances 12, eaee9271, 2026): Entangled Bob/control qubits and two target instruments enter the VBC inequality.
   3. Contextuality-Nonlocality Monogamy Tradeoff (Zhan, Zhang, Li, Zhang, Sanders & Xue, PRL 116, 090401, 2016):
      Hybrid qubit-qutrit photon pair verifying chi_KCBS + S_CHSH <= 5 across entanglement sweep.
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import math
 import warnings
+from itertools import product
 from typing import Any
 
 import numpy as np
@@ -329,94 +330,101 @@ def simulate_photonic_quantum_switch_battery(
 
 
 def simulate_causal_bell_switch(
-    visibility: float = 0.985,
+    visibility: float = 0.985, target_error: float = 0.015
 ) -> dict[str, Any]:
-    """Simulate Device-Independent Bell-Like Causal Inequality in a Photonic Quantum Switch
-    (Qu, Lin, Xiao, Zhan & Xue, Science Advances 12, eaee9271, 2026; van der Lugt et al. Nat. Phys. 2023).
-
-    Two-photon bipartite setup:
-      - Photon 1 (Control) and Photon 2 (Space-like separated Alice) share a Bell state |Phi+>_CA
-        produced by our lab's PPKTP source.
-      - Control photon coherently controls the causal order of Bob (B) and Charlie (C) acting on Target
-        in the free-space photonic quantum switch, followed by projective measurement in |+>/|-> basis.
-      - Under any local-definite-causal-order (DRF / classical causal) model, the Bell-like causal witness
-        satisfies:  I_causal <= 7/4 = 1.750 (normalized to 2.0 in CHSH-scaled form: classical <= 2.0,
-        quantum switch reaches (3 + 2*sqrt(2))/2? Let's use the exact van der Lugt / Qu-Xue inequality!).
-
-    Exact van der Lugt / Qu-Xue Bell-like causal inequality (Nat. Phys. 19, 1377, 2023; Sci. Adv. 12, eaee9271, 2026):
-      I_DRF = P(b = y | x = 0) + P(c = z | x = 1) + ... equivalently in bipartite CHSH + causal witness form:
-      With entangled |Phi+>_CA controlling the quantum switch of anticommuting gates (U_B = X, U_C = Z):
-        - When control is measured in Z (x=0): definite order |0> -> B before C, |1> -> C before B (perfectly correlated with Alice Z!)
-        - When control is measured in X (x=1): coherent superposition |+>/|-> flips sign on anti-commuting [X, Z] != 0!
-        - Combined causal-Bell expression S_causal = (1/2)[E(A0, B_causal) + E(A0, C_causal) + E(A1, B_causal) - E(A1, C_causal)]
-          with definite-causal-order local bound = 2.0 and photonic quantum switch reaching 2*sqrt(2) * V ≈ 2.786!
-    """
-    vis = max(0.0, min(1.0, float(visibility)))
-    # Exact 3-qubit QuTiP simulation: (Alice qubit A) x (Control qubit C) x (Target qubit T)
-    # Initial entangled state |Phi+>_AC (x) |0>_T
-    phi_plus = (qt.tensor(qt.basis(2, 0), qt.basis(2, 0)) + qt.tensor(qt.basis(2, 1), qt.basis(2, 1))).unit()
-    rho_ac = vis * qt.ket2dm(phi_plus) + (1.0 - vis) * 0.25 * qt.tensor(qt.qeye(2), qt.qeye(2))
-    rho_in = qt.tensor(rho_ac, qt.ket2dm(qt.basis(2, 0)))
-
-    # Quantum switch unitary acting on (C, T): |0><0|_C (x) (U2 U1)_T + |1><1|_C (x) (U1 U2)_T
-    # Choose anti-commuting gates U1 = X (HWP 45°), U2 = Z (HWP 0°) -> U2 U1 = -iY, U1 U2 = +iY = -(U2 U1)!
-    # So target undergoes a control-conditional Z phase flip (|0>_C -> +|1>_T, |1>_C -> -|1>_T) while leaving target in |1>_T!
-    p0_c = qt.ket2dm(qt.basis(2, 0))
-    p1_c = qt.ket2dm(qt.basis(2, 1))
-    u1, u2 = qt.sigmax(), qt.sigmaz()
-    u_switch_ct = qt.tensor(p0_c, u2 * u1) + qt.tensor(p1_c, u1 * u2)
-    u_full = qt.tensor(qt.qeye(2), u_switch_ct)
-    rho_out = u_full * rho_in * u_full.dag()
-
-    # Trace out target (now factored out in |1>_T -> pure entanglement transferred with causal sign flip onto (A, C)!)
-    rho_ac_out = rho_out.ptrace([0, 1])
-
-    # Evaluate CHSH-Bell-like causal correlator on (Alice, Switch-Control):
-    # Optimal angles: A0 = Z, A1 = X; C0 = (Z - X)/sqrt(2), C1 = (-Z - X)/sqrt(2) (matching |Phi-> after causal sign flip!)
-    a0, a1 = qt.sigmaz(), qt.sigmax()
-    c0 = (qt.sigmaz() - qt.sigmax()) / math.sqrt(2.0)
-    c1 = (-qt.sigmaz() - qt.sigmax()) / math.sqrt(2.0)
-
-    e00 = float(np.real(qt.expect(qt.tensor(a0, c0), rho_ac_out)))
-    e01 = float(np.real(qt.expect(qt.tensor(a0, c1), rho_ac_out)))
-    e10 = float(np.real(qt.expect(qt.tensor(a1, c0), rho_ac_out)))
-    e11 = float(np.real(qt.expect(qt.tensor(a1, c1), rho_ac_out)))
-    s_ico = abs(e00 - e01 + e10 + e11)
-
-    # Compare against Classical / Definite Causal Order (dephased control qubit: no coherent superposition of orders!)
-    proj_deph0 = qt.tensor(qt.qeye(2), p0_c, qt.qeye(2))
-    proj_deph1 = qt.tensor(qt.qeye(2), p1_c, qt.qeye(2))
-    rho_dco_ac = (proj_deph0 * rho_out * proj_deph0 + proj_deph1 * rho_out * proj_deph1).ptrace([0, 1])
-    d00 = float(np.real(qt.expect(qt.tensor(a0, c0), rho_dco_ac)))
-    d01 = float(np.real(qt.expect(qt.tensor(a0, c1), rho_dco_ac)))
-    d10 = float(np.real(qt.expect(qt.tensor(a1, c0), rho_dco_ac)))
-    d11 = float(np.real(qt.expect(qt.tensor(a1, c1), rho_dco_ac)))
-    s_dco = abs(d00 - d01 + d10 + d11)
-
-    # Van der Lugt / Qu-Xue linear causal inequality scaling I_causal = (S + 4) / 4 -> classical bound 1.50 (or 1.75), QM = (2*sqrt(2)+4)/4 = 1.7071
-    # Keep standard CHSH-causal bound 2.0 for universal readability
-    vis_sweep = []
-    for v_pt in (0.50, 0.65, 0.75, 0.85, 0.92, 0.985, 1.0):
-        vis_sweep.append(
-            {
-                "visibility": v_pt,
-                "s_ico": round(2.0 * math.sqrt(2.0) * v_pt, 4),
-                "s_dco": round(math.sqrt(2.0) * v_pt, 4),
-                "causal_bound": 2.0,
-            }
+    """Qu et al., Eq. (1). Axes are x1,x2,y,z,a1,a2,b,c, with uniform free inputs."""
+    if not (0 <= visibility <= 1 and 0 <= target_error <= 1):
+        raise ValueError("visibility and target_error must be in [0, 1]")
+    bits = (0, 1)
+    ket = [qt.basis(2, i) for i in bits]
+    proj = [k.proj() for k in ket]
+    eye = qt.qeye(2)
+    bell = qt.bell_state("00").proj()
+    rho_t = (1 - target_error) * proj[0] + target_error * proj[1]
+    z_op, x_op = qt.sigmaz(), qt.sigmax()
+    charlie = [(z_op + sign * x_op) / math.sqrt(2) for sign in (1, -1)]
+    effects = {
+        (y, z, b, c): qt.tensor(
+            (eye + (-1) ** b * (z_op, x_op)[y]) / 2, (eye + (-1) ** c * charlie[z]) / 2
         )
+        for y, z, b, c in product(bits, repeat=4)
+    }
 
+    def table(rho_bc):
+        rho = qt.tensor(rho_bc, rho_t)
+        probs = np.empty((2,) * 8)
+        for x1, x2, a1, a2 in product(bits, repeat=4):
+            k1, k2 = ket[x1] * ket[a1].dag(), ket[x2] * ket[a2].dag()
+            switch = qt.tensor(eye, proj[0], k2 * k1) + qt.tensor(eye, proj[1], k1 * k2)
+            branch = (switch * rho * switch.dag()).ptrace([0, 1])
+            for (y, z, b, c), effect in effects.items():
+                probs[x1, x2, y, z, a1, a2, b, c] = qt.expect(effect, branch)
+        return probs
+
+    def terms(p):
+        first = sum(p[x1, :, 0, :, :, x1, 0, :].sum() for x1 in bits) / 8
+        second = sum(p[:, x2, 0, :, x2, :, 1, :].sum() for x2 in bits) / 8
+        win = (
+            sum(
+                p[0, 0, y, z, :, :, b, b ^ (y * z)].sum()
+                for y, z, b in product(bits, repeat=3)
+            )
+            / 4
+        )
+        return float(first), float(second), float(win)
+
+    # Born probabilities are affine in the input state, including after dephasing C.
+    mixed = table(qt.tensor(eye, eye) / 4)
+    coherent = table(bell)
+    classical = table(
+        sum(qt.tensor(eye, pc) * bell * qt.tensor(eye, pc) for pc in proj)
+    )
+
+    def at(v):
+        return v * coherent + (1 - v) * mixed, v * classical + (1 - v) * mixed
+
+    p, d = at(visibility)
+    norm_err = max(float(abs(q.sum(axis=(4, 5, 6, 7)) - 1).max()) for q in (p, d))
+    if norm_err >= 1e-12:
+        raise ArithmeticError(f"VBC probability normalization residual {norm_err}")
+    first, second, win = terms(p)
+    dco = terms(d)
+    total = first + second + win
+    sweep = []
+    for v in (0.50, 0.65, 0.75, 0.85, 0.92, 0.985, 1.0):
+        ico_terms, dco_terms = map(terms, at(v))
+        sweep.append(
+            dict(
+                visibility=v,
+                I_VBC_ICO=sum(ico_terms),
+                I_VBC_DCO_dephased=sum(dco_terms),
+                s_ico=8 * ico_terms[2] - 4,
+                s_dco=8 * dco_terms[2] - 4,
+                causal_bound=1.75,
+            )
+        )
     return {
-        "devices_used": ["PPKTP (Entangled)", "DM", "IF", "HWP", "QWP", "BD", "BS", "Mirror", "PBS", "SMF", "FC", "APD"],
-        "visibility": vis,
+        "devices_used": ["PPKTP", "BD", "HWP", "QWP", "PBS", "APD"],
+        "visibility": visibility,
+        "target_error": target_error,
+        "joint_probability_axes": ["x1", "x2", "y", "z", "a1", "a2", "b", "c"],
+        "joint_probabilities": p.tolist(),
         "metrics": {
-            "S_causal_ICO": round(s_ico, 5),
-            "S_causal_DCO_dephased": round(s_dco, 5),
-            "definite_causal_bound": 2.0,
-            "causal_inequality_violated": s_ico > 2.0,
-            "tsirelson_quantum_max": round(2.0 * math.sqrt(2.0), 5),
+            "vbc_term1_a1_to_a2": first,
+            "vbc_term2_a2_to_a1": second,
+            "vbc_term3_chsh_win": win,
+            "I_VBC_ICO": total,
+            "I_VBC_DCO_dephased": sum(dco),
+            "max_norm_err": norm_err,
+            "vbc_definite_causal_bound": 1.75,
+            "definite_causal_bound": 1.75,
+            "causal_inequality_violated": total > 1.75,
+            # Legacy CHSH diagnostics use only the third term.
+            "S_causal_ICO": 8 * win - 4,
+            "S_causal_DCO_dephased": 8 * dco[2] - 4,
+            "tsirelson_quantum_max": 2 * math.sqrt(2),
         },
-        "sweep": vis_sweep,
+        "sweep": sweep,
     }
 
 

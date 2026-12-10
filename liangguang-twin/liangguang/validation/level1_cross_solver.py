@@ -843,7 +843,7 @@ def _bench_1k_quantum_switch_and_contextuality(engine: QuantumOpticsEngine) -> d
         (bm["max_err_vs_qutip"] < 0.002)
         and (bm["E_ICO_minus_engine"] > 0.65)
         and (bm["ergotropy_ICO_minus"] > 0.30)
-        and (cb["S_causal_ICO"] > 2.75)
+        and cb["causal_inequality_violated"]
         and kn["monogamy_obeyed"]
         and (kn["kcbs_at_0deg"] > 3.94)
         and (kn["chsh_at_90deg"] > 2.80)
@@ -856,12 +856,12 @@ def _bench_1k_quantum_switch_and_contextuality(engine: QuantumOpticsEngine) -> d
         "metrics": {
             "E_ICO_engine_vs_qutip_err": bm["max_err_vs_qutip"],
             "ergotropy_ICO_minus": bm["ergotropy_ICO_minus"],
-            "S_causal_ICO": cb["S_causal_ICO"],
+            "I_VBC_ICO": cb["I_VBC_ICO"],
             "kcbs_max": kn["kcbs_at_0deg"],
             "chsh_max": kn["chsh_at_90deg"],
             "monogamy_max_sum": kn["max_observed_sum"],
         },
-        "threshold": "量子开关储能与 QuTiP 偏差 < 0.002，因果 Bell > 2.75，KCBS+CHSH ≤ 5.0 严格成立",
+        "threshold": "量子开关储能与 QuTiP 偏差 < 0.002，I_VBC > 1.75，KCBS+CHSH ≤ 5.0 严格成立",
     }
 
 

@@ -18,7 +18,6 @@ from typing import Any
 
 import numpy as np
 
-from liangguang.physics.paper_benches import build_bell_collective_bench
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.lab_engineering import (
@@ -47,6 +46,7 @@ def _eval_s3_1_zhou2025_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
         (-1.0, phi_g, 0.0),
         (phi_g, 0.0, -1.0),
     ]
+    ico_sample += [(-x, -y, -z) for x, y, z in ico_sample]
     probe_kets = []
     for x, y, z in ico_sample:
         r = math.sqrt(x * x + y * y + z * z)
@@ -85,6 +85,10 @@ def _eval_s3_1_zhou2025_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
 
     passed = (cal_gap < 0.006) and (cal_mean > 0.7932)  # Beats biseparable bound even under realistic lab noise!
     return {
+        "evidence_type": "published_experiment",
+        "evidence_label_zh": "公开论文实测对照",
+        "source_reference_detail": "Zhou 等 Fig. 4，12 个正二十面体输入态的平均估计保真度 0.7968(3)。",
+        "unit": "fidelity",
         "id": "S3-1-Zhou2025",
         "paper_id": "P21-Zhou2025-USTC-3Copy",
         "citation": "Zhou et al. (中科大), PRL 134, 210201 (2025)",
@@ -102,45 +106,80 @@ def _eval_s3_1_zhou2025_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
     }
 
 
-def _eval_s3_2_hou2018_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
-    """Hou et al. (USTC), Nature Communications 9, 1414 (2018): Published exp F = 0.9946 ± 0.0002."""
-    expected = {
-        "phi_plus": "apd_phi_plus",
-        "phi_minus": "apd_phi_minus",
-        "psi_plus": "apd_psi_plus",
-        "psi_minus": "apd_psi_minus",
+def _eval_s3_2_hou2018_sim2real() -> dict[str, Any]:
+    """Five-step polarization walk from Hou et al., Eq. (4), POVM fidelity Eq. (5)."""
+    root2, root3 = math.sqrt(2), math.sqrt(3)
+    swap = np.array([[0, 1], [1, 0]])
+    h = np.array([[1, root2], [root2, -1]]) / root3
+    g = np.array([[root3, 1], [1, -root3]]) / 2
+    coins = {
+        (-1, 1): h,
+        (-2, 2): swap,
+        (0, 2): g,
+        (2, 2): g,
+        (-1, 3): h,
+        (1, 3): np.array([[root2, 1], [1, -root2]]) / root3,
+        (0, 4): np.diag([1, -1]),
+        (-2, 4): swap,
+        (-1, 5): np.array([[1 - 1j, 1 + 1j], [-1 + 1j, 1 + 1j]]) / 2,
     }
-    benches = {st: build_bell_collective_bench(st) for st in expected}
+    profile = LAB_HARDWARE_PROFILES["ustc_collective"]
 
-    ideal_f = float(
-        np.mean(
-            [
-                next(a.exact_prob for a in engine.simulate(benches[st], seed=42, deterministic_counts=True).apds if a.detector_id == det)
-                / max(sum(a.exact_prob for a in engine.simulate(benches[st], seed=42, deterministic_counts=True).apds), 1e-12)
-                for st, det in expected.items()
-            ]
-        )
-    )
+    def effects(rng=None):
+        # Columns propagate four orthogonal incident path/polarization modes.
+        walk = {-1: np.eye(4)[:2], 1: np.eye(4)[2:]}
+        for step in range(1, 6):
+            shifted = {}
+            for pos, amplitude in walk.items():
+                coin = coins.get((pos, step), np.eye(2))
+                if rng is not None and (pos, step) in coins:
+                    angle = math.radians(
+                        rng.normal(0, profile.waveplate_angle_sigma_deg)
+                    )
+                    cs, sn = math.cos(angle), math.sin(angle)
+                    rot = np.array([[cs, -sn], [sn, cs]])
+                    coin = rot @ coin @ rot.T
+                out = coin @ amplitude
+                if rng is not None:
+                    phase = math.radians(rng.normal(0, profile.bd_phase_jitter_deg))
+                    out = np.diag([1, np.exp(1j * phase)]) @ out
+                for pol, shift in enumerate((1, -1)):
+                    shifted.setdefault(pos + shift, np.zeros((2, 4), complex))[pol] = (
+                        out[pol]
+                    )
+            walk = shifted
+        return {pos: amp.conj().T @ amp for pos, amp in walk.items()}
 
-    cal_runs = []
-    for trial in range(12):
-        f_list = []
-        for idx, (st, det) in enumerate(expected.items()):
-            nb = apply_lab_hardware_profile(benches[st], "ustc_collective", seed=500 + trial * 19 + idx)
-            sim = engine.simulate(nb, seed=42, deterministic_counts=True)
-            tot = sum(a.exact_prob for a in sim.apds)
-            f_list.append(next(a.exact_prob for a in sim.apds if a.detector_id == det) / max(tot, 1e-12))
-        cal_runs.append(float(np.mean(f_list)))
+    ideal = effects()
 
+    # Every occupied ideal output is rank one. The block-state root fidelity
+    # contribution therefore reduces to sqrt(trace(E_ideal E_noisy)) / 4.
+    def fidelity(actual):
+        return (
+            sum(
+                math.sqrt(max(0, np.trace(e @ actual[k]).real))
+                for k, e in ideal.items()
+            )
+            / 4
+        ) ** 2
+
+    ideal_f = fidelity(ideal)
+    cal_runs = [
+        fidelity(effects(np.random.default_rng(500 + 19 * i))) for i in range(12)
+    ]
     cal_mean = float(np.mean(cal_runs))
     cal_std = float(np.std(cal_runs))
     pub_val, pub_err = 0.9946, 0.0002
     cal_gap = abs(cal_mean - pub_val)
     return {
+        "evidence_type": "published_experiment",
+        "evidence_label_zh": "公开论文实测对照",
+        "source_reference_detail": "Hou 等 Results 的五结果测量层析及 Methods 式 (4)–(5)，整体 POVM 保真度 0.9946(2)。",
+        "unit": "fidelity",
         "id": "S3-2-Hou2018",
         "paper_id": "P09-Hou2018-USTC-Collective",
         "citation": "Hou et al. (中科大), Nat. Commun. 9, 1414 (2018)",
-        "observable": "确定性全 Bell 基联合测量保真度 F",
+        "observable": "五结果集体 SIC-POVM 的整体测量保真度 F",
         "hardware_profile": "ustc_collective",
         "published_exp": pub_val,
         "published_err": pub_err,
@@ -150,7 +189,7 @@ def _eval_s3_2_hou2018_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
         "ideal_gap_pct": round(abs(ideal_f - pub_val) * 100.0, 3),
         "calibrated_gap_pct": round(cal_gap * 100.0, 3),
         "passed": cal_gap < 0.012,
-        "note": f"硬件误差注入将理想 1.0000 降至 {cal_mean:.4f}±{cal_std:.4f}，精准贴近中科大实测 0.9946(2)（差 {cal_gap*100:.2f}%）",
+        "note": f"波片角度与 BD 相位容差模型给出 {cal_mean:.4f}±{cal_std:.4f}，对照论文实测 0.9946(2)（差 {cal_gap * 100:.2f}%）",
     }
 
 
@@ -219,20 +258,26 @@ def _eval_s3_3_xue2024_edge_burst_sim2real(engine: QuantumOpticsEngine) -> dict[
     pub_sim, pub_err = 0.990, 0.008
     gap = abs(mean_sim - pub_sim)
     return {
+        "evidence_type": "literature_envelope",
+        "evidence_label_zh": "文献误差包络参考",
+        "source_reference_detail": "Gao 等 PRL 132, 176601 附录 E 提供误差机制；0.990 ± 0.008 为平台选取的分布相似度参考包络。",
+        "unit": "similarity",
         "id": "S3-3-Xue2024-BD",
         "paper_id": "P20-Xiao2024-EdgeBurst",
         "citation": "Xiao & Xue (薛鹏组), PRL 133, 070801 & PRL 132, 176601 App. E (2024)",
         "observable": "多步非厄米 BD 分布相似度 S (Bhattacharyya)",
         "hardware_profile": "xue_csrc_bd",
-        "published_exp": pub_sim,
-        "published_err": pub_err,
+        "published_exp": None,
+        "published_err": None,
+        "envelope_center": pub_sim,
+        "envelope_half_width": pub_err,
         "ideal_twin": 1.0,
         "calibrated_twin_mean": round(mean_sim, 5),
         "calibrated_twin_std": round(std_sim, 5),
         "ideal_gap_pct": round(abs(1.0 - pub_sim) * 100.0, 3),
         "calibrated_gap_pct": round(gap * 100.0, 3),
         "passed": (mean_sim > 0.96) and (mean_tvd < 0.045),
-        "note": f"按薛鹏组 Appendix E 硬件误差包络仿真，4 步非厄米分布相似度 S={mean_sim:.4f}±{std_sim:.4f}（TVD={mean_tvd:.4f}），落入实测 0.98–0.995 区间",
+        "note": f"按薛鹏组 Appendix E 硬件误差包络仿真，4 步非厄米分布相似度 S={mean_sim:.4f}±{std_sim:.4f}（TVD={mean_tvd:.4f}），与选取的文献包络比较",
     }
 
 
@@ -250,9 +295,13 @@ def _eval_s3_4_fedrizzi2007_sim2real(engine: QuantumOpticsEngine) -> dict[str, A
 
     cal_mean = float(np.mean(t_runs))
     cal_std = float(np.std(t_runs))
-    pub_tangle, pub_err = 0.987, 0.005
+    pub_tangle, pub_err = 0.9875, 0.0003
     cal_gap = abs(cal_mean - pub_tangle)
     return {
+        "evidence_type": "published_experiment",
+        "evidence_label_zh": "公开论文实测对照",
+        "source_reference_detail": "Fedrizzi 等第 5 节及图 4，偶然符合扣除前的双光子层析 tangle。",
+        "unit": "tangle",
         "id": "S3-4-Fedrizzi2007",
         "paper_id": "P13-Fedrizzi2007-Bell",
         "citation": "Fedrizzi et al., Opt. Express 15, 15377 (2007)",
@@ -266,7 +315,7 @@ def _eval_s3_4_fedrizzi2007_sim2real(engine: QuantumOpticsEngine) -> dict[str, A
         "ideal_gap_pct": round(abs(t_id - pub_tangle) * 100.0, 3),
         "calibrated_gap_pct": round(cal_gap * 100.0, 3),
         "passed": cal_gap < 0.04,
-        "note": f"含双臂光纤/PBS/波片容差后 Tangle={cal_mean:.4f}±{cal_std:.4f}，与论文实测 0.987 相差 {cal_gap*100:.2f}%",
+        "note": f"含双臂光纤/PBS/波片容差后 Tangle={cal_mean:.4f}±{cal_std:.4f}，与论文实测 0.9875 相差 {cal_gap*100:.2f}%",
     }
 
 
@@ -356,16 +405,20 @@ def _eval_s3_5_system_id_sub03pct() -> dict[str, Any]:
     # Express observable as unseen hold-out accuracy (1 - TVD) so it aligns with fidelity-style table columns
     passed = (uncal_pct > 2.5) and (cal_pct < 0.30) and bool(bm["converged"])
     return {
+        "evidence_type": "synthetic_self_benchmark",
+        "evidence_label_zh": "合成噪声自测留出",
+        "source_reference_detail": "generate_blind_lab_benchmark(seed=2026)，同一引擎注入器件偏差并生成泊松计数，12 组训练与 3 组留出。",
+        "unit": "1 - TVD",
         "id": "S3-5-SystemID-Sub03Pct",
         "paper_id": "System-ID-27Param",
-        "citation": "盲测合作光学台 27 参数逐器件 System-ID 反演 (12 组标定 + 3 组未见留出)",
+        "citation": "合成噪声光学台 27 参数逐器件 System-ID 反演 (12 组标定 + 3 组未见留出)",
         "observable": "未见波片组态留出集预测准确度 (1 − TVD)",
         "hardware_profile": "per_component_system_id",
-        "published_exp": round(1.0 - floor_pct / 100.0, 5),
-        "published_err": round(floor_pct / 100.0, 5),
+        "published_exp": None,
+        "published_err": None,
         "ideal_twin": round(1.0 - uncal_pct / 100.0, 5),
         "calibrated_twin_mean": round(1.0 - cal_pct / 100.0, 5),
-        "calibrated_twin_std": round(floor_pct / 100.0, 5),
+        "calibrated_twin_std": round(float(np.std([row["tvd"] for row in hold["per_setting"]])), 5),
         "ideal_gap_pct": round(uncal_pct, 3),
         "calibrated_gap_pct": round(cal_pct, 3),
         "passed": passed,
@@ -383,13 +436,13 @@ def run_level3_sim2real_validation() -> dict[str, Any]:
 
     checks = [
         _eval_s3_1_zhou2025_sim2real(engine),
-        _eval_s3_2_hou2018_sim2real(engine),
+        _eval_s3_2_hou2018_sim2real(),
         _eval_s3_3_xue2024_edge_burst_sim2real(engine),
         _eval_s3_4_fedrizzi2007_sim2real(engine),
         _eval_s3_5_system_id_sub03pct(),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
-    mean_gap_pct = float(np.mean([c["calibrated_gap_pct"] for c in checks]))
+    mean_gap_pct = float(np.mean([c["calibrated_gap_pct"] for c in checks if c["evidence_type"] == "published_experiment"]))
 
     # Quick self-test of collaborator lab System-ID calibrator on 3-step QW
     demo_qw = preset_quantum_walk_3step()
@@ -401,11 +454,14 @@ def run_level3_sim2real_validation() -> dict[str, Any]:
 
     return {
         "level": "Level 3",
-        "title": "公开顶刊实验数据 Sim-to-Real 对拍与亚 0.3% 逐器件 System-ID 标定",
+        "title": "公开实验对照、文献包络与合成 System-ID 留出",
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "passed_count": passed_count,
         "total_count": len(checks),
         "all_passed": passed_count == len(checks),
+        "published_exp_mean_gap_pct": round(mean_gap_pct, 3),
+        "synthetic_system_id_holdout_tvd_pct": next(c["calibrated_gap_pct"] for c in checks
+                                                  if c["evidence_type"] == "synthetic_self_benchmark"),
         "mean_sim2real_gap_pct": round(mean_gap_pct, 3),
         "profiles_available": list(LAB_HARDWARE_PROFILES.keys()),
         "checks": checks,

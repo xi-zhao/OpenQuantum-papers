@@ -496,7 +496,9 @@ def diagnose_bench_manufacturability(
 
     # Recommend optimal Thorlabs lens if a LENS is present and SMF coupling is suboptimal
     lens_advice: str | None = None
-    best_smf_eff = max((float(c.get("total_coupling_efficiency", 0.0)) for c in gauss.get("couplings", [])), default=None)
+    best_smf_eff = max((float(c["eta_total"]) for c in gauss.get("couplings", [])), default=None)
+    if not any(c.type in (ComponentType.FC, ComponentType.SMF) for c in bench.components):
+        best_smf_eff = None
     lenses = [c for c in bench.components if c.type == ComponentType.LENS]
     if lenses and best_smf_eff is not None and best_smf_eff < 0.50:
         src = next((c for c in bench.components if c.type == ComponentType.PPKTP), None)

@@ -5,17 +5,13 @@ import type { BenchmarkReport, DesignKey, TaskSpec } from '../types';
 
 const SDK_SNIPPETS: Record<string, string> = {
   gym: `from liangguang.env import GymnasiumOpticalEnv
+from liangguang.tasks.custom import CustomDesignSpec
 
-env = GymnasiumOpticalEnv(task_id="l3_single_qubit_qst")
-obs_json, info = env.reset(seed=42)
-
-# Structured tool-use action (compatible with GRPO / PPO / RLOO trainers)
-obs_json, reward, terminated, truncated, info = env.step({
-    "action_type": "measure_counts",
-    "params": {"integration_time_s": 0.4},
-    "thought": "Measure H/V projection counts under finite photon budget."
-})
-traj = env.get_trajectory()`,
+spec = CustomDesignSpec(family="target_state", bloch=[0.0, 1.0, 0.0])
+env = GymnasiumOpticalEnv(obs_mode="numeric_graph")
+obs, info = env.reset(seed=0, options={"custom_spec": spec})
+print(info["task_id"], obs["action_mask"])
+env.close()`,
 
   mcp: `{
   "mcpServers": {
@@ -24,12 +20,7 @@ traj = env.get_trajectory()`,
       "args": []
     }
   }
-}
-
-# Exposed MCP Tools:
-# list_tasks, list_equipment, reset_episode, get_observation,
-# place_component, set_component_param, move_component, remove_component,
-# measure_apd, scan_waveplate, measure_chsh, submit_solution`,
+}`,
 
   docker: `# Build deterministic container (Headless RLVR Engine + Web GUI + MCP)
 docker compose up --build -d
@@ -232,6 +223,7 @@ export function BenchmarksView({ tasks, onLoad }: { tasks: TaskSpec[]; onLoad: (
               {copied ? '已复制' : '复制代码'}
             </button>
           </div>
+          {sdkTab === 'mcp' && <p>30 余项工具覆盖器件目录、实验台搭建、计数采集、任务验收与轨迹导出。</p>}
           <pre className="code-block" style={{ margin: 0 }}>{SDK_SNIPPETS[sdkTab]}</pre>
         </div>
       </div>

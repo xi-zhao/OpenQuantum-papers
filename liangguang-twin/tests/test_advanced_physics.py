@@ -154,7 +154,8 @@ def test_sub_03pct_system_id_and_advanced_api_endpoints(tmp_path: Path):
 
     # CSV parser round-trip
     rows = parse_lab_csv_to_settings(bm["sample_csv"], ["apd_0", "apd_1", "apd_2", "apd_3"])
-    assert len(rows) == 12
+    assert sum(row["split"] == "train" for row in rows) == 12
+    assert sum(row["split"] == "holdout" for row in rows) == 3
 
     # FastAPI endpoints end-to-end
     client = TestClient(create_app(trajectory_dir=tmp_path / "trajs"))

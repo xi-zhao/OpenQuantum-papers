@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
 import type { APDReadout, BeamSegment, EpisodeTrajectory, TrajectorySummary } from '../types';
 import { OpticalBenchCanvas } from './OpticalBenchCanvas';
@@ -33,57 +33,104 @@ export function TrajectoriesView({ onOpenTrajectoryOnBench }: TrajectoriesViewPr
   } | null>(null);
   const [loading, setLoading] = useState(false);
 
-  const loadList = async () => {
+  type RequestFailure = { message: string; retry: () => void };
+  const [failure, setFailure] = useState<RequestFailure | null>(null);
+  const [exportFailure, setExportFailure] = useState<RequestFailure | null>(null);
+  const listSeq = useRef(0), detailSeq = useRef(0), frameSeq = useRef(0), exportSeq = useRef(0);
+  const selectedId = useRef('');
+  function failed(e: unknown, retry: () => void) {
+    setFailure({ message: e instanceof Error ? e.message : '读取轨迹失败', retry });
+  }
+
+  async function loadList() {
+    const seq = ++listSeq.current;
     setLoading(true);
+    setFailure(null);
     try {
       const res = await api.listTrajectories({
-        tier: tierFilter || undefined,
-        actor_type: actorFilter || undefined,
-        passed: passFilter || undefined,
+        tier: tierFilter || undefined, actor_type: actorFilter || undefined, passed: passFilter || undefined,
       });
+      if (seq !== listSeq.current) return;
       setItems(res.items);
       setStats(res.stats);
-      if (res.items.length > 0 && !selectedEp) {
-        void loadDetail(res.items[0].episode_id);
+      if (!res.items.some(item => item.episode_id === selectedId.current)) {
+        void loadDetail(res.items[0]?.episode_id || '');
       }
+    } catch (e) {
+      if (seq === listSeq.current) failed(e, loadList);
     } finally {
-      setLoading(false);
+      if (seq === listSeq.current) setLoading(false);
     }
-  };
+  }
 
-  const loadDetail = async (epId: string) => {
-    const detail = await api.getTrajectory(epId);
-    setSelectedEp(detail);
-    const lastStep = Math.max(0, detail.steps.length - 1);
-    setReplayIdx(lastStep);
-    if (detail.steps.length > 0) {
-      const sim = await api.simulateTrajectoryStep(epId, lastStep);
+  async function loadFrame(epId: string, idx: number) {
+    const seq = ++frameSeq.current;
+    setReplayIdx(idx);
+    setReplayBeams([]);
+    setReplayApds([]);
+    setFailure(null);
+    try {
+      const sim = await api.simulateTrajectoryStep(epId, idx);
+      if (seq !== frameSeq.current) return;
       setReplayBeams(sim.simulation.beams);
       setReplayApds(sim.simulation.apds);
-    } else {
-      setReplayBeams([]);
-      setReplayApds([]);
+    } catch (e) {
+      if (seq === frameSeq.current) failed(e, () => void loadFrame(epId, idx));
     }
-  };
+  }
 
-  const handleScrub = async (idx: number) => {
-    if (!selectedEp || !selectedEp.steps.length) return;
-    const clamped = Math.max(0, Math.min(selectedEp.steps.length - 1, idx));
-    setReplayIdx(clamped);
-    const sim = await api.simulateTrajectoryStep(selectedEp.episode_id, clamped);
-    setReplayBeams(sim.simulation.beams);
-    setReplayApds(sim.simulation.apds);
-  };
+  async function loadDetail(epId: string) {
+    const seq = ++detailSeq.current;
+    ++frameSeq.current;
+    selectedId.current = epId;
+    setSelectedEp(null);
+    setReplayBeams([]);
+    setReplayApds([]);
+    setFailure(null);
+    if (!epId) return;
+    try {
+      const detail = await api.getTrajectory(epId);
+      if (seq !== detailSeq.current) return;
+      setSelectedEp(detail);
+      if (detail.steps.length) void loadFrame(epId, detail.steps.length - 1);
+    } catch (e) {
+      if (seq === detailSeq.current) failed(e, () => void loadDetail(epId));
+    }
+  }
 
-  const loadExportPreview = async (fmt: 'sft' | 'dpo' | 'grpo' | 'raw') => {
+  function handleScrub(idx: number) {
+    if (selectedEp?.steps.length) {
+      void loadFrame(selectedEp.episode_id, Math.max(0, Math.min(selectedEp.steps.length - 1, idx)));
+    }
+  }
+
+  async function deleteEpisode(epId: string) {
+    try {
+      await api.deleteTrajectory(epId);
+      if (selectedId.current === epId) void loadDetail('');
+      await loadList();
+    } catch (e) {
+      failed(e, () => void deleteEpisode(epId));
+    }
+  }
+
+  async function loadExportPreview(fmt: typeof exportFmt) {
+    const seq = ++exportSeq.current;
+    setExportFailure(null);
     setExportFmt(fmt);
-    const res = await api.previewDatasetExport(fmt);
-    setExportPreview({
-      records: res.meta.records,
-      byte_size: res.byte_size,
-      preview_lines: res.preview_lines,
-    });
-  };
+    setExportPreview(null);
+    try {
+      const res = await api.previewDatasetExport(fmt);
+      if (seq === exportSeq.current) setExportPreview({
+        records: res.meta.records, byte_size: res.byte_size, preview_lines: res.preview_lines,
+      });
+    } catch (e) {
+      if (seq === exportSeq.current) setExportFailure({
+        message: e instanceof Error ? e.message : '读取导出预览失败',
+        retry: () => void loadExportPreview(fmt),
+      });
+    }
+  }
 
   useEffect(() => {
     void loadList();
@@ -111,6 +158,9 @@ export function TrajectoriesView({ onOpenTrajectoryOnBench }: TrajectoriesViewPr
           </button>
         </div>
 
+        {failure && <div role="alert" className="warning-strip">
+          {failure.message} <button className="btn btn-sm" onClick={() => { setFailure(null); failure.retry(); }}>重试</button>
+        </div>}
         {/* Summary KPI Strip */}
         <div className="kpi-strip">
           <div className="kpi-cell">
@@ -183,6 +233,9 @@ export function TrajectoriesView({ onOpenTrajectoryOnBench }: TrajectoriesViewPr
               </a>
             </div>
           </div>
+          {exportFailure && <div role="alert" className="warning-strip">
+            {exportFailure.message} <button className="btn btn-sm" onClick={exportFailure.retry}>重试导出预览</button>
+          </div>}
           <div className="code-block" style={{ maxHeight: 130 }}>
             {exportPreview?.preview_lines.length
               ? exportPreview.preview_lines.map((l) => (l.length > 260 ? `${l.slice(0, 260)}…` : l)).join('\n')
@@ -200,6 +253,7 @@ export function TrajectoriesView({ onOpenTrajectoryOnBench }: TrajectoriesViewPr
                 <option value="L2">L2 逆向设计</option>
                 <option value="L3">L3 主动测量</option>
                 <option value="L4">L4 端到端</option>
+                <option value="L5">L5 前沿从零搭建</option>
                 <option value="SANDBOX">自由实验台</option>
               </select>
               <select className="select" style={{ flex: 1 }} value={actorFilter} onChange={(e) => setActorFilter(e.target.value)}>
@@ -283,11 +337,7 @@ export function TrajectoriesView({ onOpenTrajectoryOnBench }: TrajectoriesViewPr
                     )}
                     <button
                       className="btn btn-danger btn-sm"
-                      onClick={async () => {
-                        await api.deleteTrajectory(selectedEp.episode_id);
-                        setSelectedEp(null);
-                        await loadList();
-                      }}
+                      onClick={() => void deleteEpisode(selectedEp.episode_id)}
                     >
                       删除轨迹
                     </button>

@@ -4,6 +4,8 @@ import type {
   BenchmarkReport,
   BosonSamplingResult,
   CausalBellResult,
+  CustomDesignSpec,
+  DesignFamily,
   ComponentMeta,
   ContextualityTradeoffResult,
   EpisodeTrajectory,
@@ -36,7 +38,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     let msg = `HTTP ${res.status}`;
     try {
       const parsed = JSON.parse(text);
-      msg = parsed.detail || parsed.message || msg;
+      msg = Array.isArray(parsed.detail)
+        ? parsed.detail.map((issue: { loc: (string | number)[]; msg: string }) =>
+            issue.loc.join('.') + ': ' + issue.msg).join(' · ')
+        : parsed.detail?.message || parsed.detail || parsed.message || msg;
     } catch {
       if (text) msg = text.slice(0, 200);
     }
@@ -63,7 +68,12 @@ export const api = {
   getTasks: (seed = 42, tier?: string) =>
     request<TaskSpec[]>(`/api/tasks?seed=${seed}${tier ? `&tier=${tier}` : ''}`),
 
+  sampleCustomTask: (family: DesignFamily, seed: number, holdout_topology: boolean) =>
+    request<CustomDesignSpec>('/api/custom-tasks/sample', {
+      method: 'POST', body: JSON.stringify({ family, seed, holdout_topology }),
+    }),
   createSession: (payload: {
+    custom_spec?: CustomDesignSpec;
     task_id?: string | null;
     preset_id?: string | null;
     seed?: number;

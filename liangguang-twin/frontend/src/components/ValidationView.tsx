@@ -322,7 +322,8 @@ function DualLineChart({ paper }: { paper: ValidationPaperCheck }) {
   const ph = H - padT - padB;
   if (!data.length) return null;
 
-  const allVals = data.flatMap((d) => [d.a_eng, d.a_qt, d.b_eng]);
+  const allVals = data.flatMap(d => [d.a_eng, d.b_eng, d.a_qt ?? d.a_eng]);
+  if (paper.reference_bound !== undefined) allVals.push(paper.reference_bound);
   const rawMin = Math.min(...allVals);
   const rawMax = Math.max(...allVals);
   const yMin = rawMin < 0 ? Math.floor(rawMin * 2) / 2 - 0.1 : 0;
@@ -350,11 +351,12 @@ function DualLineChart({ paper }: { paper: ValidationPaperCheck }) {
       {yMin < 0 && yMax > 0 && (
         <line x1={padL} y1={toY(0)} x2={W - padR} y2={toY(0)} stroke="rgba(251,113,133,0.55)" strokeWidth={1.1} strokeDasharray="3 3" />
       )}
+      {paper.reference_bound !== undefined && <line x1={padL} x2={W-padR} y1={toY(paper.reference_bound)} y2={toY(paper.reference_bound)} stroke="#fbbf24" />}
       <path d={lineB} fill="none" stroke="#94a3b8" strokeWidth={1.6} strokeDasharray="4 3" />
       <path d={lineA} fill="none" stroke="#38bdf8" strokeWidth={2.1} />
       {data.map((d) => (
         <g key={d.x}>
-          <circle cx={toX(d.x)} cy={toY(d.a_qt)} r={3.6} fill="#0a0d13" stroke="#fbbf24" strokeWidth={1.6} />
+          {d.a_qt !== undefined && <circle cx={toX(d.x)} cy={toY(d.a_qt)} r={3.6} fill="#0a0d13" stroke="#fbbf24" strokeWidth={1.6} />}
           <text x={toX(d.x)} y={H - 8} textAnchor="middle" fill="#94a3b8" fontSize={8.8} fontFamily="var(--font-mono)">
             {d.x}
           </text>
@@ -491,7 +493,7 @@ function PaperChartAndLegend({ paper }: { paper: ValidationPaperCheck }) {
         <DualLineChart paper={paper} />
         <div style={{ display: 'flex', gap: 12, fontSize: 11, color: 'var(--text-secondary)', flexWrap: 'wrap' }}>
           <span style={{ color: '#38bdf8' }}>蓝线：{paper.curve_a_label || '主相 (Engine)'}</span>
-          <span style={{ color: '#fbbf24' }}>黄圈：QuTiP 独立精确解</span>
+          <span style={{ color: '#fbbf24' }}>{paper.reference_bound !== undefined ? `黄线：确定因果序上界 ${paper.reference_bound}` : '黄圈：QuTiP 独立精确解'}</span>
           <span style={{ color: '#94a3b8' }}>虚线：{paper.curve_b_label || '对照相'}</span>
         </div>
       </>
@@ -506,6 +508,7 @@ interface ValidationViewProps {
 }
 
 export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: ValidationViewProps) {
+  const [emptyMessage, setEmptyMessage] = useState('');
   const [report, setReport] = useState<ValidationReport | null>(null);
   const [running, setRunning] = useState(false);
   const [err, setErr] = useState('');
@@ -515,7 +518,10 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
     setRunning(true);
     void api
       .getValidationLatest()
-      .then((rep) => setReport('available' in rep ? null : rep))
+       .then(rep => {
+        if ('available' in rep) { setEmptyMessage(rep.message); setReport(null); }
+        else setReport(rep);
+      })
       .catch((e) => setErr(e instanceof Error ? e.message : '加载验证报告失败'))
       .finally(() => setRunning(false));
   }, []);
@@ -545,9 +551,9 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
       <div className="page-container">
         <div className="page-header">
           <div>
-            <h1 className="page-title">物理正确性交叉验证 · 36 篇顶刊实装复现 (薛鹏组近十年 23 篇全覆盖)</h1>
+            <h1 className="page-title">物理正确性交叉验证</h1>
             <p className="page-desc">
-              Level 1 采用 QuTiP 5.x、Perceval SLOS、LightPipes 与 Scipy 对拍（11 项）；Level 2 覆盖 1987–2026 共 36 篇顶刊，其中严格基于实验室 13 器件实现薛鹏组 2015–2026 连续十二年 23 篇全覆盖；Level 3 纳入公开实测误差棒与 27 参数 lmfit 亚 0.3% 标定。
+              独立求解器对拍、论文物理量复现及按来源区分的实验对照。
             </p>
           </div>
           <div className="toolbar-group">
@@ -565,7 +571,7 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
           </div>
         </div>
 
-        {!report && !running && !err && <p role="status">尚无物理验证缓存报告，请点击运行验证。</p>}
+        {!report && !running && !err && <p role="status">{emptyMessage || '尚无物理验证缓存报告，请点击运行验证。'}</p>}
         {err && <div className="warning-strip">{err}</div>}
 
         {report && (
@@ -592,16 +598,16 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
                   {report.summary.level2_passed} / {report.summary.level2_total}
                 </div>
                 <div className="kpi-sub">
-                  近五年 2022–2026: {report.level2.recent_passed ?? 0}/{report.level2.recent_count ?? 0} · 薛鹏组 23 · 中科大 3 · 多光子/OAM 4
+                  近五年 2022–2026: {report.level2.recent_passed ?? 0}/{report.level2.recent_count ?? 0}
                 </div>
               </div>
               <div className="kpi-cell">
-                <div className="kpi-label">Level 3 · 公开数据 Sim-to-Real</div>
+                <div className="kpi-label">Level 3 · 公开实测均值残差</div>
                 <div className="kpi-value mono" style={{ color: report.level3?.all_passed ? 'var(--status-pass)' : 'var(--text-primary)' }}>
-                  {report.level3 ? `均差 ${report.level3.mean_sim2real_gap_pct.toFixed(2)}%` : '0 违规'}
+                  {report.level3 ? `${report.level3.published_exp_mean_gap_pct.toFixed(2)}%` : '—'}
                 </div>
                 <div className="kpi-sub">
-                  {report.level3 ? `${report.level3.passed_count}/${report.level3.total_count} 公开实测对拍 + System-ID 标定就绪` : 'CPTP 守恒'}
+                  {report.level3 ? `${report.level3.passed_count}/${report.level3.total_count} 项通过` : '暂无结果'}
                 </div>
               </div>
             </div>
@@ -635,7 +641,7 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
                         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                           {Object.entries(c.metrics).map(([k, v]) => (
                             <span key={k} className="pill mono" style={{ fontSize: 10.5 }}>
-                              {k}={v}
+                              {k}={typeof v === 'number' ? Number(v.toPrecision(6)) : String(v)}
                             </span>
                           ))}
                         </div>
@@ -658,22 +664,25 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
                   <div>
                     <strong style={{ fontSize: 13.5 }}>{report.level3.title}</strong>
                     <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 2 }}>
-                      注：基于公开论文正文与附录公布的真实硬件误差包络（如薛鹏组 PRL 2024 App. E η_BD=0.9995）；后续接入合作实验室原始计数可通过 POST /api/validation/calibrate 自动标定。
+                      平均残差以三个公开实测观测量的绝对差计算，单位为百分点。
                     </div>
                   </div>
                   <span className="pill pill-pass mono">
-                    平均残差 {report.level3.mean_sim2real_gap_pct.toFixed(2)}%
+                    公开实测均值残差 {report.level3.published_exp_mean_gap_pct.toFixed(3)} 个百分点
+                  </span>
+                  <span className="pill mono">
+                    合成 27 参自测留出 TVD {report.level3.synthetic_system_id_holdout_tvd_pct.toFixed(3)}%
                   </span>
                 </div>
                 <table className="data-table">
                   <thead>
                     <tr>
                       <th style={{ width: 120 }}>编号</th>
-                      <th>论文与观测量</th>
-                      <th style={{ width: 128 }}>公开实测 (±σ)</th>
-                      <th style={{ width: 92 }}>理想孪生</th>
-                      <th style={{ width: 140 }}>硬件容差孪生</th>
-                      <th style={{ width: 90 }}>实测残差</th>
+                      <th>证据来源与观测量</th>
+                      <th className="num-col" style={{ width: 128 }}>参考值</th>
+                      <th className="num-col" style={{ width: 92 }}>理想孪生</th>
+                      <th className="num-col" style={{ width: 140 }}>硬件容差孪生</th>
+                      <th className="num-col" style={{ width: 90 }}>差值 / TVD</th>
                       <th style={{ width: 68 }}>结论</th>
                     </tr>
                   </thead>
@@ -682,16 +691,16 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
                       <tr key={s.id}>
                         <td className="mono" style={{ color: '#7dd3fc' }}>{s.id}</td>
                         <td>
-                          <div style={{ fontWeight: 600, fontSize: 12.5 }}>{s.observable}</div>
-                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{s.citation}</div>
+                          <div style={{ fontWeight: 600, fontSize: 12.5 }}>{s.evidence_label_zh} · {s.observable} ({s.unit})</div>
+                          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{s.citation} · {s.source_reference_detail}</div>
                           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{s.note}</div>
                         </td>
-                        <td className="mono">{s.published_exp} ± {s.published_err}</td>
-                        <td className="mono" style={{ color: 'var(--text-secondary)' }}>{s.ideal_twin}</td>
-                        <td className="mono" style={{ color: '#38bdf8' }}>
+                        <td className="mono num-col">{s.evidence_type === 'literature_envelope' ? `${s.envelope_center} ± ${s.envelope_half_width}` : s.published_exp === null ? '—' : `${s.published_exp} ± ${s.published_err}`}</td>
+                        <td className="mono num-col" style={{ color: 'var(--text-secondary)' }}>{s.ideal_twin}</td>
+                        <td className="mono num-col" style={{ color: '#38bdf8' }}>
                           {s.calibrated_twin_mean.toFixed(4)} ± {s.calibrated_twin_std.toFixed(4)}
                         </td>
-                        <td className="mono" style={{ color: '#34d399', fontWeight: 600 }}>
+                        <td className="mono num-col" style={{ color: '#34d399', fontWeight: 600 }}>
                           {s.calibrated_gap_pct.toFixed(2)}%
                         </td>
                         <td>
@@ -711,7 +720,7 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
               <div>
                 <strong style={{ fontSize: 14 }}>{report.level2.title}</strong>
                 <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                  按年份由新到旧排列：前 7 篇为 2022–2026 前沿顶刊（含 2026 PRL、2025 PRL、2024 PRL/Nat. Commun.），全部 22 篇均在 13 器件实验台实装并与 QuTiP {report.level1.qutip_version} 对拍
+                  共 {report.level2.total_count} 篇，其中 2022–2026 年 {report.level2.recent_count} 篇。
                 </div>
               </div>
               <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
@@ -810,15 +819,16 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
                     </div>
 
                     <PaperChartAndLegend paper={paper} />
+                    {paper.method_note && <p>{paper.method_note}</p>}
 
                     <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                      实装器件：<span className="mono">{paper.devices_used.join(' · ')}</span>
+                      模板器件：<span className="mono">{paper.devices_used.join(' · ')}</span>
                     </div>
 
                     <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
                       {Object.entries(paper.metrics).map(([k, v]) => (
                         <span key={k} className="pill mono" style={{ fontSize: 10.5 }}>
-                          {k}={v}
+                          {k}={typeof v === 'number' ? Number(v.toPrecision(6)) : String(v)}
                         </span>
                       ))}
                     </div>

@@ -22,7 +22,7 @@ from liangguang.trajectories.exporter import (
     export_sft_jsonl,
 )
 from liangguang.trajectories.store import TrajectoryStore, append_history
-from liangguang.validation.runner import run_full_validation
+from liangguang.validation.runner import reference_value, run_full_validation
 
 app = typer.Typer(name="liangguang", help="量光孪生 (LiangGuang Twin) — Quantum Optics Digital Twin & RLVR CLI")
 console = Console()
@@ -215,18 +215,18 @@ def validate(
     console.print(t2)
 
     if l3:
-        t3 = Table(title=f"Level 3 · Public Sim-to-Real Benchmarks ({l3['passed_count']}/{l3['total_count']} · Mean Gap {l3['mean_sim2real_gap_pct']}%)")
+        t3 = Table(title=f"Level 3 · Simulation Benchmarks ({l3['passed_count']}/{l3['total_count']} · 公开实测均值残差 {l3['published_exp_mean_gap_pct']}% · 合成留出 TVD {l3['synthetic_system_id_holdout_tvd_pct']}%)")
         t3.add_column("ID", style="cyan")
         t3.add_column("Observable")
-        t3.add_column("Published Exp")
+        t3.add_column("Reference")
         t3.add_column("Calibrated Twin")
         t3.add_column("Gap %", justify="right")
         t3.add_column("Result", justify="center")
         for s in l3["checks"]:
             t3.add_row(
                 s["id"],
-                s["observable"],
-                f"{s['published_exp']} ± {s['published_err']}",
+                s["evidence_label_zh"] + " · " + s["observable"],
+                reference_value(s),
                 f"{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}",
                 f"{s['calibrated_gap_pct']}%",
                 "[green]PASS[/green]" if s["passed"] else "[red]FAIL[/red]",
@@ -358,29 +358,36 @@ def calibrate(
     preset: str = typer.Option("quantum_walk_3step", help="Base preset ID for CSV calibration"),
     seed: int = typer.Option(2026, help="Random seed for blind benchmark demo"),
 ) -> None:
-    """Run per-component System-ID inverse calibration (sub-0.3% unseen hold-out TVD)."""
+    """Fit a laboratory CSV or run the synthetic System-ID holdout benchmark."""
     from liangguang.core.types import ComponentType
     from liangguang.physics.presets import build_preset
     from liangguang.physics.system_id import (
         generate_blind_lab_benchmark,
         parse_lab_csv_to_settings,
+        split_lab_settings,
         run_per_component_system_id,
     )
 
     if csv_file is not None:
-        bench = build_preset(preset)
-        det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
-        rows = parse_lab_csv_to_settings(csv_file.read_text(encoding="utf-8"), det_ids)
-        hold = rows[-2:] if len(rows) >= 8 else None
-        cal = rows[:-2] if hold else rows
-        res = run_per_component_system_id(bench, calibration_settings=cal, holdout_settings=hold)
+        try:
+            bench = build_preset(preset)
+            det_ids = [c.id for c in bench.components if c.type == ComponentType.APD]
+            rows = parse_lab_csv_to_settings(csv_file.read_text(encoding="utf-8"), det_ids, valid_component_ids={c.id for c in bench.components})
+            cal, hold = split_lab_settings(rows)
+            res = run_per_component_system_id(bench, calibration_settings=cal, holdout_settings=hold, reg_weight=0.35)
+        except (ValueError, KeyError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
     else:
         res = generate_blind_lab_benchmark(seed=seed)
 
+    if not res["converged"]:
+        typer.echo("System-ID converged=false: fit did not converge", err=True)
+        raise typer.Exit(1)
+    typer.echo(f"converged=true train={res['num_calibration_settings']} holdout={res['num_holdout_settings']}")
     tr = res["train"]
     ho = res.get("holdout")
     console.print(
-        f"[bold green]System-ID {'Converged' if res.get('converged', True) else 'Did not converge'} ({res['num_fitted_params']} params in {res['elapsed_s']}s)[/bold green]\n"
+        f"[bold green]System-ID {'Converged' if res['converged'] else 'Did not converge'} ({res['num_fitted_params']} params in {res['elapsed_s']}s)[/bold green]\n"
         f"  Train TVD:   {tr['uncalibrated_tvd_pct']:.3f}% -> [bold cyan]{tr['calibrated_tvd_pct']:.3f}%[/bold cyan] "
         f"(Poisson floor {tr['poisson_floor_tvd_pct']:.3f}%)"
     )

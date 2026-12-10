@@ -427,7 +427,7 @@ function SystemIdTvdChart({ data }: { data: SystemIdResult }) {
   return (
     <svg width="100%" viewBox={`0 0 ${W} ${H}`} style={{ display: 'block', background: '#0a0d13', borderRadius: 6, border: '1px solid #20293a' }}>
       <text x={padL} y={16} fill="#34d399" fontSize={9} fontFamily="var(--font-mono)">
-        ── 0.30% 目标线
+        ── 合成自测阈值 0.30%
       </text>
       <text x={padL + 118} y={16} fill="#fbbf24" fontSize={9} fontFamily="var(--font-mono)">
         ┄┄ 泊松散粒噪声底 {floor.toFixed(3)}%
@@ -474,6 +474,8 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
   const [fcOffsetUm, setFcOffsetUm] = useState<number>(0.6);
   const [couplerFmm, setCouplerFmm] = useState<number>(11.0);
   const [gResult, setGResult] = useState<Gaussian3DResult | null>(null);
+  const [gError, setGError] = useState('');
+  const [bsError, setBsError] = useState('');
   const [gLoading, setGLoading] = useState<boolean>(false);
 
   // Sub-tab 2: HOM & Boson Sampling (Perceval SLOS C++)
@@ -527,6 +529,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
   useEffect(() => {
     if (subTab !== 'gaussian') return;
     let alive = true;
+    setGError('');
     setGLoading(true);
     const call =
       gSource === '__session__' && sessionId
@@ -551,6 +554,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
       .then((res) => {
         if (alive) setGResult(res);
       })
+      .catch(e => { if (alive) { setGResult(null); setGError(String(e)); } })
       .finally(() => {
         if (alive) setGLoading(false);
       });
@@ -583,6 +587,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
   useEffect(() => {
     if (subTab !== 'hom_boson') return;
     let alive = true;
+    setBsError('');
     api
       .runBosonSampling({
         network: bsNetwork,
@@ -592,7 +597,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
       })
       .then((res) => {
         if (alive) setBsResult(res);
-      });
+      }).catch(e => { if (alive) { setBsResult(null); setBsError(String(e)); } });
     return () => {
       alive = false;
     };
@@ -670,7 +675,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
 
   const handleRunCsvCalibration = async () => {
     if (!csvText.trim()) {
-      setCalErr('请先点击“运行盲测实验台标定演示”载入示例 CSV，或粘贴您的实验台计数 CSV。');
+      setCalErr('请先点击“运行合成噪声演示样例”载入示例 CSV，或粘贴您的实验台计数 CSV。');
       return;
     }
     setCalLoading(true);
@@ -694,7 +699,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
       <div className="page-container">
         <div className="page-header">
           <div>
-            <h1 className="page-title">前沿光学仿真与亚 0.3% 实验台标定</h1>
+            <h1 className="page-title">前沿光学仿真与实验台标定</h1>
             <p className="page-desc">
               完整覆盖 3D 像散高斯光束与 5 μm 单模光纤耦合、时间域 HOM / 3–4 光子玻色采样、高维 OAM 轨道角动量，以及 27 参数逐器件 System-ID 反演标定。
             </p>
@@ -713,7 +718,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
               光子量子开关 (ICO)
             </button>
             <button className={subTab === 'system_id' ? 'active' : ''} onClick={() => setSubTab('system_id')}>
-              亚 0.3% System-ID 标定
+              System-ID 标定
             </button>
           </div>
         </div>
@@ -785,6 +790,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
             </div>
           </div>
 
+          {(gError || gResult?.error) && <p role="alert" className="warning-strip">高斯光束计算失败 · {gError || gResult?.error}</p>}
           {gResult && !gResult.error && (
             <>
               <div className="kpi-strip" style={{ gridTemplateColumns: 'repeat(5, minmax(0, 1fr))', marginBottom: 0 }}>
@@ -1026,6 +1032,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
                 </label>
               </div>
             </div>
+            {bsError && <p role="alert" className="warning-strip">玻色采样失败 · {bsError}</p>}
             {bsResult && (
               <>
                 <BosonSamplingChart data={bsResult} />
@@ -1234,7 +1241,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
               </div>
               <div>
                 <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11.5, marginBottom: 4 }}>
-                  <span style={{ color: 'var(--text-secondary)' }}>混合比特-三能级纠缠角 θ (KCBS ↔ CHSH)</span>
+                  <span style={{ color: 'var(--text-secondary)' }}>混合比特-三能级纠缠角 θ (KCBS 与 CHSH)</span>
                   <span className="mono">{ctxTheta}°</span>
                 </div>
                 <input type="range" className="range-input" min={0} max={90} step={5} value={ctxTheta} onChange={(e) => setCtxTheta(Number(e.target.value))} />
@@ -1317,13 +1324,19 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
 
             <div className="panel-surface" style={{ padding: 14 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                <strong>器件无关因果 Bell 违背 (Sci. Adv. 2026) &amp; KCBS-CHSH 单配 (PRL 2016)</strong>
+                <strong>VBC 因果不等式 (Sci. Adv. 2026) &amp; KCBS-CHSH 单配 (PRL 2016)</strong>
                 {causalBell && (
                   <span className={`pill mono ${causalBell.metrics.causal_inequality_violated ? 'pill-pass' : 'pill-fail'}`}>
-                    S_ICO = {causalBell.metrics.S_causal_ICO.toFixed(3)} (&gt; 2.0)
+                    I_VBC = {causalBell.metrics.I_VBC_ICO.toFixed(4)}（确定序上界 1.75，{causalBell.metrics.causal_inequality_violated ? '违背' : '界内'}）
                   </span>
                 )}
               </div>
+              {causalBell && <p className="mono">
+                A1 → A2 {causalBell.metrics.vbc_term1_a1_to_a2.toFixed(4)} ·
+                A2 → A1 {causalBell.metrics.vbc_term2_a2_to_a1.toFixed(4)} ·
+                CHSH 胜率 {causalBell.metrics.vbc_term3_chsh_win.toFixed(4)} ·
+                退相干对照 {causalBell.metrics.I_VBC_DCO_dephased.toFixed(4)} · 目标制备误差 {(100 * causalBell.target_error).toFixed(1)}%
+              </p>}
               {ctxTradeoff && causalBell && (
                 <>
                   <div className="kpi-strip" style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', marginBottom: 10 }}>
@@ -1407,6 +1420,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
               <div>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <strong>合作实验室逐器件 System-ID 逆向标定引擎 (lmfit 泊松加权 TRF)</strong>
+                  {calResult && <span>{calResult.true_faults_summary ? '合成噪声演示样例' : '导入 CSV'} · {calResult.converged ? '拟合已收敛' : '拟合未收敛'}</span>}
                   {calResult?.backend && <span className="pill mono">{calResult.backend}</span>}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
@@ -1425,24 +1439,24 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
                   />
                 </label>
                 <button className="btn btn-primary" disabled={calLoading} onClick={() => void handleRunBlindDemo()}>
-                  {calLoading ? '正在反演 27 项硬件参数…' : '运行盲测实验台标定演示'}
+                  {calLoading ? '正在反演 27 项硬件参数…' : '运行合成噪声演示样例'}
                 </button>
               </div>
             </div>
-            {calErr && <div style={{ color: 'var(--status-fail)', fontSize: 12, marginTop: 8 }}>{calErr}</div>}
+            {calErr && <div role="alert" style={{ color: 'var(--status-fail)', fontSize: 12, marginTop: 8 }}>{calErr}</div>}
           </div>
 
           {calResult && (
             <>
               <div className="kpi-strip" style={{ gridTemplateColumns: 'repeat(4, minmax(0, 1fr))', marginBottom: 0 }}>
                 <div className="kpi-cell">
-                  <div className="kpi-label">未标定盲测留出 TVD</div>
+                  <div className="kpi-label">未标定{calResult.holdout ? '留出' : '训练'} TVD</div>
                   <div className="kpi-value mono" style={{ fontSize: 19, color: '#fb7185' }}>
                     {(calResult.holdout?.uncalibrated_tvd_pct ?? calResult.train.uncalibrated_tvd_pct).toFixed(3)}%
                   </div>
                 </div>
                 <div className="kpi-cell">
-                  <div className="kpi-label">标定后未见留出 TVD</div>
+                  <div className="kpi-label">标定后{calResult.holdout ? '留出' : '训练'} TVD</div>
                   <div className="kpi-value mono" style={{ fontSize: 19, color: '#34d399' }}>
                     {(calResult.holdout?.calibrated_tvd_pct ?? calResult.train.calibrated_tvd_pct).toFixed(3)}%
                   </div>
@@ -1533,8 +1547,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
                                 {fp.parameter}
                               </td>
                               <td className="num-col">
-                                {fp.fitted_value.toFixed(3)} ± {fp.uncertainty_1sigma.toFixed(3)}
-                                {fp.unit}
+                                {fp.fitted_value.toFixed(3)}{fp.unit} {fp.stderr === null ? '（不可辨识）' : `± ${fp.stderr.toPrecision(3)}`}
                               </td>
                               {calResult.true_faults_summary && (
                                 <td className="num-col" style={{ color: truth !== undefined ? '#fbbf24' : 'var(--text-muted)' }}>
@@ -1557,17 +1570,24 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
               <div>
                 <strong>合作实验室自定义 CSV 计数导入与标定</strong>
                 <span style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 10 }}>
-                  列格式：setting_id, comp_id.param_name..., apd_0, apd_1, apd_2, apd_3, integration_time_s
+                  列格式：setting_id, comp_id.param_name..., apd_0, apd_1, apd_2, apd_3, integration_time_s, split
                 </span>
               </div>
               <button className="btn btn-primary btn-sm" disabled={calLoading} onClick={() => void handleRunCsvCalibration()}>
                 运行 CSV 逆向标定
               </button>
             </div>
-            <textarea
+            <label>上传合作台 CSV <input type="file" accept=".csv,text/csv" disabled={calLoading}
+              onChange={async e => {
+                const file = e.target.files?.[0];
+                if (!file) return;
+                try { setCsvText(await file.text()); setCalErr(''); }
+                catch (err) { setCalErr(String(err)); }
+              }} /></label>
+            <textarea aria-label="实验台计数 CSV"
               className="code-block"
               style={{ width: '100%', height: 150, resize: 'vertical' }}
-              placeholder="点击上方“运行盲测实验台标定演示”将自动填入一份 12 组真实泊松计数示例 CSV，您也可直接粘贴合作光学台的实测计数表…"
+              placeholder="点击上方“运行合成噪声演示样例”将自动填入带 train/holdout 标签的合成泊松计数示例 CSV，您也可直接粘贴合作光学台的实测计数表…"
               value={csvText}
               onChange={(e) => setCsvText(e.target.value)}
             />

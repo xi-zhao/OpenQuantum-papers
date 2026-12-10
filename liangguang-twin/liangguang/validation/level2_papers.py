@@ -742,18 +742,18 @@ def _repro_p09_hou_2018_ustc_collective(engine: QuantumOpticsEngine) -> dict[str
         "group": "中科大",
         "citation": "Z. Hou, J.-F. Tang, ..., G.-Y. Xiang, C.-F. Li & G.-C. Guo, Nature Communications 9, 1414 (2018)",
         "doi": "10.1038/s41467-018-03849-x",
-        "title": "光子量子行走确定性两比特联合测量 / 全 Bell 基分辨 (零后选择)",
+        "title": "光子量子行走联合测量的 Bell 基设计变体",
         "devices_used": ["PPKTP", "DM", "IF", "HWP", "BD (+1/-1)", "APD"],
         "passed": passed,
         "metrics": {
             "mean_bell_discrimination_fidelity": round(mean_fid, 5),
-            "paper_reported_fidelity": 0.9946,
+            "paper_collective_SIC_POVM_fidelity": 0.9946,
             "phi_plus_fid": round(fids["phi_plus"], 4),
             "phi_minus_fid": round(fids["phi_minus"], 4),
             "psi_plus_fid": round(fids["psi_plus"], 4),
             "psi_minus_fid": round(fids["psi_minus"], 4),
         },
-        "threshold": "全部 4 个 Bell 基确定性分辨保真度 > 99.5%（与论文实测 99.46% 一致）",
+        "threshold": "四态平均 Bell 判别率 > 99.5%，各态 > 99%；论文五结果 SIC-POVM 的实测对照见 S3-2",
         "chart_type": "bar_pair",
         "bars": [
             {"outcome": lbl, "engine": round(fids[k], 4), "qutip": 1.0}

@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { AdvancedOpticsView, type AdvancedSubTab } from './components/AdvancedOpticsView';
-import type { DesignKey } from './types';
+import type { DesignKey, CustomDesignSpec } from './types';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CurriculumView } from './components/CurriculumView';
 import { InspectorPanel, type InspectorTabId } from './components/InspectorPanel';
@@ -54,6 +54,7 @@ export default function App() {
 
   const [mode, setMode] = useState<'sandbox' | 'challenge'>('sandbox');
   const [presetId, setPresetId] = useState<string>('quantum_walk_3step');
+  const [customSpec, setCustomSpec] = useState<CustomDesignSpec>();
   const [taskId, setTaskId] = useState<string>('l1_qw_coin_calibration');
   const [seed, setSeed] = useState<number>(42);
 
@@ -108,6 +109,7 @@ export default function App() {
     nextPreset?: string;
     nextTask?: string;
     nextSeed?: number;
+    customSpec?: CustomDesignSpec;
   }) => {
     setBusy(true);
     try {
@@ -115,8 +117,10 @@ export default function App() {
       const p = opts.nextPreset ?? presetId;
       const t = opts.nextTask ?? taskId;
       const s = opts.nextSeed ?? seed;
+      const design = opts.customSpec ?? (m === 'challenge' && t === taskId ? customSpec : undefined);
       const res = await api.createSession({
-        task_id: m === 'challenge' ? t : null,
+        custom_spec: design,
+        task_id: m === 'challenge' && !design ? t : null,
         preset_id: m === 'sandbox' ? p : null,
         seed: s,
         actor_type: 'human',
@@ -124,7 +128,8 @@ export default function App() {
       });
       setMode(m);
       setPresetId(p);
-      setTaskId(t);
+      setCustomSpec(design);
+      setTaskId(design ? 'custom_' + design.family : t.startsWith('custom_') ? 'l1_qw_coin_calibration' : t);
       setSeed(s);
       setSessionId(res.session_id);
       setObs(res.observation);
@@ -139,6 +144,7 @@ export default function App() {
         setInspectorTab('detect');
       }
     } catch (err) {
+      if (opts.customSpec) throw err;
       showToast(err instanceof Error ? err.message : '初始化实验台失败', 'err');
     } finally {
       setBusy(false);
@@ -562,6 +568,7 @@ export default function App() {
                     style={{ maxWidth: 310 }}
                     onChange={(e) => void startSession({ nextMode: 'challenge', nextTask: e.target.value })}
                   >
+                    {customSpec && <option value={taskId}>自定义目标 · {customSpec.family}</option>}
                     {['L1', 'L2', 'L3', 'L4', 'L5'].map(tier => (
                       <optgroup key={tier} label={tier === 'L5' ? 'L5 · 薛鹏组前沿从零搭建 (6)' : tier}>
                         {tasks.filter(task => task.tier === tier).map(task =>
@@ -577,7 +584,7 @@ export default function App() {
                       className="input input-num"
                       style={{ width: 62 }}
                       value={seed}
-                      onChange={(e) => setSeed(Number(e.target.value) || 42)}
+                      onChange={(e) => setSeed(Number.isFinite(e.target.valueAsNumber) ? e.target.valueAsNumber : 42)}
                     />
                   </label>
                   <button
@@ -927,6 +934,10 @@ export default function App() {
           tasks={tasks}
           seed={seed}
           onSeedChange={setSeed}
+          onLaunchCustom={async (spec) => {
+            await startSession({ nextMode: 'challenge', customSpec: spec, nextSeed: seed });
+            setPage('bench');
+          }}
           onLaunchTask={(tid, s) => {
             setPage('bench');
             void startSession({ nextMode: 'challenge', nextTask: tid, nextSeed: s });

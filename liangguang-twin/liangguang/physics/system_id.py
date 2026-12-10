@@ -21,6 +21,7 @@ from typing import Any
 import lmfit
 import numpy as np
 
+from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import BenchState, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.presets import preset_quantum_walk_3step
@@ -137,7 +138,7 @@ def _evaluate_settings_metrics(
 
         exp_counts = p_sim * n_tot
         chi2_sum += float(np.sum(((meas_raw - exp_counts) ** 2) / np.maximum(exp_counts, 1.0)))
-        n_obs += max(1, len(det_ids) - 1)
+        n_obs += len(det_ids) - 1
         per_setting.append(
             {
                 "setting_id": s.get("setting_id", "s"),
@@ -178,7 +179,14 @@ def run_per_component_system_id(
     clean_bench = bench.sanitized()
     det_ids = [c.id for c in clean_bench.components if c.type == ComponentType.APD]
     if not det_ids or not calibration_settings:
-        return {"error": "Need at least 1 APD and 1 calibration setting."}
+        raise ValueError("Need at least 1 APD and 1 train setting.")
+    for line, setting in enumerate([*calibration_settings, *(holdout_settings or [])], 1):
+        _validate_counts(setting.get("measured_counts", {}), det_ids,
+                         _finite_value(setting.get("integration_time_s", clean_bench.integration_time_s),
+                                       "integration_time_s", line), line)
+        for cid in setting.get("overrides", {}):
+            if clean_bench.get_component(cid) is None:
+                raise ValueError(f"第 {line} 行 overrides: 未知器件 {cid}")
 
     params, meta = _build_lmfit_parameters(
         clean_bench,
@@ -189,8 +197,8 @@ def run_per_component_system_id(
         fixed_params=set(fixed_params or []),
         constraints=constraints,
     )
-    if not meta:
-        return {"error": "No calibratable optical components (HWP/QWP/BD/APD) found on bench."}
+    if not any(p.vary for p in params.values()):
+        raise ValueError("No free calibration parameters on bench.")
 
     # Baseline metrics before calibration
     before_train = _evaluate_settings_metrics(eng, clean_bench, calibration_settings, det_ids)
@@ -261,10 +269,20 @@ def run_per_component_system_id(
         _evaluate_settings_metrics(eng, fitted_bench, holdout_settings, det_ids) if holdout_settings else None
     )
 
+    # Regularization can make a fit invertible even if the measurements carry
+    # no information about some directions. Inspect the data rows on parameter scales.
+    estimable = set()
+    if result.success and result.covar is not None and hasattr(result, "jac"):
+        data_jac = result.jac[:len(calibration_settings) * len(det_ids)] * vary_scales
+        _, singular, vh = np.linalg.svd(data_jac, full_matrices=data_jac.shape[0] < data_jac.shape[1])
+        rank = int(np.sum(singular > singular[0] * max(data_jac.shape) * np.finfo(float).eps))
+        null_weights = np.linalg.norm(vh[rank:], axis=0)
+        estimable = {m["pname"] for m, w in zip(vary_meta, null_weights) if w < 1e-7}
+    covariance_estimated = result.covar is not None and bool(np.isfinite(result.covar).all())
     fitted_params: list[dict[str, Any]] = []
     for m in meta:
         par = result.params[m["pname"]]
-        stderr = float(par.stderr) if par.stderr is not None and math.isfinite(par.stderr) else 0.0
+        stderr = par.stderr if covariance_estimated and m["pname"] in estimable and par.stderr is not None and math.isfinite(par.stderr) else None
         fitted_params.append(
             {
                 "component_id": m["comp_id"],
@@ -272,22 +290,24 @@ def run_per_component_system_id(
                 "parameter": m["hidden_key"],
                 "unit": m["unit"],
                 "fitted_value": round(float(par.value), 4),
-                "uncertainty_1sigma": round(stderr, 4),
+                "uncertainty_1sigma": stderr,
+                "stderr": stderr,
+                "identifiable": stderr is not None,
                 "vary": bool(par.vary),
                 "expr": par.expr,
             }
         )
 
-    reduced_chi2_train = after_train["chi2_total"] / max(1, after_train["n_independent_obs"])
-    reduced_chi2_holdout = (
-        after_holdout["chi2_total"] / max(1, after_holdout["n_independent_obs"]) if after_holdout else None
-    )
-
+    train_dof = after_train["n_independent_obs"] - result.nvarys
+    holdout_dof = after_holdout["n_independent_obs"] if after_holdout else 0
     return {
         "backend": f"lmfit {lmfit.__version__} (Minimizer / TRF least_squares)",
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "converged": bool(result.success),
         "nfev": int(result.nfev),
+        "covariance_estimated": covariance_estimated,
+        "unidentifiable_params": [f"{p['component_id']}.{p['parameter']}" for p in fitted_params
+                                  if p["vary"] and not p["identifiable"]],
         "num_fitted_params": int(result.nvarys),
         "aic": round(float(result.aic), 2) if math.isfinite(result.aic) else None,
         "bic": round(float(result.bic), 2) if math.isfinite(result.bic) else None,
@@ -298,7 +318,8 @@ def run_per_component_system_id(
             "uncalibrated_tvd_pct": round(before_train["mean_tvd"] * 100.0, 4),
             "calibrated_tvd_pct": round(after_train["mean_tvd"] * 100.0, 4),
             "poisson_floor_tvd_pct": round(after_train["poisson_floor_tvd"] * 100.0, 4),
-            "reduced_chi2": round(reduced_chi2_train, 3),
+            "dof": train_dof,
+            "reduced_chi2": round(after_train["chi2_total"] / train_dof, 3) if train_dof > 0 else None,
             "per_setting": after_train["per_setting"],
         },
         "holdout": (
@@ -306,7 +327,8 @@ def run_per_component_system_id(
                 "uncalibrated_tvd_pct": round(before_holdout["mean_tvd"] * 100.0, 4),
                 "calibrated_tvd_pct": round(after_holdout["mean_tvd"] * 100.0, 4),
                 "poisson_floor_tvd_pct": round(after_holdout["poisson_floor_tvd"] * 100.0, 4),
-                "reduced_chi2": round(float(reduced_chi2_holdout), 3),
+                "dof": holdout_dof,
+                "reduced_chi2": round(after_holdout["chi2_total"] / holdout_dof, 3) if holdout_dof > 0 else None,
                 "per_setting": after_holdout["per_setting"],
             }
             if before_holdout and after_holdout
@@ -326,7 +348,7 @@ def generate_blind_lab_benchmark(seed: int = 2026) -> dict[str, Any]:
     and verify sub-0.3% generalization on 3 UNSEEN hold-out settings."""
     eng = QuantumOpticsEngine(max_hops=160)
     nominal = preset_quantum_walk_3step()
-    # Ground-truth hidden imperfections of a real uncalibrated lab table (~4-5% raw TVD!)
+    # Injected faults in the synthetic source of the benchmark counts.
     true_bench = nominal.model_copy(deep=True)
     true_faults: dict[tuple[str, str], float] = {
         ("coin_1", "zero_offset_deg"): 0.85,
@@ -412,6 +434,7 @@ def generate_blind_lab_benchmark(seed: int = 2026) -> dict[str, Any]:
     # Build a clean ready-to-import CSV snapshot of the calibration measurements for lab collaborators / UI demo
     csv_cols = [
         "setting_id",
+        "split",
         "ppktp_1.initial_pol",
         "coin_1.angle_deg",
         "coin_2a.angle_deg",
@@ -428,11 +451,12 @@ def generate_blind_lab_benchmark(seed: int = 2026) -> dict[str, Any]:
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(csv_cols)
-    for row in cal_data:
+    for row in cal_data + holdout_data:
         ov = row["overrides"]
         mc = row["measured_counts"]
         w.writerow([
             row["setting_id"],
+            "train" if row in cal_data else "holdout",
             ov.get("ppktp_1", {}).get("initial_pol", ""),
             ov.get("coin_1", {}).get("angle_deg", ""),
             ov.get("coin_2a", {}).get("angle_deg", ""),
@@ -454,42 +478,106 @@ def parse_lab_csv_to_settings(
     csv_text: str,
     detector_ids: list[str],
     default_integration_s: float = 1.0,
+    valid_component_ids: set[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse collaborator lab CSV rows into System-ID calibration settings.
+    """Parse a wide-format count table, preserving explicit acquisition splits."""
+    reader = csv.DictReader(io.StringIO(csv_text.lstrip("\ufeff")))
+    columns = [field.strip() for field in (reader.fieldnames or [])]
+    reader.fieldnames = columns
+    if len(columns) != len(set(columns)):
+        raise ValueError("第 1 行列名重复")
+    for key in detector_ids:
+        if key not in columns:
+            raise ValueError(f"第 1 行缺失探测器列 {key}")
+    numeric_names = {
+        p.name
+        for meta in COMPONENT_CATALOG.values()
+        for p in meta.param_schemas
+        if p.kind in {"float", "int"}
+    }
+    overrides = []
+    for key in columns:
+        if key in {*detector_ids, "setting_id", "integration_time_s", "split"}:
+            continue
+        cid, sep, name = key.partition(".")
+        if (
+            not sep
+            or not name
+            or (valid_component_ids is not None and cid not in valid_component_ids)
+        ):
+            raise ValueError(f"第 1 行列 {key}: 未知器件或列名")
+        overrides.append((key, cid, name))
 
-    Expected columns: setting_id, [comp_id.param_name ...], <apd_id columns ...>, [integration_time_s].
-    """
-    reader = csv.DictReader(io.StringIO(csv_text.strip()))
-    settings: list[dict[str, Any]] = []
-    det_set = set(detector_ids)
-    for row_idx, row in enumerate(reader):
-        sid = str(row.get("setting_id") or f"row_{row_idx + 1}").strip()
-        int_t = float(row.get("integration_time_s") or default_integration_s)
-        overrides: dict[str, dict[str, Any]] = {}
-        counts: dict[str, float] = {}
-        for k, raw_v in row.items():
-            if not k or raw_v is None or str(raw_v).strip() == "":
-                continue
-            key = k.strip()
-            val_s = str(raw_v).strip()
-            if key in ("setting_id", "integration_time_s"):
-                continue
-            if key in det_set:
-                counts[key] = float(val_s)
-            elif "." in key:
-                cid, pname = key.split(".", 1)
+    settings = []
+    for row in reader:
+        line = reader.line_num
+        if None in row:
+            raise ValueError(f"第 {line} 行存在超出表头的列")
+        counts = {d: _finite_value(row[d], d, line) for d in detector_ids}
+        exposure = _finite_value(
+            row.get("integration_time_s", default_integration_s),
+            "integration_time_s",
+            line,
+        )
+        _validate_counts(counts, detector_ids, exposure, line)
+        item = dict(
+            setting_id=row.get("setting_id") or f"row_{line}",
+            measured_counts=counts,
+            integration_time_s=exposure,
+            overrides={},
+        )
+        if "split" in columns:
+            split = (row["split"] or "").strip()
+            if split not in ("train", "holdout"):
+                raise ValueError(f"第 {line} 行列 split: 仅接受 train 或 holdout")
+            item["split"] = split
+        for key, cid, name in overrides:
+            raw = (row[key] or "").strip()
+            if raw:
                 try:
-                    val: Any = float(val_s)
+                    value = float(raw)
                 except ValueError:
-                    val = val_s
-                overrides.setdefault(cid, {})[pname] = val
-        if counts:
-            settings.append(
-                {
-                    "setting_id": sid,
-                    "overrides": overrides,
-                    "integration_time_s": int_t,
-                    "measured_counts": counts,
-                }
-            )
+                    if name in numeric_names:
+                        raise ValueError(
+                            f"第 {line} 行列 {key}: 需要有限数值"
+                        ) from None
+                    value = raw  # e.g. ppktp_1.initial_pol
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise ValueError(f"第 {line} 行列 {key}: 需要有限值")
+                item["overrides"].setdefault(cid, {})[name] = value
+        settings.append(item)
+    if not settings:
+        raise ValueError("CSV 缺少数据行")
     return settings
+
+
+def _finite_value(raw, key, line):
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"第 {line} 行列 {key}: 需要有限数值") from None
+    if not math.isfinite(value):
+        raise ValueError(f"第 {line} 行列 {key}: 需要有限数值")
+    return value
+
+
+def _validate_counts(counts, det_ids, exposure, line):
+    if exposure <= 0:
+        raise ValueError(f"第 {line} 行列 integration_time_s: 曝光必须大于零")
+    for d in det_ids:
+        if d not in counts or _finite_value(counts[d], d, line) < 0:
+            raise ValueError(f"第 {line} 行列 {d}: 需要非负计数")
+    if not math.isfinite(sum(float(counts[d]) for d in det_ids)):
+        raise ValueError(f"第 {line} 行列 {det_ids}: 总计数超出有限范围")
+    if not any(float(counts[d]) > 0 for d in det_ids):
+        raise ValueError(f"第 {line} 行列 {', '.join(det_ids)}: 总计数必须大于零")
+
+
+def split_lab_settings(rows, holdout=None):
+    if any("split" in r for r in rows):
+        if holdout is not None or any(r.get("split") not in ("train", "holdout") for r in rows):
+            raise ValueError("split 与独立 holdout_settings 冲突，或存在无效 split")
+        return [r for r in rows if r["split"] == "train"], [r for r in rows if r["split"] == "holdout"]
+    if holdout is None and len(rows) >= 8:
+        return rows[:-2], rows[-2:]
+    return rows, holdout

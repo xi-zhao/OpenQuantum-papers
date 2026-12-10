@@ -604,9 +604,16 @@ def _repro_p34_zhang_2026_scale_free(engine: QuantumOpticsEngine) -> dict[str, A
 # ===========================================================================
 
 def _repro_p35_qu_2026_causal_bell() -> dict[str, Any]:
-    res = simulate_causal_bell_switch(visibility=0.985)
+    res = simulate_causal_bell_switch(visibility=0.96)
     m = res["metrics"]
-    passed = (m["S_causal_ICO"] > 2.70) and (m["S_causal_DCO_dephased"] < 1.50) and m["causal_inequality_violated"]
+    passed = (
+        abs(m["vbc_term1_a1_to_a2"] - 0.4846) < 0.02
+        and abs(m["vbc_term2_a2_to_a1"] - 0.4895) < 0.02
+        and abs(m["vbc_term3_chsh_win"] - 0.8348) < 0.02
+        and abs(m["I_VBC_ICO"] - 1.8090) < 0.03
+        and m["max_norm_err"] < 1e-12
+        and m["I_VBC_DCO_dephased"] <= 1.75 < m["I_VBC_ICO"]
+    )
     return {
         "id": "P35-Qu2026-CausalBell",
         "year": 2026,
@@ -614,21 +621,39 @@ def _repro_p35_qu_2026_causal_bell() -> dict[str, Any]:
         "citation": "D. Qu, Q. Lin, L. Xiao, X. Zhan & P. Xue, Science Advances 12, eaee9271 (2026)",
         "doi": "10.1126/sciadv.aee9271",
         "title": "纠缠光子量子开关中的器件无关 Bell 型因果不等式违背",
-        "devices_used": ["PPKTP (Entangled)", "DM", "IF", "HWP", "QWP", "BD", "BS", "Mirror", "PBS", "SMF", "FC", "APD"],
+        "devices_used": [
+            "PPKTP (Entangled)",
+            "DM",
+            "IF",
+            "HWP",
+            "QWP",
+            "BD",
+            "BS",
+            "Mirror",
+            "PBS",
+            "SMF",
+            "FC",
+            "APD",
+        ],
         "passed": passed,
         "metrics": {
-            "S_causal_ICO": m["S_causal_ICO"],
-            "S_causal_DCO_dephased": m["S_causal_DCO_dephased"],
-            "definite_causal_bound": 2.0,
-            "tsirelson_max": m["tsirelson_quantum_max"],
+            **m,
+            "visibility": res["visibility"],
+            "target_error": res["target_error"],
         },
-        "threshold": "不确定因果序量子开关违背确定因果序经典上界 S_ICO > 2.70 (> 2.0)，退相干确定因果序 ≤ 1.50",
+        "method_note": "QuTiP 四方联合概率模型。Qu 等实测三项为 0.4846(22)、0.4895(22)、0.8348(23)，总和为 1.8090(24)。模型验收使用绝对差。",
+        "threshold": "VBC 三项与论文实测各差 < 0.02，总和差 < 0.03；ICO > 1.75，DCO ≤ 1.75，归一化残差 < 1e-12",
         "chart_type": "dual_line",
+        "reference_bound": m["vbc_definite_causal_bound"],
         "x_label": "纠缠源可见度 V",
-        "curve_a_label": "光子量子开关因果观测量 S_ICO(V)",
-        "curve_b_label": "确定因果序上界 (退相干对照)",
+        "curve_a_label": "相干开关 I_VBC",
+        "curve_b_label": "退相干对照 I_VBC",
         "points": [
-            {"x": row["visibility"], "a_eng": row["s_ico"], "a_qt": row["s_ico"], "b_eng": row["s_dco"]}
+            {
+                "x": row["visibility"],
+                "a_eng": row["I_VBC_ICO"],
+                "b_eng": row["I_VBC_DCO_dephased"],
+            }
             for row in res["sweep"]
         ],
     }

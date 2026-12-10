@@ -1,4 +1,4 @@
-"""Unified Level 1 + Level 2 (22 Papers) + Level 3 (Public Sim-to-Real) Validation Runner."""
+"""Unified Level 1 + Level 2 (paper observables) + Level 3 (Public Sim-to-Real) Validation Runner."""
 
 from __future__ import annotations
 
@@ -13,6 +13,14 @@ from liangguang.validation.level2_papers import run_level2_validation
 from liangguang.validation.level3_sim2real import run_level3_sim2real_validation
 
 
+def reference_value(check: dict[str, Any]) -> str:
+    if check["evidence_type"] == "literature_envelope":
+        return f"{check['envelope_center']} ± {check['envelope_half_width']}（包络）"
+    if check["published_exp"] is None:
+        return "—"
+    return f"{check['published_exp']} ± {check['published_err']}"
+
+
 def generate_markdown_report(report: dict[str, Any]) -> str:
     l1 = report["level1"]
     l2 = report["level2"]
@@ -25,7 +33,7 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
         f"- **总体结论**：**{'全部通过 (ALL PASSED)' if report['all_passed'] else '存在未通过项'}** "
         f"（Level 1: `{l1['passed_count']}/{l1['total_count']}` · "
         f"Level 2: `{l2['passed_count']}/{l2['total_count']}` (近五年 2022–2026: `{l2.get('recent_passed', 0)}/{l2.get('recent_count', 0)}`) · "
-        + (f"Level 3 Sim-to-Real: `{l3['passed_count']}/{l3['total_count']}` (平均误差 `{l3['mean_sim2real_gap_pct']}%`) · " if l3 else "")
+        + (f"Level 3 Sim-to-Real: `{l3['passed_count']}/{l3['total_count']}` (公开实测均值残差 `{l3['mean_sim2real_gap_pct']}%`) · " if l3 else "")
         + f"总耗时 `{report['elapsed_s']}s`）",
         "",
         "---",
@@ -71,16 +79,17 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
                 "",
                 f"## Level 3 · {l3['title']}",
                 "",
-                f"- **平均 Sim-to-Real 误差**：`{l3['mean_sim2real_gap_pct']}%`（基于顶刊公开实测数据与误差棒，不含未公开原始实验日志；已内置合作实验室 System-ID 标定接口 `/api/validation/calibrate`）",
+                f"- 公开实测均值残差（绝对差的百分点） `{l3['published_exp_mean_gap_pct']}%`",
+                f"- 合成 27 参自测留出 TVD `{l3['synthetic_system_id_holdout_tvd_pct']}%`",
                 "",
-                "| 编号 | 论文出处 | 观测量 | 公开实测 (±σ) | 理想孪生 | 硬件容差标定孪生 | Sim-to-Real 残差 | 结论 |",
+                "| 编号 | 证据来源与出处 | 观测量 | 参考值 | 理想孪生 | 硬件容差孪生 | 差值 / 留出 TVD | 结论 |",
                 "|---|---|---|---|---|---|---|---|",
             ]
         )
         for s in l3["checks"]:
             status = "**PASS**" if s["passed"] else "**FAIL**"
             lines.append(
-                f"| `{s['id']}` | {s['citation']} | {s['observable']} | `{s['published_exp']} ± {s['published_err']}` "
+                f"| `{s['id']}` | {s['evidence_label_zh']} · {s['citation']} · {s['source_reference_detail']} | {s['observable']} ({s['unit']}) | `{reference_value(s)}` "
                 f"| `{s['ideal_twin']}` | `{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}` "
                 f"| `{s['calibrated_gap_pct']}%` | {status} |"
             )
@@ -92,16 +101,18 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
         doi_part = f" · DOI: `{p['doi']}`" if p.get("doi") else ""
         arx_part = f" · arXiv: `https://arxiv.org/abs/{p['arxiv']}`" if p.get("arxiv") else ""
         lines.append(f"- **文献**：{p['citation']}{doi_part}{arx_part}")
-        lines.append(f"- **实验台实装器件**：`{', '.join(p['devices_used'])}`")
+        lines.append(f"- **模板器件**：`{', '.join(p['devices_used'])}`")
         lines.append(f"- **验收标准**：{p['threshold']}")
-        lines.append(f"- **实测指标**：`{json.dumps(p['metrics'], ensure_ascii=False)}`")
+        if p.get("method_note"):
+            lines.append(p["method_note"])
+        lines.append(f"- **仿真与对照指标**：`{json.dumps(p['metrics'], ensure_ascii=False)}`")
         lines.append("")
 
     return "\n".join(lines)
 
 
 def run_full_validation(output_dir: str | Path | None = "data/validation") -> dict[str, Any]:
-    """Run complete Level 1 + Level 2 (22 papers) + Level 3 (Sim-to-Real) verification suite."""
+    """Run complete Level 1 + Level 2 (paper observables) + Level 3 (Sim-to-Real) verification suite."""
     t0 = time.perf_counter()
     l1 = run_level1_validation()
     l2 = run_level2_validation()
