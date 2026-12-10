@@ -5,12 +5,15 @@ from __future__ import annotations
 import json
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Literal
+
+import numpy as np
 
 import gymnasium as gym
 from gymnasium import spaces
 
-from liangguang.core.types import Action, ActionType, EpisodeTrajectory
+from liangguang.core.types import Action, ActionType, ComponentType, EpisodeTrajectory
+from liangguang.core.optical_graph import bench_to_optical_graph
 from liangguang.env.environment import LiangGuangEnv
 
 
@@ -18,7 +21,9 @@ class GymnasiumOpticalEnv(gym.Env):
     """Gymnasium-compatible RLVR wrapper over LiangGuangEnv.
 
     Supports structured dictionary/JSON actions for LLM tool-use RL (GRPO/PPO/RLOO)
-    and programmatic agent harnesses.
+    and programmatic agent harnesses. Numeric actions are [verb, type/knob, node,
+    x, y, setting]. Verb indices follow place, remove, move, set, rotate, count,
+    submit. Set selects H/V transmission or stage/phase by knob parity.
     """
 
     metadata = {"render_modes": ["ansi", "dict"]}
@@ -32,6 +37,7 @@ class GymnasiumOpticalEnv(gym.Env):
         model_name: str = "gym-agent",
         compact_obs: bool = False,
         include_manufacturability_penalty: bool = False,
+        obs_mode: Literal["json", "compact_json", "numeric_graph"] = "json",
     ) -> None:
         super().__init__()
         self.default_task_id = task_id
@@ -39,13 +45,111 @@ class GymnasiumOpticalEnv(gym.Env):
         self.render_mode = render_mode
         self.actor_type = actor_type
         self.model_name = model_name
-        self.compact_obs = compact_obs
+        if obs_mode not in ("json", "compact_json", "numeric_graph"):
+            raise ValueError(f"Unknown observation mode {obs_mode}")
+        self.obs_mode = "compact_json" if compact_obs and obs_mode == "json" else obs_mode
+        self.compact_obs = self.obs_mode == "compact_json"
         self.include_manufacturability_penalty = include_manufacturability_penalty
         self._env = LiangGuangEnv()
         self.action_space = spaces.Text(max_length=8192)
         self.observation_space = spaces.Text(max_length=65536)
 
-    def _format_obs(self, obs) -> str:
+        if self.obs_mode == "numeric_graph":
+            self.action_space = spaces.MultiDiscrete([7, 13, 64, 64, 64, 181])
+            self.observation_space = spaces.Dict(
+                {
+                    "node_features": spaces.Box(-1.0, 1.0, (64, 25), np.float32),
+                    "adjacency": spaces.Box(0.0, 1.0, (64, 64), np.float32),
+                    "detector_readouts": spaces.Box(0.0, 1.0, (16, 5), np.float32),
+                    "budget_vec": spaces.Box(0.0, 1.0, (3,), np.float32),
+                    "action_mask": spaces.MultiBinary(7),
+                }
+            )
+
+    def _numeric(self, obs):
+        nodes = np.zeros((64, 25), np.float32)
+        adjacency = np.zeros((64, 64), np.float32)
+        readouts = np.zeros((16, 5), np.float32)
+        index = {}
+        for i, c in enumerate(obs.bench.components[:64]):
+            index[c.id] = i
+            nodes[i, list(ComponentType).index(c.type)] = 1
+            angle = np.deg2rad(float(c.params.get("angle_deg", 0)))
+            nodes[i, 13:] = [
+                c.x / 63,
+                c.y / 63,
+                np.sin(angle),
+                np.cos(angle),
+                c.locked,
+                1,
+                c.params.get("t_h", 1.0),
+                c.params.get("t_v", 0.0),
+                c.params.get("reflectivity", 0.5),
+                c.params.get("orientation", "/") == "/",
+                float(c.params.get("stage_offset_mm", 0)) / 25,
+                np.sin(np.deg2rad(float(c.params.get("phase_shift_deg", 0)))),
+            ]
+        for edge in bench_to_optical_graph(obs.bench).edges:
+            if edge.src_node in index and edge.dst_node in index:
+                adjacency[index[edge.src_node], index[edge.dst_node]] = 1
+        for i, a in enumerate(obs.apds[:16]):
+            readouts[i] = [1, a.exact_prob, a.counts / (1 + abs(a.counts)), a.x / 63, a.y / 63]
+        budgets = [
+            obs.remaining_steps / max(1, obs.max_steps),
+            1 - obs.photons_used / obs.max_photon_budget if obs.max_photon_budget else 1,
+            1 - obs.integration_used_s / obs.max_integration_s if obs.max_integration_s else 1,
+        ]
+        editable = any(not c.locked for c in obs.bench.components[:64])
+        mask = [any(obs.remaining_components.values()), editable, editable, editable, editable, True, True]
+        return dict(
+            node_features=nodes.clip(-1, 1),
+            adjacency=adjacency,
+            detector_readouts=readouts.clip(0, 1),
+            budget_vec=np.clip(budgets, 0, 1).astype(np.float32),
+            action_mask=np.array(mask, np.int8) * int(not obs.done),
+        )
+
+    def _decode_numeric(self, action):
+        if not self.action_space.contains(action):
+            raise ValueError("Expected [verb, device type, node, x, y, setting] within action_space")
+        verb, kind, idx, x, y, setting = map(int, action)
+        bench = self._env.bench
+        selected = bench.components[idx] if idx < len(bench.components) else None
+        key = "angle_deg"
+        value = setting
+        if selected and selected.type == ComponentType.PBS:
+            key, value = ("t_h", "t_v")[kind % 2], setting / 180
+        elif selected and selected.type == ComponentType.MIRROR:
+            key, value = (
+                ("phase_shift_deg", setting * 2.0) if kind % 2 else ("stage_offset_mm", (setting - 90) / 3.6)
+            )
+        elif selected and selected.type == ComponentType.BS:
+            key, value = "reflectivity", setting / 180
+        return Action(
+            action_type=(
+                "place_component",
+                "remove_component",
+                "move_component",
+                "set_param",
+                "rotate_component",
+                "measure_counts",
+                "submit_solution",
+            )[verb],
+            params=dict(
+                id=f"numeric_{self._env.step_count + 1}",
+                type=list(ComponentType)[kind].value,
+                component_id=selected.id if selected else "",
+                x=x % bench.width,
+                y=y % bench.height,
+                param=key,
+                value=value,
+                integration_time_s=(setting + 1) / 181,
+            ),
+        )
+
+    def _format_obs(self, obs):
+        if self.obs_mode == "numeric_graph":
+            return self._numeric(obs)
         if self.compact_obs:
             return json.dumps(self._env.observe_compact(), ensure_ascii=False)
         return obs.model_dump_json()
@@ -55,7 +159,7 @@ class GymnasiumOpticalEnv(gym.Env):
         *,
         seed: int | None = None,
         options: dict[str, Any] | None = None,
-    ) -> tuple[str, dict[str, Any]]:
+    ) -> tuple[Any, dict[str, Any]]:
         super().reset(seed=seed)
         opts = options or {}
         preset_opt = opts.get("paper_id") or opts.get("preset_id") or self.default_preset_id
@@ -76,7 +180,7 @@ class GymnasiumOpticalEnv(gym.Env):
             "episode_id": obs.episode_id,
         }
 
-    def step(self, action: str | dict[str, Any] | Action) -> tuple[str, float, bool, bool, dict[str, Any]]:
+    def step(self, action) -> tuple[Any, float, bool, bool, dict[str, Any]]:
         if isinstance(action, str):
             payload = json.loads(action)
             act = Action(
@@ -90,6 +194,8 @@ class GymnasiumOpticalEnv(gym.Env):
                 params=action.get("params", {}),
                 thought=action.get("thought", ""),
             )
+        elif self.obs_mode == "numeric_graph" and not isinstance(action, Action):
+            act = self._decode_numeric(action)
         else:
             act = action
 
@@ -150,7 +256,9 @@ class ParallelRolloutRunner:
             main_mod = sys.modules.get("__main__")
             main_file = getattr(main_mod, "__file__", "") or ""
             # Avoid macOS spawn failure when invoked from stdin/uvicorn interactive reloader
-            self.use_processes = bool(main_file) and ("<stdin>" not in main_file) and ("uvicorn" not in main_file)
+            self.use_processes = (
+                bool(main_file) and ("<stdin>" not in main_file) and ("uvicorn" not in main_file)
+            )
         else:
             self.use_processes = use_processes
 

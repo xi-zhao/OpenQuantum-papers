@@ -116,7 +116,14 @@ class RLVRVerifier:
         physics_score = 0.0
         physics_passed = False
 
-        if vtype in ("distribution_match", "pump_and_distribution", "distribution_and_scan"):
+        if vtype == "frontier":
+            from .frontier import evaluate_frontier
+            frontier = evaluate_frontier(task, bench, self.engine)
+            metrics.update(frontier)
+            thresholds.update(spec.target_metadata.get("thresholds", {}))
+            physics_score = frontier["physics_passed"]
+            physics_passed = bool(frontier["build_ready"])
+        elif vtype in ("distribution_match", "pump_and_distribution", "distribution_and_scan"):
             physics_score, physics_passed = self._eval_distribution_task(
                 vtype, gt, sim, scan_count, metrics, thresholds, violations
             )
@@ -195,6 +202,8 @@ class RLVRVerifier:
             "metrics": metrics,
             "violations": [v.code for v in violations],
         }
+        if vtype == "frontier":
+            digest_input["submitted_bench"] = bench.model_dump(mode="json")
         v_hash = hashlib.sha256(json.dumps(digest_input, sort_keys=True).encode("utf-8")).hexdigest()[:24]
 
         if passed:

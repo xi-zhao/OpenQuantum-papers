@@ -8,3 +8,5 @@ frontend/dist/
 data/trajectories/*.json
 data/exports/*.jsonl
 data/benchmarks/*.json
+
+data/.private/

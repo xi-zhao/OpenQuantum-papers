@@ -9,15 +9,16 @@ interface CurriculumViewProps {
 }
 
 const TIER_INFO: Record<string, { name: string; desc: string }> = {
-  ALL: { name: '全部题库 (15)', desc: '覆盖故障诊断、逆向光路设计、有限光子主动测量与端到端科研综合任务。' },
+  ALL: { name: '全部题库', desc: '覆盖故障诊断、逆向光路设计、有限光子主动测量与端到端科研综合任务。' },
   L1: { name: 'L1 · 故障诊断与校准', desc: '在标准实验台注入真实物理故障（波片零点偏置、BD 装反、泵浦漏光、温漂、光纤双折射）。' },
   L2: { name: 'L2 · 逆向光路设计', desc: '给定锁定光源与目标量子态/空间分布，在器件预算下从零搭建光路并满足防作弊约束。' },
   L3: { name: 'L3 · 有限预算主动测量', desc: '隐藏解析真值，仅暴露真实泊松计数与暗计数，在严格积分与光子预算下完成 QST / 相位 / Bell 认证。' },
+  L5: { name: 'L5 · 薛鹏组前沿从零搭建 (6)', desc: '从空光学板开始，在有限器件和测量预算内完成实验。' },
   L4: { name: 'L4 · 端到端科研流程', desc: '组合硬件排障、光路工程搭建、波片扫描表征与主动层析的多阶段长程任务。' },
 };
 
 export function CurriculumView({ tasks, seed, onSeedChange, onLaunchTask }: CurriculumViewProps) {
-  const [tier, setTier] = useState<'ALL' | 'L1' | 'L2' | 'L3' | 'L4'>('ALL');
+  const [tier, setTier] = useState<'ALL' | 'L1' | 'L2' | 'L3' | 'L4' | 'L5'>('ALL');
   const filtered = tier === 'ALL' ? tasks : tasks.filter((t) => t.tier === tier);
 
   return (
@@ -42,7 +43,7 @@ export function CurriculumView({ tasks, seed, onSeedChange, onLaunchTask }: Curr
         </div>
 
         <div className="toolbar-group" style={{ marginBottom: 14 }}>
-          {(['ALL', 'L1', 'L2', 'L3', 'L4'] as const).map((t) => (
+          {(['ALL', 'L1', 'L2', 'L3', 'L4', 'L5'] as const).map((t) => (
             <button
               key={t}
               className={`btn ${tier === t ? 'btn-primary' : ''}`}

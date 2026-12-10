@@ -1,6 +1,7 @@
-"""Parameterized L1–L4 Quantum Optics RLVR Task Curriculum."""
+"""Stable L1–L4 curriculum and opt-in blind L5 frontier."""
 
 from liangguang.tasks.curriculum import (
+    FRONTIER_TASK_REGISTRY,
     TASK_REGISTRY,
     TaskInstance,
     build_task_instance,
@@ -8,6 +9,7 @@ from liangguang.tasks.curriculum import (
 )
 
 __all__ = [
+    "FRONTIER_TASK_REGISTRY",
     "TASK_REGISTRY",
     "TaskInstance",
     "build_task_instance",

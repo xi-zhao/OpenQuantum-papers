@@ -1,3 +1,4 @@
+import { DualBlueprintPanel } from './FrontierPanels';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
 import type {
@@ -757,6 +758,7 @@ export function InspectorPanel({
         {/* TAB 4: PHYSICAL MANUFACTURABILITY, STEP-BY-STEP BUILD GUIDE & 1:1 BLUEPRINT */}
         {activeTab === 'lab' && (
           <>
+            <DualBlueprintPanel sessionId={sessionId} step={obs.step} />
             {manufacturability && (
               <div className="section-block">
                 <div className="section-title">
@@ -839,7 +841,7 @@ export function InspectorPanel({
                     </div>
                   ))}
 
-                {/* Printable 1:1 M6 Blueprint SVG & SOP Export */}
+                <details><summary>装调 SOP 与旧版图纸</summary>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                   <a
                     className="btn btn-primary btn-sm"
@@ -866,6 +868,7 @@ export function InspectorPanel({
                     装调 SOP (.md)
                   </a>
                 </div>
+                </details>
               </div>
             )}
 

@@ -1,5 +1,5 @@
 import type {
-  AlignmentGuide,
+  AlignmentGuide, DualBlueprint, FrontierReport,
   BenchState,
   BenchmarkReport,
   BosonSamplingResult,
@@ -46,6 +46,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getFrontierTasks: () => request<TaskSpec[]>('/api/frontier/tasks'),
+  getDualBlueprint: (id: string) => request<DualBlueprint>(`/api/sessions/${id}/dual-blueprint`),
+  getFrontierBenchmark: () => request<FrontierReport>('/api/frontier/benchmark/latest'),
+  runFrontierBenchmark: () => request<FrontierReport>('/api/frontier/benchmark', {method: 'POST'}),
   getCatalog: () => request<ComponentMeta[]>('/api/catalog'),
   getPresets: () => request<PresetInfo[]>('/api/presets'),
   getPaperTemplates: () => request<PaperTemplateInfo[]>('/api/paper-templates'),

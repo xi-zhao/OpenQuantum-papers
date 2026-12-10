@@ -75,6 +75,8 @@ def _conflict(result, code, nodes, message, suggestion):
 
 def _coordinates(graph):
     """Solve cardinal-ray difference constraints. Each axis uses integer lower bounds."""
+    if graph.family == "reciprocal_loop":
+        return {n.node_id: (n.stage_hint, n.rail) for n in graph.nodes}
     nodes = {n.node_id: n for n in graph.nodes}
     outgoing, order = defaultdict(list), TopologicalSorter()
     for nid in nodes:
@@ -580,7 +582,8 @@ def compile_physical_layout(
         _place(graph, bench, result, beam_radius_mm, anchors)
         # Walkoff normalization can swap ordinary and extraordinary channel labels.
         placed_nodes = [n.model_copy(update={"params": dict(c.params)}) for n, c in zip(graph.nodes, comps)]
-        routed = trace_connections(placed_nodes, {c.id: (c.x, c.y) for c in comps}, open_inputs(graph))
+        routed = trace_connections(placed_nodes, {c.id: (c.x, c.y) for c in comps}, open_inputs(graph),
+                                   TopologicalSorter() if graph.family=="reciprocal_loop" else None)
         result.metrics["routes"] = [e.model_dump() for e in routed]
         if graph.family == "bd_array":
             _clear_parallel_rails(result, bench, routed, beam_radius_mm)

@@ -1,3 +1,4 @@
+import { FrontierScorecard } from './FrontierPanels';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { BenchmarkReport, TaskSpec } from '../types';
@@ -95,10 +96,12 @@ export function BenchmarksView({ tasks }: { tasks: TaskSpec[] }) {
           <div>
             <h1 className="page-title">RLVR 并发评测中心与集成接口</h1>
             <p className="page-desc">
-              验证不同策略在 L1–L4 量子光学环境上的 Pass@1 区分度、防作弊硬约束拦截率与高并发 Rollout 吞吐，并直接接入 Gymnasium、MCP 或 Docker 训练集群。
+              L5 比较从零搭建的实验通过率，L1–L4 记录各层级的任务完成率与运行成本。
             </p>
           </div>
         </div>
+
+        <FrontierScorecard />
 
         {/* Benchmark Runner Bar */}
         <div className="panel-surface" style={{ marginBottom: 16 }}>

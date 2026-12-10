@@ -379,7 +379,7 @@ export function OpticalBenchCanvas({
         onDragOver={handleDragOver}
         onDrop={handleDrop}
         role="img"
-        aria-label="16 by 9 M6 Quantum Optical Breadboard"
+        aria-label={`${bench.width} × ${bench.height} M6 光学面包板`}
       >
         <defs>
           <filter id="beamGlow" x="-20%" y="-20%" width="140%" height="140%">

@@ -15,6 +15,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from liangguang.tasks.frontier import check_calibration
 from liangguang.core.catalog import get_component_meta
 from liangguang.core.optical_graph import OpticalGraph, LayoutConflict
 from liangguang.physics.layout import compile_physical_layout
@@ -293,6 +294,7 @@ class LiangGuangEnv:
             "remaining_steps": obs.remaining_steps,
             "done": obs.done,
             "grid": [obs.bench.width, obs.bench.height],
+            **({"public_protocol": obs.target_metadata} if obs.tier == TaskTier.L5 else {}),
             "components": [
                 {
                     "id": c.id,
@@ -354,6 +356,9 @@ class LiangGuangEnv:
         resimulate = True
         terminal_submit = False
 
+        editing = at in {ActionType.PLACE_COMPONENT, ActionType.SET_PARAM, ActionType.BATCH_EDIT}
+        guarded = spec.tier == TaskTier.L5 and editing
+        previous = self.bench.model_copy(deep=True) if guarded else None
         layout_conflicts = []
         try:
             if at == ActionType.APPLY_OPTICAL_GRAPH:
@@ -417,6 +422,8 @@ class LiangGuangEnv:
                     )
                 if any(c.severity == "error" for c in layout_conflicts):
                     raise ValueError("; ".join(c.message for c in layout_conflicts))
+                if spec.tier == TaskTier.L5:
+                    check_calibration(candidate, spec.task_id)
                 # Complete the simulation before swapping either half of the episode state.
                 integration = 0.005 if spec.hide_exact_probs else self.bench.integration_time_s
                 candidate.integration_time_s = self.bench.integration_time_s
@@ -444,6 +451,8 @@ class LiangGuangEnv:
                     comp_id = f"{comp_id}_{uuid.uuid4().hex[:4]}"
                 meta = get_component_meta(ctype)
                 merged_params = dict(meta.default_params)
+                if spec.task_id.endswith("chiral_dissipation") and ctype == ComponentType.PPKTP:
+                    merged_params["spdc_mode"] = "entangled"
                 merged_params.update(dict(p.get("params") or {}))
                 comp = ComponentSpec(
                     id=comp_id,
@@ -557,6 +566,8 @@ class LiangGuangEnv:
                                 comp_id = f"{comp_id}_{uuid.uuid4().hex[:4]}"
                             meta = get_component_meta(ctype)
                             merged = dict(meta.default_params)
+                            if spec.task_id.endswith("chiral_dissipation") and ctype == ComponentType.PPKTP:
+                                merged["spdc_mode"] = "entangled"
                             merged.update(dict(op.get("params") or {}))
                             self.bench.components.append(
                                 ComponentSpec(
@@ -738,7 +749,17 @@ class LiangGuangEnv:
                 terminal_submit = True
                 msg = "Submitted optical bench solution for RLVR verification."
 
+            if guarded:
+                check_calibration(self.bench, spec.task_id)
+                if len(self.bench.components)>spec.max_total_components:
+                    raise ValueError("Total component budget exhausted.")
+                simulation = self.engine.simulate(self.bench,seed=step_seed)
+                self.last_sim = simulation
+                self._counts_available = False
+                resimulate = False
         except Exception as exc:
+            if previous is not None:
+                self.bench = previous
             action_ok = False
             msg = str(exc)
             if at == ActionType.APPLY_OPTICAL_GRAPH:
@@ -762,11 +783,13 @@ class LiangGuangEnv:
 
         if not self._is_sandbox():
             if terminal_submit:
+                self.done = True
                 verification = self.verify()
                 reward = verification.total_reward
                 terminated = True
                 self.done = True
             elif self.step_count >= spec.max_steps or (spec.max_photon_budget and self.photons_used > spec.max_photon_budget):
+                self.done = True
                 verification = self.verify()
                 reward = verification.total_reward
                 truncated = True
@@ -843,6 +866,8 @@ class LiangGuangEnv:
             self.last_verification = report
             return report
 
+        if self.task.spec.tier == TaskTier.L5 and not self.done:
+            raise ValueError("Submit the blind episode before requesting its held-out score.")
         report = self.verifier.verify(
             task=self.task,
             bench=self.bench,

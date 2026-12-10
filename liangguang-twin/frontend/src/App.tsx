@@ -141,18 +141,19 @@ export default function App() {
   useEffect(() => {
     const boot = async () => {
       try {
-        const [cat, pre, papers, ws, tks] = await Promise.all([
+        const [cat, pre, papers, ws, tks, frontier] = await Promise.all([
           api.getCatalog(),
           api.getPresets(),
-          api.getPaperTemplates(),
+          api.getPaperTemplates().catch(() => []),
           api.listWorkspaces().catch(() => [] as SharedWorkspaceSummary[]),
           api.getTasks(42),
+          api.getFrontierTasks(),
         ]);
         setCatalog(cat);
         setPresets(pre);
         setPaperTemplates(papers);
         setSharedDesigns(ws);
-        setTasks(tks);
+        setTasks([...tks,...frontier]);
         await startSession({ nextMode: 'sandbox', nextPreset: 'quantum_walk_3step', nextSeed: 42 });
       } catch (err) {
         showToast(err instanceof Error ? err.message : '无法连接物理仿真后端', 'err');
@@ -418,7 +419,7 @@ export default function App() {
             <IconOptics /> 前沿光学与标定
           </button>
           <button className={`nav-tab ${page === 'curriculum' ? 'active' : ''}`} onClick={() => setPage('curriculum')}>
-            <IconCurriculum /> 任务题库 (15)
+            <IconCurriculum /> 任务题库 ({tasks.length})
           </button>
           <button className={`nav-tab ${page === 'trajectories' ? 'active' : ''}`} onClick={() => setPage('trajectories')}>
             <IconTrajectory /> 轨迹与数据
@@ -524,10 +525,12 @@ export default function App() {
                     style={{ maxWidth: 310 }}
                     onChange={(e) => void startSession({ nextMode: 'challenge', nextTask: e.target.value })}
                   >
-                    {tasks.map((t) => (
-                      <option key={t.task_id} value={t.task_id}>
-                        {t.title}
-                      </option>
+                    {['L1', 'L2', 'L3', 'L4', 'L5'].map(tier => (
+                      <optgroup key={tier} label={tier === 'L5' ? 'L5 · 薛鹏组前沿从零搭建 (6)' : tier}>
+                        {tasks.filter(task => task.tier === tier).map(task =>
+                          <option key={task.task_id} value={task.task_id}>{task.title}</option>
+                        )}
+                      </optgroup>
                     ))}
                   </select>
                   <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11.5, color: 'var(--text-secondary)' }}>
@@ -592,9 +595,9 @@ export default function App() {
               )}
               {mode === 'challenge' && (
                 <>
-                  <button className="btn" disabled={busy} onClick={() => void handleAutoSolve()}>
+                  {obs.tier !== 'L5' && <button className="btn" disabled={busy} onClick={() => void handleAutoSolve()}>
                     物理专家演示
-                  </button>
+                  </button>}
                   <button
                     className="btn btn-primary"
                     disabled={busy || obs.done}

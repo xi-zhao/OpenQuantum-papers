@@ -1327,9 +1327,9 @@ class OpenAICompatibleLLMAgent(BaseAgent):
             {
                 "role": "system",
                 "content": (
-                    "You are an expert free-space quantum optics experimentalist controlling a 16x9 optical bench.\n"
+                    f"You are an expert free-space quantum optics experimentalist controlling a {obs.bench.width}x{obs.bench.height} optical bench.\n"
                     "Respond with a JSON object: {\"thought\": \"...\", \"action_type\": \"...\", \"params\": {...}}.\n"
-                    "Available action_types: place_component, remove_component, move_component, set_param, "
+                    "Available action_types: apply_optical_graph (params.graph), batch_edit (params.operations), place_component, remove_component, move_component, set_param, "
                     "rotate_component, measure_counts, scan_waveplate, measure_chsh, submit_tomography, "
                     "submit_estimate, submit_chsh, submit_solution."
                 ),
@@ -1341,6 +1341,8 @@ class OpenAICompatibleLLMAgent(BaseAgent):
         if not self.api_key:
             raise RuntimeError("OPENAI_API_KEY is not set for OpenAICompatibleLLMAgent.")
         compact_obs = {
+            "target_metadata": obs.target_metadata,
+            "dangling_beams": [b.model_dump() for b in obs.dangling_beams],
             "step": obs.step,
             "remaining_steps": obs.remaining_steps,
             "remaining_components": obs.remaining_components,
@@ -1381,6 +1383,9 @@ class OpenAICompatibleLLMAgent(BaseAgent):
             params=parsed.get("params", {}),
             thought=parsed.get("thought", ""),
         )
+
+
+LLMToolUseAgent = OpenAICompatibleLLMAgent
 
 
 def create_agent(agent_name: str, **kwargs: Any) -> BaseAgent:

@@ -23,6 +23,7 @@ from liangguang.core.types import (
     TaskSpec,
     TaskTier,
 )
+from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 from liangguang.physics.jones import bloch_to_rho, bloch_to_state, hwp_matrix, qwp_matrix, state_vector
 from liangguang.physics.presets import (
     preset_bell_chsh,
@@ -1208,10 +1209,12 @@ TASK_REGISTRY: dict[str, Callable[[int], TaskInstance]] = {
 
 
 def build_task_instance(task_id: str, seed: int = 42) -> TaskInstance:
-    if task_id not in TASK_REGISTRY:
-        raise ValueError(f"Unknown task_id '{task_id}'. Available tasks: {list(TASK_REGISTRY.keys())}")
-    return TASK_REGISTRY[task_id](seed)
+    builder = TASK_REGISTRY.get(task_id) or FRONTIER_TASK_REGISTRY.get(task_id)
+    if builder is None:
+        raise ValueError(f"Unknown task_id '{task_id}'")
+    return builder(seed)
 
 
-def list_task_specs(seed: int = 42) -> list[TaskSpec]:
-    return [builder(seed).spec for builder in TASK_REGISTRY.values()]
+def list_task_specs(seed: int = 42, include_frontier: bool = False) -> list[TaskSpec]:
+    registry = TASK_REGISTRY | FRONTIER_TASK_REGISTRY if include_frontier else TASK_REGISTRY
+    return [builder(seed).spec for builder in registry.values()]

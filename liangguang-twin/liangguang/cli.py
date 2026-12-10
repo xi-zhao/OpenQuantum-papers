@@ -63,6 +63,17 @@ def tasks(tier: Optional[str] = typer.Option(None, help="Filter by tier: L1, L2,
     console.print(table)
 
 
+@app.command(name="frontier-eval")
+def frontier_eval(tasks: str = "l5_bian_sic_povm,l5_gao_yang_lee_mzi", seeds: str = "42,101",
+                  out: Path = Path("data/benchmarks"), max_sim_calls: int = 12000, max_steps: int = 80):
+    """Evaluate three blind design strategies on identical resource ceilings."""
+    from liangguang.agents.frontier_benchmark import run_frontier_ablation, save_report
+    result = run_frontier_ablation([t.strip() for t in tasks.split(",")],
+                                   [int(s) for s in seeds.split(",")], max_sim_calls, max_steps)
+    save_report(result, out)
+    console.print((out / "l5_ablation_report.md").read_text())
+
+
 @app.command(name="eval")
 def evaluate(
     agents: str = typer.Option("random,heuristic,expert", help="Comma-separated agent names"),

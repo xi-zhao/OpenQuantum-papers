@@ -169,7 +169,7 @@ export interface VerificationReport {
 export interface Observation {
   episode_id: string;
   task_id: string;
-  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'SANDBOX';
+  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'SANDBOX';
   seed: number;
   step: number;
   max_steps: number;
@@ -485,7 +485,7 @@ export interface TaskSpec {
   task_id: string;
   title: string;
   title_en: string;
-  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'SANDBOX';
+  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'SANDBOX';
   category: string;
   description: string;
   goal_summary: string;
@@ -979,4 +979,19 @@ export interface ContextualityTradeoffResult {
     chsh_at_90deg: number;
   };
   sweep: Array<{ theta_deg: number; chi_kcbs: number; s_chsh: number; monogamy_sum: number }>;
+}
+
+export interface DualBlueprint {
+  schematic_svg: string;
+  physical_mm_svg: string;
+  physical_layout_summary: {
+    metrics: {logical_node_count: number; physical_optic_count: number};
+    conflicts: {code: string; message: string}[];
+  };
+}
+
+export interface FrontierReport {
+  rows: {task_id: string; solver_name: string; n: number; physics_pass_rate: number;
+    manufacturable_pass_rate: number; build_ready_rate: number; mean_sim_calls: number;
+    failure_taxonomy: Record<string, number>}[];
 }

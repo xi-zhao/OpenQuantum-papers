@@ -86,6 +86,12 @@ def list_tasks() -> str:
 
 
 @mcp.tool()
+def list_frontier_tasks() -> str:
+    """List public contracts for six blind blank-board challenges."""
+    return json.dumps([s.model_dump() for s in list_task_specs(include_frontier=True) if s.tier.value == "L5"], ensure_ascii=False)
+
+
+@mcp.tool()
 def list_equipment() -> str:
     """List all 13 laboratory free-space quantum optics components and their parameter schemas."""
     items = [meta.model_dump() for meta in COMPONENT_CATALOG.values()]
@@ -529,8 +535,11 @@ def export_lab_blueprint(
 # ---------------------------------------------------------------------------
 
 @mcp.tool()
-def list_shared_designs(created_by: str | None = None) -> str:
+def list_shared_designs(created_by: str | None = None, session_id: str | None = None) -> str:
     """List saved optical designs in the shared Human-Agent workspace (`data/workspaces/`)."""
+    contexts = [_get_session(session_id)] if session_id else _SESSIONS.values()
+    if any(e.task.spec.blind_mode and not e.done for e in contexts):
+        raise ValueError("Workspace discovery is disabled for blind episodes.")
     return json.dumps(_WORKSPACES.list_summaries(created_by=created_by), ensure_ascii=False, indent=2)
 
 

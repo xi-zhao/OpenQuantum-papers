@@ -44,7 +44,7 @@ class OpticalEdge(StrictModel):
 
 class OpticalGraph(StrictModel):
     graph_id: str = Field(min_length=1)
-    family: Literal["bd_array", "mzi", "entangled_dual_arm", "general"] = "general"
+    family: Literal["bd_array", "mzi", "entangled_dual_arm", "general", "reciprocal_loop"] = "general"
     breadboard_stock: Stock = "16x9"
     nodes: list[OpticalNode] = Field(default_factory=list, max_length=36 * 14)
     edges: list[OpticalEdge] = Field(default_factory=list, max_length=4 * 36 * 14)
@@ -100,7 +100,7 @@ def open_inputs(graph):
     return sorted({e.src_node for e in graph.edges} - destinations - sources)
 
 
-def trace_connections(nodes, positions, open_entrances=()):
+def trace_connections(nodes, positions, open_entrances=(), direction_order=None):
     """Trace nearest intersections independently of input polarization or intensity."""
     grid = {positions[n.node_id]: n for n in nodes}
     if not grid:
@@ -127,6 +127,12 @@ def trace_connections(nodes, positions, open_entrances=()):
             while xmin <= x <= xmax and ymin <= y <= ymax:
                 dest = grid.get((x, y))
                 if dest:
+                    if direction_order is not None:
+                        # The engine passes returning light through the source substrate.
+                        if dest.type == T.PPKTP:
+                            x, y = x + sx, y + sy
+                            continue
+                        direction_order.add((dest.node_id, direction, next_arm), (n.node_id, d, arm))
                     if dest.type in (T.BS, T.PBS):
                         dp = "in_a" if sx else "in_b"
                     else:
@@ -258,6 +264,35 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
                 [n.node_id for n in group],
                 "Beam center span exceeds the shared clear aperture.",
             )
+    if graph.family == "reciprocal_loop":
+        # A common-path loop visits the same physical optic from two directions.
+        # Only the graph of (optic, incidence, arm) must be acyclic.
+        pos = {n.node_id: (n.stage_hint, n.rail) for n in graph.nodes}
+        if (
+            any(None in xy or min(xy) < 0 for xy in pos.values())
+            or len(set(pos.values())) != len(pos)
+            or len(set(resolved.values())) != len(graph.nodes)
+        ):
+            issue("LOOP_PLACEMENT", [], "Assign distinct non-negative physical positions.")
+        elif not conflicts:
+            order = TopologicalSorter()
+            actual = trace_connections(graph.nodes, pos, direction_order=order)
+            if sorted(e.model_dump_json() for e in graph.edges) != sorted(
+                e.model_dump_json() for e in actual
+            ):
+                issue("LOOP_ROUTING", [], "Edges disagree with the traced counterpropagating rays.")
+            try:
+                tuple(order.static_order())
+            except CycleError:
+                issue("CYCLIC_GRAPH", [], "An incidence mode is fed back into itself.")
+            if any(n.type == T.BD for n in graph.nodes):
+                issue("LOOP_WALKOFF", [], "Folded-loop stock does not support displaced rail packing.")
+        return GraphValidation(
+            valid=not conflicts,
+            logical_node_count=len(graph.nodes),
+            physical_optic_count=len(physical),
+            conflicts=conflicts,
+        )
     seen, inputs = {}, defaultdict(list)
     order = TopologicalSorter()
     for e in graph.edges:
@@ -328,7 +363,9 @@ def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
             )
         )
     family = "bd_array" if any(n.type == T.BD for n in nodes) else "general"
-    if any(n.params.get("spdc_mode") == "entangled" for n in nodes):
+    if any(n.slot_id or n.params.get("slot_id") for n in nodes):
+        family = "reciprocal_loop"
+    elif any(n.params.get("spdc_mode") == "entangled" for n in nodes):
         family = "entangled_dual_arm"
     elif sum(n.type == T.BS for n in nodes) >= 2:
         family = "mzi"
@@ -354,7 +391,10 @@ def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
     )
     graph.protocol.update(retain_walkoff=True, retain_stage_setting=True)
     graph.edges = trace_connections(
-        nodes, {n.node_id: (n.stage_hint, n.rail) for n in nodes}, meta.get("open_inputs", ())
+        nodes,
+        {n.node_id: (n.stage_hint, n.rail) for n in nodes},
+        meta.get("open_inputs", ()),
+        TopologicalSorter() if graph.family == "reciprocal_loop" else None,
     )
     return graph
 
@@ -456,6 +496,7 @@ def add_polarization_analyzer(
     prefix="an_",
     reflected_clearance=1,
     orientation="\\",
+    with_fc_smf=True,
 ):
     col = _next(graph)
     nodes = []
@@ -473,7 +514,7 @@ def add_polarization_analyzer(
         )
     )
     sign = 1 if orientation == "\\" else -1
-    for i, t in enumerate((T.FC, T.SMF, T.APD), 1):
+    for i, t in enumerate((T.FC, T.SMF, T.APD) if with_fc_smf else (T.APD,), 1):
         for port, x, y in [("t", col + i, rail), ("r", col, rail + sign * (reflected_clearance + i - 1))]:
             nodes.append(
                 OpticalNode(

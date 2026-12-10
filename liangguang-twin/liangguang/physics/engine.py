@@ -187,6 +187,7 @@ class QuantumOpticsEngine:
         integration_time_s: float | None = None,
         deterministic_counts: bool = False,
         path_trace: dict | None = None,
+        blocked_incidence: tuple[str, Direction] | None = None,
     ) -> SimulationResult:
         rng = np.random.default_rng(seed)
         int_time = float(integration_time_s if integration_time_s is not None else bench.integration_time_s)
@@ -369,6 +370,10 @@ class QuantumOpticsEngine:
 
             for (cx, cy, cdir, arm), group in merged_buckets.items():
                 comp = grid.get((cx, cy))
+                if comp is not None and (comp.id, cdir) == blocked_incidence:
+                    for packet in group:
+                        terminate("beam_dump", packet, comp.id)
+                    continue
                 if comp is not None and comp.type == ComponentType.APD:
                     acc = detectors[comp.id]
                     if acc.arm == "auto":

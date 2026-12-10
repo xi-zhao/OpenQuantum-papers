@@ -88,6 +88,11 @@ class ImportBenchRequest(BaseModel):
     bench: BenchState
 
 
+class FrontierBenchmarkRequest(BaseModel):
+    tasks: list[str] = Field(default_factory=lambda: ["l5_bian_sic_povm","l5_gao_yang_lee_mzi"], min_length=1,max_length=6)
+    seeds: list[int] = Field(default_factory=lambda: [42,101], min_length=1,max_length=32)
+
+
 class BenchmarkRequest(BaseModel):
     task_ids: list[str] | None = None
     seeds: list[int] = Field(default_factory=lambda: [42, 101])
@@ -311,11 +316,32 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         return list_paper_templates()
 
     @app.get("/api/tasks")
-    def get_tasks(seed: int = 42, tier: str | None = None) -> list[dict[str, Any]]:
-        specs = list_task_specs(seed=seed)
+    def get_tasks(seed: int = 42, tier: str | None = None, include_frontier: bool = False) -> list[dict[str, Any]]:
+        specs = list_task_specs(seed=seed, include_frontier=include_frontier)
         if tier:
             specs = [s for s in specs if s.tier.value == tier.upper()]
         return [s.model_dump() for s in specs]
+
+    @app.get("/api/frontier/benchmark/latest")
+    def latest_frontier():
+        import json
+        path = bench_history_file.with_name("l5_ablation_report.json")
+        report = json.loads(path.read_text()) if path.exists() else {"rows": []}
+        return {k:v for k,v in report.items() if k!="runs"}
+
+    @app.post("/api/frontier/benchmark")
+    def run_frontier(req: FrontierBenchmarkRequest = FrontierBenchmarkRequest()):
+        from liangguang.agents.frontier_benchmark import run_frontier_ablation, save_report
+        try:
+            report = run_frontier_ablation(req.tasks, req.seeds)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        save_report(report, bench_history_file.parent)
+        return {k:v for k,v in report.items() if k!="runs"}
+
+    @app.get("/api/frontier/tasks")
+    def frontier_tasks():
+        return get_tasks(tier="L5", include_frontier=True)
 
     @app.post("/api/sessions")
     def create_session(req: CreateSessionRequest) -> dict[str, Any]:
@@ -330,7 +356,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
                 model_name=req.model_name,
             )
             sessions[obs.episode_id] = env
-            v = None if env.task.spec.hide_exact_probs else env.verify()
+            v = None if env.task.spec.hide_exact_probs or env.task.spec.blind_mode else env.verify()
             return {
                 "session_id": obs.episode_id,
                 "observation": obs.model_dump(),
@@ -373,7 +399,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
 
         # Live preview verification for non-hidden tasks so the UI verifier gauge updates live
         live_v = env.last_verification
-        if live_v is None and env.task is not None and not env.task.spec.hide_exact_probs:
+        if live_v is None and env.task is not None and not env.task.spec.hide_exact_probs and not env.task.spec.blind_mode:
             live_v = env.verify()
 
         return {
@@ -400,7 +426,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/sessions/{session_id}/verify")
     def verify_session(session_id: str) -> dict[str, Any]:
         env = get_env(session_id)
-        if env.task.spec.hide_exact_probs and not env.done:
+        if (env.task.spec.hide_exact_probs or env.task.spec.blind_mode) and not env.done:
             raise HTTPException(status_code=403, detail="Submit the blind episode to obtain verification.")
         report = env.verify()
         return report.model_dump()
@@ -408,7 +434,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/sessions/{session_id}/save-trajectory")
     def save_session_trajectory(session_id: str) -> dict[str, Any]:
         env = get_env(session_id)
-        if env.task.spec.hide_exact_probs and not env.done:
+        if (env.task.spec.hide_exact_probs or env.task.spec.blind_mode) and not env.done:
             raise HTTPException(status_code=403, detail="Complete the blind episode before exporting verification.")
         if env.last_verification is None:
             env.verify()
@@ -550,7 +576,10 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         }
 
     @app.get("/api/workspaces")
-    def list_workspaces(created_by: str | None = None) -> list[dict[str, Any]]:
+    def list_workspaces(created_by: str | None = None, session_id: str | None = None) -> list[dict[str, Any]]:
+        contexts = [get_env(session_id)] if session_id else sessions.values()
+        if any(e.task.spec.blind_mode and not e.done for e in contexts):
+            raise HTTPException(status_code=403,detail="Workspace discovery is disabled for blind episodes.")
         return workspaces.list_summaries(created_by=created_by)
 
     @app.post("/api/workspaces")
@@ -690,6 +719,8 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         if env._is_sandbox():
             raise HTTPException(status_code=400, detail="Auto-solve is only available in RLVR Challenge Mode.")
         assert env.task is not None
+        if env.task.spec.blind_mode and req.agent_name.strip().lower() in ("expert","physics-expert","physics-expert-solver"):
+            raise HTTPException(status_code=403,detail="Expert demonstrations are disabled for blind tasks.")
         # Reset fresh copy of same task & seed with selected agent
         agent = create_agent(req.agent_name)
         obs = env.reset(
