@@ -895,6 +895,7 @@ body,
   background: var(--accent-soft);
 }
 
+.data-table th.num-col,
 .num-col {
   text-align: right;
   font-family: var(--font-mono);

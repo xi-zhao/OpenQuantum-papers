@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { AdvancedOpticsView, type AdvancedSubTab } from './components/AdvancedOpticsView';
+import type { DesignKey } from './types';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CurriculumView } from './components/CurriculumView';
 import { InspectorPanel, type InspectorTabId } from './components/InspectorPanel';
@@ -351,6 +352,27 @@ export default function App() {
     await startSession({ nextMode: 'sandbox', nextPreset: paperId });
     setInspectorTab('lab');
     showToast(`已将论文光路 ${paperId} 载入 2D M6 实验台并开启分步搭建引导`);
+  };
+
+  const handleLoadDesign = async (key: DesignKey) => {
+    const { bench } = await api.getFrontierDesign(key);
+    const sandbox = await api.createSession({ preset_id: 'blank', seed: key.seed, actor_type: 'human' });
+    const res = await api.importBench(sandbox.session_id, bench);
+    setSessionId(sandbox.session_id);
+    setMode('sandbox');
+    setSeed(key.seed);
+    setPresetId('blank');
+    setObs(res.observation);
+    setVerification(res.verification);
+    setSimMeta(res.simulation_meta);
+    setManufacturability(null);
+    setActiveStageId(null);
+    setSelectedId(null);
+    setArmedType(null);
+    setActiveHardwareProfile('ideal');
+    setThoughtDraft('');
+    setInspectorTab('lab');
+    setPage('bench');
   };
 
   const handleOpenTrajectoryOnBench = async (episodeId: string, stepIdx: number) => {
@@ -901,7 +923,7 @@ export default function App() {
         <TrajectoriesView onOpenTrajectoryOnBench={(epId, stepIdx) => void handleOpenTrajectoryOnBench(epId, stepIdx)} />
       )}
 
-      {page === 'benchmarks' && <BenchmarksView tasks={tasks} />}
+      {page === 'benchmarks' && <BenchmarksView tasks={tasks} onLoad={handleLoadDesign} />}
 
       {page === 'validation' && (
         <ValidationView

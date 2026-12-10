@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -330,14 +331,80 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             specs = [s for s in specs if s.tier.value == tier.upper()]
         return [s.model_dump() for s in specs]
 
+    frontier_path = bench_history_file.with_name("l5_ablation_report.json")
+    frontier_files = (
+        frontier_path,
+        frontier_path.parent / "quick" / frontier_path.name,
+    )
+
+    def public_frontier_report(report):
+        keys = ("task_id", "solver_name", "seed", "verification_hash")
+        return {
+            **{k: v for k, v in report.items() if k != "runs"},
+            "design_keys": [
+                {k: run[k] for k in keys}
+                for run in report.get("runs", [])
+                if run["build_ready"]
+            ],
+        }
+
     @app.get("/api/frontier/benchmark/latest")
     def latest_frontier():
-        import json
-        path = bench_history_file.with_name("l5_ablation_report.json")
-        if not path.exists():
-            path = path.parent / "quick" / path.name
-        report = json.loads(path.read_text()) if path.exists() else {"rows": []}
-        return {k:v for k,v in report.items() if k!="runs"}
+        for path in frontier_files:
+            if path.is_file():
+                return public_frontier_report(json.loads(path.read_text()))
+        return public_frontier_report({"rows": []})
+
+    @app.get("/api/frontier/benchmark/design")
+    def get_frontier_design(
+        task_id: str,
+        solver_name: str,
+        seed: int,
+        session_id: str | None = None,
+        verification_hash: str | None = None,
+    ):
+        if any(
+            env.task.spec.blind_mode and not env.done for env in list(sessions.values())
+        ):
+            raise HTTPException(
+                403, "Benchmark designs are disabled during blind episodes."
+            )
+        if session_id:
+            get_env(session_id)
+        for path in frontier_files:
+            if path.is_file():
+                for run in json.loads(path.read_text()).get("runs", []):
+                    if (
+                        run["build_ready"]
+                        and run["task_id"] == task_id
+                        and run["solver_name"] == solver_name
+                        and run["seed"] == seed
+                        and (
+                            verification_hash is None
+                            or run["verification_hash"] == verification_hash
+                        )
+                    ):
+                        return {
+                            k: run[k]
+                            for k in (
+                                "task_id",
+                                "solver_name",
+                                "seed",
+                                "verification_hash",
+                                "bench",
+                                "metrics",
+                            )
+                        }
+        raise HTTPException(404, "Passed benchmark design not found.")
+
+    @app.get("/api/rl/learning-proof")
+    def learning_proof():
+        path = bench_history_file.with_name("rl_learning_proof.json")
+        return (
+            json.loads(path.read_text())
+            if path.is_file()
+            else {"experiments": {}, "training": {}}
+        )
 
     @app.post("/api/frontier/benchmark")
     def run_frontier(req: FrontierBenchmarkRequest = FrontierBenchmarkRequest()):
@@ -350,7 +417,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         if set(req.tasks) != set(ALL_FRONTIER):
             directory = directory / "quick"
         save_report(report, directory)
-        return {k:v for k,v in report.items() if k!="runs"}
+        return public_frontier_report(report)
 
     @app.get("/api/frontier/tasks")
     def frontier_tasks():

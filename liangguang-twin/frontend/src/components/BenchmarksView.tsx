@@ -1,7 +1,7 @@
-import { FrontierScorecard } from './FrontierPanels';
+import { FrontierScorecard, RLLearningProofCard } from './FrontierPanels';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { BenchmarkReport, TaskSpec } from '../types';
+import type { BenchmarkReport, DesignKey, TaskSpec } from '../types';
 
 const SDK_SNIPPETS: Record<string, string> = {
   gym: `from liangguang.env import GymnasiumOpticalEnv
@@ -43,7 +43,7 @@ docker compose run --rm liangguang \\
   liangguang export --fmt dpo --out data/exports/dpo_pairs.jsonl`,
 };
 
-export function BenchmarksView({ tasks }: { tasks: TaskSpec[] }) {
+export function BenchmarksView({ tasks, onLoad }: { tasks: TaskSpec[]; onLoad: (key: DesignKey) => Promise<void> }) {
   const [selectedAgents, setSelectedAgents] = useState<string[]>(['random', 'heuristic', 'expert']);
   const [seedsStr, setSeedsStr] = useState('42, 101');
   const [tierScope, setTierScope] = useState<'ALL' | 'L1' | 'L2' | 'L3' | 'L4'>('ALL');
@@ -101,7 +101,8 @@ export function BenchmarksView({ tasks }: { tasks: TaskSpec[] }) {
           </div>
         </div>
 
-        <FrontierScorecard />
+        <FrontierScorecard onLoad={onLoad} />
+        <RLLearningProofCard />
 
         {/* Benchmark Runner Bar */}
         <div className="panel-surface" style={{ marginBottom: 16 }}>

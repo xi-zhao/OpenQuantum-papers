@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { DualBlueprint, FrontierReport } from '../types';
+import type { DesignKey, DualBlueprint, FrontierReport, LearningProof } from '../types';
 
 export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; step: number }) {
   const [drawings, setDrawings] = useState<DualBlueprint | null>(null);
@@ -80,14 +80,19 @@ export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; ste
 const names: Record<string,string> = {
   raw_grid_blind: '裸网格+逃逸反馈', graph_layout_blind: '端口图+布局', graph_bilevel_blind: '端口图+SciPy内优化'
 };
-const tasks: Record<string,string> = {l5_bian_sic_povm: '四面体 SIC-POVM', l5_gao_yang_lee_mzi: '杨–李 MZI'};
+const primaryTasks = ['l5_bian_sic_povm', 'l5_gao_yang_lee_mzi'];
+const tasks: Record<string, string> = {
+  l5_bian_sic_povm: '四面体 SIC-POVM', l5_gao_yang_lee_mzi: '杨–李 MZI',
+  l5_xue_revival_qw: '量子行走复现', l5_xiao_nhse_walk: '非厄米趋肤行走',
+  l5_zhu_quantum_switch: '单次黑箱量子开关', l5_gao_chiral_dissipation: '手性耗散光学循环',
+};
 const causes: Record<string,string> = {
   topology_mismatch: '光路拓扑', opl_mismatch: '光程失配', layout_infeasible: '布局冲突',
   shortcut_violation: '对照失败', budget_exceeded: '预算耗尽', physics_mismatch: '物理误差'
 };
-export function FrontierScorecard() {
+export function FrontierScorecard({ onLoad }: { onLoad: (key: DesignKey) => Promise<void> }) {
   const [report,setReport] = useState<FrontierReport | null>(null);
-  const [busy,setBusy] = useState(false);
+  const [pending, setPending] = useState('');
   const [error,setError] = useState('');
   useEffect(() => {
     let active = true;
@@ -95,16 +100,39 @@ export function FrontierScorecard() {
       .catch(e => { if (active) setError(String(e)); });
     return () => { active = false; };
   }, []);
-  async function run() {
-    setBusy(true); setError('');
-    try { setReport(await api.runFrontierBenchmark()); }
+  async function run(full: boolean) {
+    setPending(full ? 'full' : 'quick');
+    setError('');
+    try {
+      const update = await api.runFrontierBenchmark(full ? Object.keys(tasks) : primaryTasks);
+      setReport(previous => {
+        if (full || !previous) return update;
+        return {
+          rows: [...update.rows, ...previous.rows.filter(row => !primaryTasks.includes(row.task_id))],
+          design_keys: [...update.design_keys, ...previous.design_keys.filter(key => !primaryTasks.includes(key.task_id))],
+        };
+      });
+    } catch (err) { setError(String(err)); }
+    finally { setPending(''); }
+  }
+  async function loadDesign(key: DesignKey) {
+    setError('');
+    setPending(key.verification_hash);
+    try { await onLoad(key); }
     catch (err) { setError(String(err)); }
-    finally { setBusy(false); }
+    finally { setPending(''); }
   }
   return <div className="panel-surface" style={{ marginBottom: 16 }}>
     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12, flexWrap: 'wrap', gap: 8 }}>
       <strong style={{ fontSize: 13.5 }}>L5 空台从零设计等预算盲测 (三重分母通过率)</strong>
-      <button className="btn btn-primary btn-sm" disabled={busy} onClick={run}>{busy ? '正在测评…' : '重跑 SIC 与杨–李盲测'}</button>
+      <div className="toolbar-group">
+        <button className="btn btn-sm" disabled={!!pending} onClick={() => run(false)}>
+          {pending === 'quick' ? '正在重跑主任务…' : '快速重跑 2 项主任务'}
+        </button>
+        <button className="btn btn-primary btn-sm" disabled={!!pending} onClick={() => run(true)}>
+          {pending === 'full' ? '正在重跑全部任务…' : '重跑全部 6 题'}
+        </button>
+      </div>
     </div>
     {error && <p role="alert" style={{ color: 'var(--status-fail)', fontSize: 12 }}>{error}</p>}
     {!report?.rows.length ? <p style={{ fontSize: 12.5, color: 'var(--text-secondary)' }}>{report ? '运行测评后显示三个通过率。' : '正在读取最近结果…'}</p> :
@@ -119,9 +147,12 @@ export function FrontierScorecard() {
             <th className="num-col">双蓝图可搭</th>
             <th className="num-col">平均仿真次数</th>
             <th>失败原因</th>
+            <th>通过样本</th>
           </tr>
         </thead>
-        <tbody>{report.rows.map(r => <tr key={r.task_id + r.solver_name}>
+        <tbody>{report.rows.map(r => {
+          const design = report.design_keys.find(key => key.task_id === r.task_id && key.solver_name === r.solver_name);
+          return <tr key={r.task_id + r.solver_name}>
           <td style={{ fontWeight: 600 }}>{tasks[r.task_id] || r.task_id}</td>
           <td>{names[r.solver_name] || r.solver_name}</td>
           <td className="num-col">{r.n}</td>
@@ -141,7 +172,49 @@ export function FrontierScorecard() {
           <td style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
             {Object.entries(r.failure_taxonomy).filter(([, n]) => n > 0).map(([key, n]) => (causes[key] || key) + ' × ' + n).join('，') || '—'}
           </td>
-        </tr>)}</tbody>
+          <td>{r.build_ready_rate > 0 && design &&
+            <button className="btn btn-sm" disabled={!!pending} onClick={() => loadDesign(design)}>
+              {pending === design.verification_hash ? '正在载入…' : '载入实验台'}
+            </button>}</td>
+        </tr>})}</tbody>
       </table></div>}
   </div>;
+}
+
+const policies: Record<string, string> = {
+  random_masked: '掩码随机', policy_untrained: '训练前', policy_ppo_sparse: 'PPO · 稀疏 RLVR',
+  policy_ppo_shaped: 'PPO · 势能塑形', policy_ppo_trained: 'PPO · 主动测量',
+};
+
+export function RLLearningProofCard() {
+  const [proof, setProof] = useState<LearningProof | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    api.getLearningProof().then(data => { if (active) setProof(data); })
+      .catch(err => { if (active) setError(String(err)); });
+    return () => { active = false; };
+  }, []);
+  return <section className="panel-surface" style={{ marginBottom: 16 }}>
+    <strong>数值策略训练 · 留出集对照</strong>
+    {error && <p role="alert">{error}</p>}
+    {!error && !proof && <p role="status">正在读取训练结果…</p>}
+    {proof && !Object.keys(proof.experiments).length && <p>暂无训练记录。</p>}
+    {proof && Object.entries(proof.experiments).map(([task, splits]) =>
+      <div key={task} style={{ overflowX: 'auto' }}>
+        <h3>{task === 'design' ? '未见目标光路合成' : '有限光子主动层析'}</h3>
+        <table className="data-table"><thead><tr>
+          <th>留出集</th><th>策略</th>
+          {['种子数', '通过率', '平均净回报', '平均保真度', '无效动作率'].map(h => <th key={h} className="num-col">{h}</th>)}
+        </tr></thead><tbody>
+          {Object.entries(splits).flatMap(([split, rows]) => Object.entries(rows).map(([name, row]) =>
+            <tr key={split + name}>
+              <td>{split === 'topology' ? '双波片拓扑' : '同域新种子'}</td><td>{policies[name] || name}</td>
+              <td className="num-col">{row.n}</td><td className="num-col">{(100*row.pass_rate).toFixed(1)}%</td>
+              <td className="num-col">{row.mean_return.toFixed(4)}</td><td className="num-col">{row.mean_fidelity.toFixed(4)}</td>
+              <td className="num-col">{(100*row.invalid_action_rate).toFixed(1)}%</td>
+            </tr>))}
+        </tbody></table>
+      </div>)}
+  </section>;
 }

@@ -990,7 +990,28 @@ export interface DualBlueprint {
   };
 }
 
+export interface DesignKey {
+  task_id: string;
+  solver_name: string;
+  seed: number;
+  verification_hash: string;
+}
+
+export interface LearningMetrics {
+  n: number;
+  pass_rate: number;
+  mean_return: number;
+  mean_fidelity: number;
+  mean_physics_score: number;
+  invalid_action_rate: number;
+}
+
+export interface LearningProof {
+  experiments: Record<string, Record<string, Record<string, LearningMetrics>>>;
+}
+
 export interface FrontierReport {
+  design_keys: DesignKey[];
   rows: {task_id: string; solver_name: string; n: number; physics_pass_rate: number;
     manufacturable_pass_rate: number; build_ready_rate: number; mean_sim_calls: number;
     failure_taxonomy: Record<string, number>}[];

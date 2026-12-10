@@ -1,5 +1,5 @@
 import type {
-  AlignmentGuide, DualBlueprint, FrontierReport,
+  AlignmentGuide, DualBlueprint, FrontierReport, DesignKey, LearningProof,
   BenchState,
   BenchmarkReport,
   BosonSamplingResult,
@@ -49,7 +49,14 @@ export const api = {
   getFrontierTasks: () => request<TaskSpec[]>('/api/frontier/tasks'),
   getDualBlueprint: (id: string) => request<DualBlueprint>(`/api/sessions/${id}/dual-blueprint`),
   getFrontierBenchmark: () => request<FrontierReport>('/api/frontier/benchmark/latest'),
-  runFrontierBenchmark: () => request<FrontierReport>('/api/frontier/benchmark', {method: 'POST'}),
+  runFrontierBenchmark: (tasks: string[]) => request<FrontierReport>('/api/frontier/benchmark', {
+    method: 'POST', body: JSON.stringify({ tasks }),
+  }),
+  getFrontierDesign: (key: DesignKey) => {
+    const query = new URLSearchParams({ ...key, seed: String(key.seed) });
+    return request<{ bench: BenchState }>(`/api/frontier/benchmark/design?${query}`);
+  },
+  getLearningProof: () => request<LearningProof>('/api/rl/learning-proof'),
   getCatalog: () => request<ComponentMeta[]>('/api/catalog'),
   getPresets: () => request<PresetInfo[]>('/api/presets'),
   getPaperTemplates: () => request<PaperTemplateInfo[]>('/api/paper-templates'),
