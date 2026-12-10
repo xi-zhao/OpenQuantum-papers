@@ -68,6 +68,7 @@ from liangguang.validation.runner import generate_markdown_report, run_full_vali
 
 
 class CreateSessionRequest(BaseModel):
+    bench_size: tuple[int, int] | None = None
     task_id: str | None = None
     preset_id: str | None = "quantum_walk_3step"
     seed: int = 42
@@ -289,7 +290,10 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         ]
 
     @app.get("/api/paper-templates")
-    def get_paper_templates() -> list[dict[str, Any]]:
+    def get_paper_templates(session_id: str | None = None) -> list[dict[str, Any]]:
+        contexts = [get_env(session_id)] if session_id else sessions.values()
+        if any(e.task.spec.blind_mode and not e.done for e in contexts):
+            raise HTTPException(status_code=403, detail="Paper discovery is disabled for blind episodes.")
         return list_paper_templates()
 
     @app.get("/api/tasks")
@@ -304,6 +308,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
         try:
             env = LiangGuangEnv()
             obs = env.reset(
+                bench_size=req.bench_size,
                 task_id=req.task_id,
                 preset_id=req.preset_id,
                 seed=req.seed,
@@ -311,12 +316,12 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
                 model_name=req.model_name,
             )
             sessions[obs.episode_id] = env
-            v = env.verify() if not env._is_sandbox() else env.verify()
+            v = None if env.task.spec.hide_exact_probs else env.verify()
             return {
                 "session_id": obs.episode_id,
                 "observation": obs.model_dump(),
-                "verification": v.model_dump(),
-                "simulation_meta": {
+                "verification": v.model_dump() if v else None,
+                "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                     "spdc_mode": env.last_sim.spdc_mode,
                     "total_detected_prob": env.last_sim.total_detected_prob,
                     "energy_conserved": env.last_sim.energy_conserved,
@@ -367,7 +372,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "verification": live_v.model_dump() if live_v else None,
             "trajectory_saved": saved_path is not None,
             "steps_recorded": len(env.trajectory_steps),
-            "simulation_meta": {
+            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                 "spdc_mode": env.last_sim.spdc_mode,
                 "total_detected_prob": env.last_sim.total_detected_prob,
                 "energy_conserved": env.last_sim.energy_conserved,
@@ -381,12 +386,16 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/sessions/{session_id}/verify")
     def verify_session(session_id: str) -> dict[str, Any]:
         env = get_env(session_id)
+        if env.task.spec.hide_exact_probs and not env.done:
+            raise HTTPException(status_code=403, detail="Submit the blind episode to obtain verification.")
         report = env.verify()
         return report.model_dump()
 
     @app.post("/api/sessions/{session_id}/save-trajectory")
     def save_session_trajectory(session_id: str) -> dict[str, Any]:
         env = get_env(session_id)
+        if env.task.spec.hide_exact_probs and not env.done:
+            raise HTTPException(status_code=403, detail="Complete the blind episode before exporting verification.")
         if env.last_verification is None:
             env.verify()
         traj = env.get_trajectory()
@@ -477,6 +486,8 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/sessions/{session_id}/sweep-2d")
     def session_sweep_2d(session_id: str, req: Sweep2DRequest) -> dict[str, Any]:
         env = get_env(session_id)
+        if not env._is_sandbox():
+            raise HTTPException(status_code=403, detail="This design tool requires a sandbox session.")
         try:
             xr = (req.x_min, req.x_max) if (req.x_min is not None and req.x_max is not None) else None
             yr = (req.y_min, req.y_max) if (req.y_min is not None and req.y_max is not None) else None
@@ -498,6 +509,8 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
     @app.post("/api/sessions/{session_id}/inverse-design")
     def session_inverse_design(session_id: str, req: InverseDesignRequest) -> dict[str, Any]:
         env = get_env(session_id)
+        if not env._is_sandbox():
+            raise HTTPException(status_code=403, detail="This design tool requires a sandbox session.")
         try:
             res = inverse_design_bench(
                 env.bench.sanitized(),
@@ -575,7 +588,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "design": item.model_dump(),
             "observation": obs.model_dump(),
             "verification": env.verify().model_dump(),
-            "simulation_meta": {
+            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                 "spdc_mode": env.last_sim.spdc_mode,
                 "total_detected_prob": env.last_sim.total_detected_prob,
                 "energy_conserved": env.last_sim.energy_conserved,
@@ -617,7 +630,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "source_model_name": traj.model_name,
             "observation": obs.model_dump(),
             "verification": env.verify().model_dump(),
-            "simulation_meta": {
+            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                 "spdc_mode": env.last_sim.spdc_mode,
                 "total_detected_prob": env.last_sim.total_detected_prob,
                 "energy_conserved": env.last_sim.energy_conserved,
@@ -645,7 +658,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "session_id": session_id,
             "profile_id": req.profile_id,
             "observation": obs.model_dump(),
-            "simulation_meta": {
+            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                 "spdc_mode": env.last_sim.spdc_mode,
                 "total_detected_prob": env.last_sim.total_detected_prob,
                 "energy_conserved": env.last_sim.energy_conserved,
@@ -687,7 +700,7 @@ def create_app(trajectory_dir: str | Path = "data/trajectories", frontend_dist: 
             "observation": obs.model_dump(),
             "verification": env.last_verification.model_dump() if env.last_verification else None,
             "trajectory": traj.model_dump(),
-            "simulation_meta": {
+            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                 "spdc_mode": env.last_sim.spdc_mode,
                 "total_detected_prob": env.last_sim.total_detected_prob,
                 "energy_conserved": env.last_sim.energy_conserved,

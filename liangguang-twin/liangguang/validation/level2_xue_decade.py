@@ -29,6 +29,7 @@ with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     import qutip as qt
 
+from liangguang.physics.paper_benches import _build_general_split_step_bench
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.quantum_switch import (
@@ -40,90 +41,6 @@ from liangguang.physics.quantum_switch import (
 
 def _tvd(p: list[float], q: list[float]) -> float:
     return 0.5 * sum(abs(a - b) for a, b in zip(p, q))
-
-
-def _ry_two_hwp_angles(theta_rad: float) -> tuple[float, float]:
-    """Exact optical decomposition of R_y(theta) = exp(-i (theta/2) sigma_y) via two HWPs: H(0) @ H(-theta/4)."""
-    return math.degrees(-theta_rad / 4.0), 0.0
-
-
-def _build_general_split_step_bench(
-    steps: int,
-    theta1_fn: Callable[[int, int], float],
-    theta2_fn: Callable[[int, int], float],
-    gamma_fn: Callable[[int, int], float] | None = None,
-    phase_deg_fn: Callable[[int, int], float] | None = None,
-    init_pol: str = "H",
-) -> BenchState:
-    """Build a real 13-device (PPKTP, DM, IF, HWP, BD, PPBS, APD) non-Hermitian split-step QW bench.
-
-    Implements U(t) = R_2(x,t) * S_2 * G(x,t) * R_1(x,t) * S_1 on sites x in [-steps, +steps],
-    where:
-      - S_1 shifts |H> to x-1, |V> stays
-      - S_2 shifts |V> to x+1, |H> stays
-      - G(x,t) applies PPBS loss exp(-2*gamma) on |V> (or exp(+2*gamma) relative to |H> when gamma < 0)
-      - phase_deg_fn(t, x) injects step/site-dependent BD relative phase (for dephasing or magnetic flux).
-    """
-    y0 = steps + 2
-    comps: list[ComponentSpec] = [
-        ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=y0, params={"emit_dir": "E", "initial_pol": init_pol}),
-        ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0, params={"transmission_810": 1.0}),
-        ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.0, "peak_transmission": 1.0}),
-    ]
-    col = 3
-    for st in range(steps):
-        # Active sites at start of step st: x in [-st, st]
-        for x in range(-st, st + 1):
-            y = y0 + x
-            g = gamma_fn(st, x) if gamma_fn else 0.0
-            if abs(g) > 1e-9:
-                th_t = 1.0 if g >= 0 else math.exp(4.0 * g)
-                tv_t = math.exp(-4.0 * g) if g >= 0 else 1.0
-                comps.append(
-                    ComponentSpec(
-                        id=f"g_{st}_{x}",
-                        type=ComponentType.PBS,
-                        x=col,
-                        y=y,
-                        params={"t_h": th_t, "t_v": tv_t, "beam_dump_reflected": True, "transmission": 1.0},
-                    )
-                )
-            a1, b1 = _ry_two_hwp_angles(theta1_fn(st, x))
-            comps.append(ComponentSpec(id=f"r1a_{st}_{x}", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": a1, "transmission": 1.0}))
-            comps.append(ComponentSpec(id=f"r1b_{st}_{x}", type=ComponentType.HWP, x=col + 2, y=y, params={"angle_deg": b1, "transmission": 1.0}))
-            ph = phase_deg_fn(st, x) if phase_deg_fn else 0.0
-            comps.append(
-                ComponentSpec(
-                    id=f"bd1_{st}_{x}",
-                    type=ComponentType.BD,
-                    x=col + 3,
-                    y=y,
-                    params={"displaced_pol": "H", "displacement_dir": -1, "phase_offset_deg": ph, "transmission": 1.0},
-                )
-            )
-        # After S_1 (H shifts -1), active sites span [-st-1, st]
-        for x in range(-st - 1, st + 1):
-            y = y0 + x
-            comps.append(
-                ComponentSpec(
-                    id=f"bd2_{st}_{x}",
-                    type=ComponentType.BD,
-                    x=col + 4,
-                    y=y,
-                    params={"displaced_pol": "V", "displacement_dir": 1, "transmission": 1.0},
-                )
-            )
-        # After S_2 (V shifts +1), active sites span [-st-1, st+1]
-        for x in range(-st - 1, st + 2):
-            y = y0 + x
-            a2, b2 = _ry_two_hwp_angles(theta2_fn(st, x))
-            comps.append(ComponentSpec(id=f"r2a_{st}_{x}", type=ComponentType.HWP, x=col + 5, y=y, params={"angle_deg": a2, "transmission": 1.0}))
-            comps.append(ComponentSpec(id=f"r2b_{st}_{x}", type=ComponentType.HWP, x=col + 6, y=y, params={"angle_deg": b2, "transmission": 1.0}))
-        col += 7
-
-    for x in range(-steps, steps + 1):
-        comps.append(ComponentSpec(id=f"apd_{x}", type=ComponentType.APD, x=col + 1, y=y0 + x))
-    return BenchState(width=col + 4, height=2 * steps + 5, components=comps)
 
 
 def _qutip_general_split_step(

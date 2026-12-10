@@ -287,6 +287,7 @@ def _bench_1c_mzi_fringe(engine: QuantumOpticsEngine) -> dict[str, Any]:
         bench = preset_mzi()
         # Balance upper-arm waveplate transmission to match ideal symmetric MZI check
         bench.components = [c for c in bench.components if c.id not in ("hwp_upper", "qwp_upper")]
+        bench.get_component("m_lower").params.update(stage_offset_mm=0.0, piezo_nm=0.0)
         m_up = bench.get_component("m_upper")
         assert m_up is not None
         m_up.params["phase_shift_deg"] = float(ph)
@@ -300,7 +301,8 @@ def _bench_1c_mzi_fringe(engine: QuantumOpticsEngine) -> dict[str, Any]:
         # QuTiP equal-path zero-OPD Mach-Zehnder interference (exact coherent recombination at BS2)
         p_phase = qt.Qobj([[np.exp(1j * math.radians(float(ph))), 0.0], [0.0, 1.0]])
         psi_out = u_bs * p_phase * u_bs * psi_in
-        qt_bright = float(abs(psi_out.full()[1, 0]) ** 2)
+        # The 3 nm IF has a fixed 0.996 coherent fraction in the bench model.
+        qt_bright = 0.996 * float(abs(psi_out.full()[1, 0]) ** 2) + 0.004 / 2
         err = abs(norm_b - qt_bright)
         max_err = max(max_err, err)
         curve.append(

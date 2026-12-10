@@ -65,6 +65,7 @@ class GymnasiumOpticalEnv(gym.Env):
             task_id=str(tid) if tid else None,
             preset_id=str(preset_opt) if preset_opt else None,
             seed=ep_seed,
+            bench_size=opts.get("bench_size"),
             actor_type=str(opts.get("actor_type", self.actor_type)),
             model_name=str(opts.get("model_name", self.model_name)),
         )

@@ -18,6 +18,7 @@ from typing import Any
 
 import numpy as np
 
+from liangguang.physics.paper_benches import build_bell_collective_bench
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.lab_engineering import (
@@ -103,46 +104,13 @@ def _eval_s3_1_zhou2025_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
 
 def _eval_s3_2_hou2018_sim2real(engine: QuantumOpticsEngine) -> dict[str, Any]:
     """Hou et al. (USTC), Nature Communications 9, 1414 (2018): Published exp F = 0.9946 ± 0.0002."""
-    def make_bell_bench(bell_state: str) -> BenchState:
-        comps: list[ComponentSpec] = [
-            ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=2, params={"emit_dir": "E", "initial_pol": "H"}),
-            ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=2),
-            ComponentSpec(id="if", type=ComponentType.IF, x=2, y=2, params={"center_nm": 810.0, "fwhm_nm": 2.5}),
-            ComponentSpec(id="prep_h", type=ComponentType.HWP, x=3, y=2, params={"angle_deg": 22.5}),
-            ComponentSpec(
-                id="prep_bd",
-                type=ComponentType.BD,
-                x=4,
-                y=2,
-                params={"displaced_pol": "V", "displacement_dir": 1, "phase_offset_deg": 180.0 if bell_state in ("phi_minus", "psi_minus") else 0.0},
-            ),
-        ]
-        if bell_state in ("psi_plus", "psi_minus"):
-            comps.append(ComponentSpec(id="p_sw2", type=ComponentType.HWP, x=5, y=2, params={"angle_deg": 45.0}))
-            comps.append(ComponentSpec(id="p_sw3", type=ComponentType.HWP, x=5, y=3, params={"angle_deg": 45.0}))
-        comps.extend(
-            [
-                ComponentSpec(id="cnot_2", type=ComponentType.BD, x=7, y=2, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="cnot_3", type=ComponentType.BD, x=7, y=3, params={"displaced_pol": "V", "displacement_dir": -1}),
-                ComponentSpec(id="h_phi", type=ComponentType.HWP, x=8, y=2, params={"angle_deg": 22.5}),
-                ComponentSpec(id="h_psi", type=ComponentType.HWP, x=8, y=3, params={"angle_deg": 22.5}),
-                ComponentSpec(id="ro_phi", type=ComponentType.BD, x=9, y=2, params={"displaced_pol": "V", "displacement_dir": -1}),
-                ComponentSpec(id="ro_psi", type=ComponentType.BD, x=9, y=3, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="apd_phi_minus", type=ComponentType.APD, x=12, y=1),
-                ComponentSpec(id="apd_phi_plus", type=ComponentType.APD, x=12, y=2),
-                ComponentSpec(id="apd_psi_plus", type=ComponentType.APD, x=12, y=3),
-                ComponentSpec(id="apd_psi_minus", type=ComponentType.APD, x=12, y=4),
-            ]
-        )
-        return BenchState(width=14, height=6, components=comps)
-
     expected = {
         "phi_plus": "apd_phi_plus",
         "phi_minus": "apd_phi_minus",
         "psi_plus": "apd_psi_plus",
         "psi_minus": "apd_psi_minus",
     }
-    benches = {st: make_bell_bench(st) for st in expected}
+    benches = {st: build_bell_collective_bench(st) for st in expected}
 
     ideal_f = float(
         np.mean(

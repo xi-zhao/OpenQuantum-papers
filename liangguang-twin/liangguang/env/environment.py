@@ -73,6 +73,7 @@ class LiangGuangEnv:
         self.done: bool = False
         self.photons_used: int = 0
         self.integration_used_s: float = 0.0
+        self._counts_available = False
         self.scan_count: int = 0
         self.submitted_payload: dict[str, Any] = {}
         self.last_sim: SimulationResult = SimulationResult()
@@ -96,8 +97,11 @@ class LiangGuangEnv:
         seed: int = 42,
         actor_type: str = "agent",
         model_name: str = "unknown",
+        bench_size: tuple[int, int] | None = None,
     ) -> Observation:
         """Reset environment to either a parameterized RLVR task or a free-build sandbox preset."""
+        if bench_size is not None and (task_id or tuple(bench_size) not in {(16, 9), (24, 9), (28, 9), (32, 12)}):
+            raise ValueError("Choose a stocked sandbox breadboard: 16×9, 24×9, 28×9, or 32×12.")
         self.episode_id = f"ep_{uuid.uuid4().hex[:12]}"
         self.seed = int(seed)
         self.step_count = 0
@@ -122,6 +126,11 @@ class LiangGuangEnv:
         else:
             pid = preset_id or "quantum_walk_3step"
             bench = build_preset(pid)
+            if bench_size is not None:
+                width, height = bench_size
+                if any(c.x >= width or c.y >= height for c in bench.components):
+                    raise ValueError("Selected breadboard is too small for the preset.")
+                bench.width, bench.height = width, height
             self.bench = bench
             self.task = TaskInstance(
                 spec=TaskSpec(
@@ -146,6 +155,7 @@ class LiangGuangEnv:
 
         self._init_component_ids = {c.id for c in self.bench.components}
         self.last_sim = self.engine.simulate(self.bench, seed=self.seed)
+        self._counts_available = False
         return self.observe()
 
     def _is_sandbox(self) -> bool:
@@ -185,8 +195,8 @@ class LiangGuangEnv:
                         signal_rate_hz=0.0,
                         pump_leakage_hz=0.0,
                         dark_count_hz=a.dark_count_hz,
-                        total_rate_hz=round(a.counts / max(a.integration_time_s, 1e-4), 2),
-                        counts=a.counts,
+                        total_rate_hz=round(a.counts / max(a.integration_time_s, 1e-4), 2) if self._counts_available else 0.0,
+                        counts=a.counts if self._counts_available else 0,
                         integration_time_s=a.integration_time_s,
                         visibility_local=0.0,
                         stokes=StokesVector(),
@@ -206,24 +216,34 @@ class LiangGuangEnv:
                         exact_prob=0.0,
                         true_rate_hz=0.0,
                         accidental_rate_hz=0.0,
-                        counts=c.counts,
+                        counts=c.counts if self._counts_available else 0,
                     )
                 )
             else:
                 sanitized_coinc.append(c.model_copy(deep=True))
 
-        sanitized_beams = self.last_sim.beams
+        geom = self.last_sim
+        if hide:
+            key = _bench_hash(self.bench)
+            if key != getattr(self, "_geometry_hash", None):
+                self._public_geometry = self.engine.simulate(self.bench.sanitized(), deterministic_counts=True)
+                self._geometry_hash = key
+            geom = self._public_geometry
+        sanitized_beams = geom.beams
         if hide:
             # Mask polarization color & exact intensity on hidden-state tasks so visual cues cannot leak hidden Bloch state
             sanitized_beams = [
                 b.model_copy(
                     update={
-                        "pol_label": "PUMP" if b.pol_label == "PUMP" else "SUPER",
+                        "pol_label": "SUPER",
+                        "intensity": 0.5,
+                        "wavelength_nm": 810.0,
+                        "coherence": 0.0,
                         "h_fraction": 0.5,
                         "v_fraction": 0.5,
                     }
                 )
-                for b in self.last_sim.beams
+                for b in geom.beams
             ]
 
         return Observation(
@@ -236,12 +256,15 @@ class LiangGuangEnv:
             done=self.done,
             bench=self.bench.sanitized(),
             beams=sanitized_beams,
+            dangling_beams=[b.model_copy(update={"pol_label": "SUPER", "intensity": 0.5}) if hide else b
+                            for b in geom.dangling_beams],
+            port_accounting={} if hide else dict(self.last_sim.port_accounting),
             apds=sanitized_apds,
             coincidences=sanitized_coinc,
             global_visibility=0.0 if hide else self.last_sim.global_visibility,
-            pump_suppression_ok=self.last_sim.pump_suppression_ok,
-            snr_db=round(self.last_sim.snr_db, 2),
-            warnings=list(self.last_sim.warnings),
+            pump_suppression_ok=False if hide else self.last_sim.pump_suppression_ok,
+            snr_db=0.0 if hide else round(self.last_sim.snr_db, 2),
+            warnings=[] if hide else list(self.last_sim.warnings),
             remaining_steps=max(0, spec.max_steps - self.step_count),
             photons_used=self.photons_used,
             max_photon_budget=spec.max_photon_budget,
@@ -279,6 +302,8 @@ class LiangGuangEnv:
                 }
                 for c in obs.bench.components
             ],
+            "dangling_beams": [b.model_dump() for b in obs.dangling_beams],
+            "port_accounting": obs.port_accounting,
             "apds": [
                 {
                     "id": a.detector_id,
@@ -390,9 +415,9 @@ class LiangGuangEnv:
                 updates = dict(p.get("params") or {})
                 if "param" in p and "value" in p:
                     updates[str(p["param"])] = p["value"]
+                if not self._is_sandbox() and set(updates).intersection(comp.locked_params):
+                    raise ValueError(f"Cannot modify locked parameters on '{cid}'.")
                 for k, v in updates.items():
-                    if (k in comp.locked_params) and not self._is_sandbox():
-                        raise ValueError(f"Parameter '{k}' on locked component '{cid}' cannot be modified.")
                     # Normalize numeric string enums like displacement_dir
                     if k == "displacement_dir":
                         v = int(v)
@@ -405,6 +430,8 @@ class LiangGuangEnv:
                 if comp is None:
                     raise ValueError(f"Component '{cid}' not found.")
                 if comp.type in (ComponentType.HWP, ComponentType.QWP):
+                    if "angle_deg" in comp.locked_params and not self._is_sandbox():
+                        raise ValueError(f"Waveplate angle on {cid} is locked.")
                     delta = float(p.get("delta_deg", 15.0))
                     cur = float(comp.params.get("angle_deg", 0.0))
                     comp.params["angle_deg"] = round((cur + delta) % 180.0, 2)
@@ -514,7 +541,7 @@ class LiangGuangEnv:
             elif at == ActionType.DIAGNOSE_BENCH:
                 from liangguang.physics.manufacturability import diagnose_bench_manufacturability
 
-                diag = diagnose_bench_manufacturability(self.bench, self.engine, compact=True)
+                diag = diagnose_bench_manufacturability(self.bench.sanitized(), self.engine, compact=True)
                 resimulate = False
                 msg = (
                     f"Manufacturability verdict={diag['summary']['verdict']} "
@@ -533,6 +560,7 @@ class LiangGuangEnv:
                         f"({max(0.0, spec.max_integration_s - self.integration_used_s):.3f}s)."
                     )
                 self.last_sim = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=int_t)
+                self._counts_available = True
                 counts_step = sum(a.counts for a in self.last_sim.apds)
                 self.photons_used += counts_step
                 self.integration_used_s += int_t
@@ -541,15 +569,16 @@ class LiangGuangEnv:
 
             elif at == ActionType.SCAN_WAVEPLATE:
                 cid = str(p["component_id"])
-                num_pts = int(p.get("num_points", 37))
+                num_pts = max(5, min(91, int(p.get("num_points", 37))))
                 int_t = float(p.get("integration_time_s", 0.05 if spec.hide_exact_probs else 0.5))
+                if not 0.0001 <= int_t <= 10:
+                    raise ValueError("Invalid scan integration time.")
+                total_scan_t = int_t * num_pts
                 if spec.max_integration_s > 0:
-                    total_scan_t = int_t * num_pts
                     if self.integration_used_s + total_scan_t > spec.max_integration_s + 1e-6:
                         raise ValueError(
                             f"Scan requires {total_scan_t:.2f}s integration, exceeding remaining budget."
                         )
-                    self.integration_used_s += total_scan_t
                 scan = run_waveplate_scan(
                     self.engine,
                     self.bench,
@@ -558,10 +587,12 @@ class LiangGuangEnv:
                     seed=step_seed,
                     integration_time_s=int_t,
                 )
+                self.integration_used_s += total_scan_t
                 if spec.hide_exact_probs:
                     # Mask exact probabilities in scan if hidden-state task
                     for pt in scan.points:
                         pt.detector_probs = {}
+                        pt.coincidence_rate_hz = 0.0
                     scan.visibility_by_detector = {}
                 self.last_scan = scan
                 self.scan_count += 1
@@ -572,6 +603,8 @@ class LiangGuangEnv:
                 hwp_a = str(p.get("hwp_a_id") or "hwp_a")
                 hwp_b = str(p.get("hwp_b_id") or "hwp_b")
                 int_t = float(p.get("integration_time_s", 0.35 if spec.hide_exact_probs else 0.5))
+                if not 0.0001 <= int_t <= 10:
+                    raise ValueError("Invalid CHSH integration time.")
                 total_t = 4.0 * int_t
                 if spec.max_integration_s > 0 and (self.integration_used_s + total_t > spec.max_integration_s + 1e-6):
                     raise ValueError(f"CHSH 4-setting measurement requires {total_t:.2f}s, exceeding remaining budget.")
@@ -591,9 +624,7 @@ class LiangGuangEnv:
                     chsh.s_exact = 0.0
                 self.last_chsh = chsh
                 self.integration_used_s += total_t
-                # Account for singles counts across 4 settings
-                sim_now = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=int_t)
-                self.photons_used += 4 * sum(a.counts for a in sim_now.apds)
+                self.photons_used += chsh.sampled_singles
                 msg = f"Measured 4-setting CHSH S = {chsh.s_measured:.4f} ± {chsh.s_stderr:.4f}."
 
             elif at == ActionType.SUBMIT_TOMOGRAPHY:
@@ -638,6 +669,7 @@ class LiangGuangEnv:
             msg = str(exc)
 
         if resimulate:
+            self._counts_available = False
             # In hide_exact_probs tasks, only update beam geometry on manipulation actions without giving free high-count readouts
             sim_t = 0.005 if (spec.hide_exact_probs and at not in (ActionType.MEASURE_COUNTS, ActionType.MEASURE_COINCIDENCE)) else self.bench.integration_time_s
             self.last_sim = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=sim_t)
@@ -655,7 +687,7 @@ class LiangGuangEnv:
                 reward = verification.total_reward
                 terminated = True
                 self.done = True
-            elif self.step_count >= spec.max_steps:
+            elif self.step_count >= spec.max_steps or (spec.max_photon_budget and self.photons_used > spec.max_photon_budget):
                 verification = self.verify()
                 reward = verification.total_reward
                 truncated = True
@@ -700,7 +732,7 @@ class LiangGuangEnv:
             "message": msg,
             "verification": verification.model_dump() if verification else None,
         }
-        if at == ActionType.DIAGNOSE_BENCH and hasattr(self, "_last_diagnostics"):
+        if action_ok and at == ActionType.DIAGNOSE_BENCH and hasattr(self, "_last_diagnostics"):
             info["diagnostics"] = self._last_diagnostics
         return obs, reward, terminated, truncated, info
 

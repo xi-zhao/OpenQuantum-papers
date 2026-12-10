@@ -54,16 +54,16 @@ def fiber_birefringence_matrix(rot_deg: float, phase_deg: float) -> np.ndarray:
 def pbs_transmit_matrix(extinction_ratio: float = 1000.0, transmission: float = 0.985) -> np.ndarray:
     """PBS transmission port: transmits |H>, suppresses |V> by extinction_ratio."""
     leak = 1.0 / max(extinction_ratio, 10.0)
-    t_h = math.sqrt(max(0.0, min(1.0, transmission)))
-    t_v = math.sqrt(max(0.0, min(1.0, transmission * leak)))
+    t_h = math.sqrt(max(0.0, min(1.0, transmission) / (1 + leak)))
+    t_v = math.sqrt(max(0.0, min(1.0, transmission) * leak / (1 + leak)))
     return np.array([[t_h, 0.0], [0.0, t_v]], dtype=np.complex128)
 
 
 def pbs_reflect_matrix(extinction_ratio: float = 1000.0, transmission: float = 0.985) -> np.ndarray:
     """PBS reflection port: reflects |V>, suppresses |H> by extinction_ratio."""
     leak = 1.0 / max(extinction_ratio, 10.0)
-    r_v = math.sqrt(max(0.0, min(1.0, transmission)))
-    r_h = math.sqrt(max(0.0, min(1.0, transmission * leak)))
+    r_v = math.sqrt(max(0.0, min(1.0, transmission) / (1 + leak)))
+    r_h = math.sqrt(max(0.0, min(1.0, transmission) * leak / (1 + leak)))
     return np.array([[r_h, 0.0], [0.0, r_v]], dtype=np.complex128)
 
 

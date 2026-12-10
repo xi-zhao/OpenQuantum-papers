@@ -89,8 +89,11 @@ def list_equipment() -> str:
 
 
 @mcp.tool()
-def list_paper_templates() -> str:
+def list_paper_templates(session_id: str | None = None) -> str:
     """List all 23 Peng Xue group (2015–2026) verified 13-device paper templates loadable onto the optical bench."""
+    contexts = [_get_session(session_id)] if session_id else _SESSIONS.values()
+    if any(e.task.spec.blind_mode and not e.done for e in contexts):
+        raise ValueError("Paper discovery is disabled for blind episodes.")
     return json.dumps(_list_paper_templates(), ensure_ascii=False, indent=2)
 
 
@@ -102,6 +105,7 @@ def reset_episode(
     seed: int = 42,
     model_name: str = "mcp-agent",
     compact: bool = True,
+    bench_size: tuple[int, int] | None = None,
 ) -> str:
     """Start a new RLVR task episode, sandbox preset, or Peng Xue paper template session. Returns session_id + observation."""
     env = LiangGuangEnv()
@@ -112,6 +116,7 @@ def reset_episode(
         seed=seed,
         actor_type="agent",
         model_name=model_name,
+        bench_size=bench_size,
     )
     _SESSIONS[obs.episode_id] = env
     return json.dumps(
@@ -325,6 +330,8 @@ def diagnose_manufacturability(session_id: str, compact: bool = True) -> str:
     """Run full physical manufacturability self-check: multi-path OPL vs coherence length, mirror shift compensation,
     25 mm M6 mount collision check, 3D Gaussian clear-aperture clipping, tightest tolerances, and build score [0,1]."""
     env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("This design tool requires a sandbox session.")
     diag = diagnose_bench_manufacturability(env.bench, env.engine, compact=compact)
     return json.dumps(diag, ensure_ascii=False)
 
@@ -345,6 +352,8 @@ def sweep_2d_parameters(
 ) -> str:
     """Sweep any 2 component parameters across a 2D grid to locate high-fidelity tolerance plateaus."""
     env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("This design tool requires a sandbox session.")
     xr = (x_min, x_max) if (x_min is not None and x_max is not None) else None
     yr = (y_min, y_max) if (y_min is not None and y_max is not None) else None
     res = run_2d_parameter_sweep(
@@ -379,6 +388,8 @@ def inverse_design_experiment(
     Set apply_to_session=True (sandbox sessions) to load the optimized bench directly into the session.
     """
     env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("This design tool requires a sandbox session.")
     res = inverse_design_bench(
         env.bench,
         goal_type=goal_type,
@@ -410,6 +421,8 @@ def export_lab_blueprint(
 ) -> str:
     """Export a lab-ready 1:1 M6 Engineering Blueprint SVG + Markdown Alignment Guide SOP to disk for experimentalists."""
     env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("This design tool requires a sandbox session.")
     out_root = Path(output_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     svg = generate_blueprint_svg(env.bench, title=title, theme=theme, engine=env.engine)
@@ -453,6 +466,8 @@ def publish_shared_design(
 ) -> str:
     """Publish the current session's optical bench into the Shared Workspace so human experimentalists can open, tweak & print it in Web Studio."""
     env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("This design tool requires a sandbox session.")
     diag = diagnose_bench_manufacturability(env.bench, env.engine, compact=True)
     sim = env.last_sim
     item = _WORKSPACES.create(
@@ -515,6 +530,8 @@ def simulate_gaussian_3d(
 ) -> str:
     """Run full 3D astigmatic Gaussian ABCD propagation with real Thorlabs NIR doublets & 5 μm SMF coupling on the current bench."""
     env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("This design tool requires a sandbox session.")
     res = trace_3d_gaussian_bench(
         env.bench,
         initial_waist_um=initial_waist_um,

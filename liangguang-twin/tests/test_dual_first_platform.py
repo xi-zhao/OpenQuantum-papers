@@ -54,6 +54,7 @@ def test_opl_mismatch_detection_and_mirror_stage_compensation() -> None:
 
     # 2) P18 Yang-Lee MZI has uncompensated PPBS + 6 waveplates in lower arm (~17.8 mm)
     p18 = build_paper_bench("P18-Gao2024-YangLee")
+    p18.get_component("m_up").params["stage_offset_mm"] = 0.0
     d1 = diagnose_bench_manufacturability(p18, compact=True)
     assert d1["summary"]["opl_all_matched"] is False
     assert d1["summary"]["max_opl_mismatch_um"] > 15000.0

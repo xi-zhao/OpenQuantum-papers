@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -142,6 +142,16 @@ class BeamSegment(BaseModel):
     mode_waist_mm: float = 1.0
 
 
+class DanglingBeam(BaseModel):
+    x: int
+    y: int
+    direction: Direction
+    arm: str
+    pol_label: str
+    intensity: float
+    reason: Literal["escaped_edge", "beam_dump", "truncated"]
+
+
 class APDReadout(BaseModel):
     """Single-photon detector measurement output."""
 
@@ -190,6 +200,7 @@ class CHSHMeasurement(BaseModel):
     e_a_prime_b: float = 0.0
     e_a_prime_b_prime: float = 0.0
     s_exact: float = 0.0
+    sampled_singles: int = 0
     s_measured: float = 0.0
     s_stderr: float = 0.0
 
@@ -216,6 +227,13 @@ class SimulationResult(BaseModel):
     """Complete deterministic + Poisson-sampled physical output of a breadboard state."""
 
     spdc_mode: str = "heralded"
+    dangling_beams: list[DanglingBeam] = Field(default_factory=list)
+    # Optical instrument ends at APD entrances. QE and dead time enter count rates.
+    # Entangled pairs contribute one incident photon to each of two independent arm audits.
+    port_accounting: dict[str, float] = Field(default_factory=lambda: dict(
+        detected_prob=0.0, rejected_dump_prob=0.0, escaped_edge_prob=0.0,
+        absorption_loss_prob=0.0, truncated_prob=0.0, completeness_residual=0.0,
+    ))
     beams: list[BeamSegment] = Field(default_factory=list)
     apds: list[APDReadout] = Field(default_factory=list)
     coincidences: list[CoincidenceEntry] = Field(default_factory=list)
@@ -264,6 +282,7 @@ class TaskSpec(BaseModel):
     max_integration_s: float = 0.0
     component_budget: dict[str, int] = Field(default_factory=dict)
     max_total_components: int = 40
+    blind_mode: bool = False
     hide_exact_probs: bool = False  # True for L3 noisy active-measurement tasks
     allowed_actions: list[str] = Field(default_factory=list)
     target_metadata: dict[str, Any] = Field(default_factory=dict)
@@ -338,6 +357,8 @@ class Observation(BaseModel):
     done: bool = False
     bench: BenchState
     # Simulation output (in hide_exact_probs mode, exact_prob/hidden rho are masked)
+    dangling_beams: list[DanglingBeam] = Field(default_factory=list)
+    port_accounting: dict[str, float] = Field(default_factory=dict)
     beams: list[BeamSegment] = Field(default_factory=list)
     apds: list[APDReadout] = Field(default_factory=list)
     coincidences: list[CoincidenceEntry] = Field(default_factory=list)

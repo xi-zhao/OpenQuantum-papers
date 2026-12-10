@@ -488,6 +488,7 @@ COMPONENT_CATALOG: dict[ComponentType, ComponentMeta] = {
             "tip_tilt_mrad": 0.0,
             "yaw_tilt_mrad": 0.0,
             "phase_shift_deg": 0.0,
+            "stage_offset_mm": 0.0,
             "piezo_nm": 0.0,
             "reflectivity": 0.995,
         },
@@ -532,6 +533,10 @@ COMPONENT_CATALOG: dict[ComponentType, ComponentMeta] = {
                 max_val=180.0,
                 step=1.0,
                 unit="°",
+            ),
+            ParamSchema(
+                name="stage_offset_mm", label="镜台平移 (mm)", label_en="Translation (mm)",
+                kind="float", default=0.0, min_val=-25.0, max_val=25.0, step=0.001,
             ),
             ParamSchema(
                 name="piezo_nm",

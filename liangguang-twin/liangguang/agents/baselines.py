@@ -939,6 +939,11 @@ class PhysicsExpertAgent(BaseAgent):
                 ("HWP", 5, y0, "coin_topo", {"angle_deg": 22.5}),
                 ("BD", 6, y0, "bd_down", {"displacement_dir": 1, "displaced_pol": "V"}),
                 ("BD", 8, y0 + 1, "bd_up", {"displacement_dir": -1, "displaced_pol": "V"}),
+                # Swap polarizations and repeat the walk so both histories traverse
+                # identical ordinary and extraordinary crystal thicknesses.
+                ("HWP", 9, y0, "echo_swap", {"angle_deg": 45.0}),
+                ("BD", 10, y0, "echo_down", {"displacement_dir": 1, "displaced_pol": "V"}),
+                ("BD", 12, y0 + 1, "echo_up", {"displacement_dir": -1, "displaced_pol": "V"}),
             ]
             d["idx"] = 0
         idx = d["idx"]

@@ -17,6 +17,12 @@ from typing import Any, Callable
 
 import numpy as np
 
+from liangguang.physics.jones import qwp_matrix, hwp_matrix
+from liangguang.physics.optical_path import balance_reference
+from liangguang.physics.paper_benches import (
+    _build_general_split_step_bench, _build_split_step_bench, _decompose_su2_to_qhq,
+    build_p04, build_p05, build_p06, build_p16, build_p17, build_p19, build_p20, build_p22, floquet_coin,
+)
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.presets import preset_bell_chsh
 
@@ -35,9 +41,17 @@ class PaperTemplateSpec:
     recommended_profile: str
     builder: Callable[[], BenchState]
 
+    @property
+    def implementation_note(self) -> str:
+        historical = {
+            "P01": "原实验采用 3 mm 走离。",
+            "P02": "原实验采用 BBO、801.6 nm 光子和 2.7 mm 走离。",
+            "P22": "交互台取临界角处的三步快照，验证基准扫描五步后的费舍尔信息。",
+            "P31": "交互台在两臂分别复制 A/B 波片，演示已知操作的次序干涉。",
+            "P36": "交互台演示 Bell 源和静态滤波。验证程序比较两个局域滤波设置的条件末态，手性时间轨迹尚待实现。",
+        }
+        return "现有 13 器件库存（PPKTP 810 nm / 4 mm BD）功能等效实现。" + historical.get(self.paper_id[:3], "")
 
-def _ry_hwp_deg(theta_rad: float) -> float:
-    return round((-math.degrees(theta_rad) / 4.0) % 180.0, 2)
 
 
 def _build_1d_bd_walk(
@@ -113,165 +127,12 @@ def _build_1d_bd_walk(
     return BenchState(width=max(16, width), height=max(9, steps + 3), components=comps, integration_time_s=1.0)
 
 
-def _build_split_step_interactive(
-    steps: int,
-    theta1_fn: Callable[[int, int], float],
-    theta2_fn: Callable[[int, int], float],
-    gamma_fn: Callable[[int, int], float] | None = None,
-    phase_deg_fn: Callable[[int, int], float] | None = None,
-    init_pol: str = "H",
-    include_lens: bool = True,
-) -> BenchState:
-    """Interactive lab-ready split-step BD non-Hermitian / topological QW bench.
-
-    Uses compact single-HWP + PPBS + BD-pair steps so the full breadboard stays clean and
-    immediately readable to experimentalists while preserving exact split-step physics.
-    """
-    y0 = steps + 1
-    height = max(9, 2 * steps + 3)
-    comps: list[ComponentSpec] = [
-        ComponentSpec(
-            id="ppktp",
-            type=ComponentType.PPKTP,
-            label="PPKTP (810nm)",
-            x=0,
-            y=y0,
-            params={
-                "spdc_mode": "heralded",
-                "emit_dir": "E",
-                "initial_pol": init_pol,
-                "pump_power_mw": 12.0,
-                "pair_rate_hz": 50000.0,
-            },
-        ),
-        ComponentSpec(id="dm", type=ComponentType.DM, label="DM", x=1, y=y0, params={"orientation": "/"}),
-        ComponentSpec(id="if", type=ComponentType.IF, label="IF 810nm", x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.5}),
-    ]
-    col = 3
-    if include_lens:
-        comps.append(ComponentSpec(id="lens", type=ComponentType.LENS, label="AC254-075-B", x=col, y=y0, params={"focal_length_mm": 75.0}))
-        col += 1
-
-    active_xs = {0}
-    for st in range(steps):
-        has_loss = gamma_fn is not None and any(abs(gamma_fn(st, xp)) > 1e-9 for xp in active_xs)
-        if has_loss and gamma_fn is not None:
-            for xp in sorted(active_xs):
-                g = float(gamma_fn(st, xp))
-                if abs(g) > 1e-9:
-                    th_t = 1.0 if g >= 0 else math.exp(4.0 * g)
-                    tv_t = math.exp(-4.0 * g) if g >= 0 else 1.0
-                    comps.append(
-                        ComponentSpec(
-                            id=f"ppbs_{st}_{xp}",
-                            type=ComponentType.PBS,
-                            label=f"PPBS γ={g:.2f}",
-                            x=col,
-                            y=y0 + xp,
-                            params={"t_h": round(th_t, 4), "t_v": round(tv_t, 4), "beam_dump_reflected": True},
-                        )
-                    )
-            col += 1
-
-        # R1(theta1) via HWP(-theta1/4) + HWP(0) OR single HWP when compact
-        for xp in sorted(active_xs):
-            th1 = float(theta1_fn(st, xp))
-            comps.append(
-                ComponentSpec(
-                    id=f"r1a_{st}_{xp}",
-                    type=ComponentType.HWP,
-                    label=f"R1a({st+1},{xp})",
-                    x=col,
-                    y=y0 + xp,
-                    params={"angle_deg": _ry_hwp_deg(th1)},
-                )
-            )
-            comps.append(
-                ComponentSpec(
-                    id=f"r1b_{st}_{xp}",
-                    type=ComponentType.HWP,
-                    label=f"R1b({st+1},{xp})",
-                    x=col + 1,
-                    y=y0 + xp,
-                    params={"angle_deg": 0.0},
-                )
-            )
-        col += 2
-
-        # S1: BD shifts |H> by -1 (or +1)
-        after_s1: set[int] = set()
-        for xp in sorted(active_xs):
-            ph = float(phase_deg_fn(st, xp)) if phase_deg_fn else 0.0
-            comps.append(
-                ComponentSpec(
-                    id=f"bd1_{st}_{xp}",
-                    type=ComponentType.BD,
-                    label=f"BD↑{st+1}",
-                    x=col,
-                    y=y0 + xp,
-                    params={"displaced_pol": "H", "displacement_dir": -1, "phase_offset_deg": round(ph, 2)},
-                )
-            )
-            after_s1.add(xp)
-            after_s1.add(xp - 1)
-        col += 1
-
-        # S2: BD shifts |V> by +1
-        after_s2: set[int] = set()
-        for xp in sorted(after_s1):
-            comps.append(
-                ComponentSpec(
-                    id=f"bd2_{st}_{xp}",
-                    type=ComponentType.BD,
-                    label=f"BD↓{st+1}",
-                    x=col,
-                    y=y0 + xp,
-                    params={"displaced_pol": "V", "displacement_dir": 1},
-                )
-            )
-            after_s2.add(xp)
-            after_s2.add(xp + 1)
-        col += 1
-
-        # R2(theta2)
-        for xp in sorted(after_s2):
-            th2 = float(theta2_fn(st, xp))
-            comps.append(
-                ComponentSpec(
-                    id=f"r2a_{st}_{xp}",
-                    type=ComponentType.HWP,
-                    label=f"R2a({st+1},{xp})",
-                    x=col,
-                    y=y0 + xp,
-                    params={"angle_deg": _ry_hwp_deg(th2)},
-                )
-            )
-            comps.append(
-                ComponentSpec(
-                    id=f"r2b_{st}_{xp}",
-                    type=ComponentType.HWP,
-                    label=f"R2b({st+1},{xp})",
-                    x=col + 1,
-                    y=y0 + xp,
-                    params={"angle_deg": 0.0},
-                )
-            )
-        col += 2
-        active_xs = after_s2
-
-    for xp in sorted(active_xs):
-        comps.append(ComponentSpec(id=f"fc_{xp}", type=ComponentType.FC, label=f"FC({xp})", x=col, y=y0 + xp))
-        comps.append(ComponentSpec(id=f"apd_{xp}", type=ComponentType.APD, label=f"x={xp}", x=col + 1, y=y0 + xp))
-
-    return BenchState(width=max(16, col + 3), height=height, components=comps, integration_time_s=1.0)
-
-
 # ---------------------------------------------------------------------------
 # Specific non-QW Peng Xue 13-device lab architectures (SIC-POVM, MZI, ICO, Entanglement)
 # ---------------------------------------------------------------------------
 
 def _build_p02_sic_povm() -> BenchState:
-    theta_split_23 = round(math.degrees(0.5 * math.acos(math.sqrt(2.0 / 3.0))), 3)
+    theta_split_23 = math.degrees(0.5 * math.acos(math.sqrt(2.0 / 3.0)))
     return BenchState(
         width=18,
         height=9,
@@ -291,8 +152,8 @@ def _build_p02_sic_povm() -> BenchState:
             ComponentSpec(id="h3_3", type=ComponentType.HWP, label="H3b 45°", x=9, y=4, params={"angle_deg": 45.0}),
             ComponentSpec(id="bd4_2", type=ComponentType.BD, label="BD 4a", x=10, y=3, params={"displaced_pol": "V", "displacement_dir": 1}),
             ComponentSpec(id="bd4_3", type=ComponentType.BD, label="BD 4b", x=10, y=4, params={"displaced_pol": "V", "displacement_dir": 1}),
-            ComponentSpec(id="q4_3", type=ComponentType.QWP, label="Q4 36.2°", x=11, y=4, params={"angle_deg": 36.25}),
-            ComponentSpec(id="h4_3", type=ComponentType.HWP, label="H4 130.6°", x=12, y=4, params={"angle_deg": 130.62}),
+            ComponentSpec(id="q4_3", type=ComponentType.QWP, label="Q4 36.2°", x=11, y=4, params={"angle_deg": 36.24626}),
+            ComponentSpec(id="h4_3", type=ComponentType.HWP, label="H4 130.6°", x=12, y=4, params={"angle_deg": 130.62313}),
             ComponentSpec(id="bd5_3", type=ComponentType.BD, label="BD 5", x=13, y=4, params={"displaced_pol": "V", "displacement_dir": 1}),
             ComponentSpec(id="fc_0", type=ComponentType.FC, label="FC E0", x=15, y=2),
             ComponentSpec(id="fc_1", type=ComponentType.FC, label="FC E1", x=15, y=3),
@@ -307,9 +168,9 @@ def _build_p02_sic_povm() -> BenchState:
     )
 
 
-def _build_p18_yang_lee_mzi() -> BenchState:
+def build_yang_lee_mzi(matrix: np.ndarray, pol: str = "H") -> BenchState:
     """P18 Gao et al., PRL 132, 176601 (2024): Equal-path MZI probing Yang-Lee partition zeros."""
-    return BenchState(
+    bench = BenchState(
         width=18,
         height=9,
         components=[
@@ -340,6 +201,28 @@ def _build_p18_yang_lee_mzi() -> BenchState:
         ],
         integration_time_s=1.0,
     )
+
+    u, sv, vh = np.linalg.svd(matrix)
+    v_angles = _decompose_su2_to_qhq(vh)
+    u_angles = _decompose_su2_to_qhq(u)
+    for cid, angle in zip(("vq1", "vh", "vq2", "uq1", "uh", "uq2"), (*v_angles, *u_angles)):
+        bench.get_component(cid).params["angle_deg"] = angle
+    attenuation = sv[1] / sv[0]
+    bench.get_component("ppktp").params["initial_pol"] = pol
+    bench.get_component("ppbs").params["t_v"] = float(attenuation**2)
+    def qhq(angles):
+        q1, h, q2 = angles
+        return qwp_matrix(q2) @ hwp_matrix(h) @ qwp_matrix(q1)
+    compiled = qhq(u_angles) @ np.diag([1.0, attenuation]) @ qhq(v_angles)
+    bench.get_component("m_lo").params["phase_shift_deg"] = float(np.degrees(np.angle(np.vdot(compiled, matrix))))
+    return balance_reference(bench, "m_up", ("vq1", "vh", "vq2", "ppbs", "uq1", "uh", "uq2"))
+
+
+def _build_p18_yang_lee_mzi() -> BenchState:
+    from scipy.linalg import expm
+    phi = 0.38 * math.pi
+    h = np.array([[1j*math.sin(phi), math.cos(phi)], [math.cos(phi), -1j*math.sin(phi)]])
+    return build_yang_lee_mzi(expm(-0.2 * h))
 
 
 def _build_p27_context_nonlocal() -> BenchState:
@@ -471,109 +354,57 @@ def _make_p01() -> BenchState:
 
 
 def _make_p03() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: math.pi / 2.0,
-        theta2_fn=lambda _t, x: (0.75 * math.pi if x >= 0 else -0.35 * math.pi),
-        gamma_fn=lambda _t, _x: 0.25,
-        init_pol="H",
-    )
+    return _build_split_step_bench(4, -math.pi/2, -math.pi/4, 3*math.pi/4, gamma_m1=0.35, gamma_m2=0.35)
 
 
 def _make_p04() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.55 * math.pi,
-        theta2_fn=lambda _t, _x: 0.30 * math.pi,
-        gamma_fn=lambda _t, _x: 0.32,
-        init_pol="H",
-    )
+    return build_p04(3, math.pi/6, 2*math.pi/3)
 
 
 def _make_p05() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.65 * math.pi,
-        theta2_fn=lambda _t, _x: -0.25 * math.pi,
-        init_pol="D",
-    )
+    # Fixed-momentum quench from P05, time t=1.
+    import qutip as qt
+    k = 1.1781
+    prep = qt.Qobj(floquet_coin(k, -math.pi/2, -math.pi/4)).eigenstates()[1][0].full()[:, 0]
+    basis = np.column_stack((prep, [-prep[1].conj(), prep[0].conj()]))
+    return build_p05(*_decompose_su2_to_qhq(basis),
+                     *_decompose_su2_to_qhq(floquet_coin(k, -math.pi/2, 3*math.pi/4)),
+                     *_decompose_su2_to_qhq(basis.conj().T))
 
 
 def _make_p06() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.40 * math.pi,
-        theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, _x: 0.35,
-        init_pol="H",
-    )
+    import qutip as qt
+    left, values, right = np.linalg.svd((-1j * (qt.sigmax() + 1.3j * qt.sigmaz())).expm().full())
+    return build_p06("H", *_decompose_su2_to_qhq(right), (values[1]/values[0])**2, *_decompose_su2_to_qhq(left))
 
 
 def _make_p07() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.50 * math.pi,
-        theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, _x: 0.45,
-        init_pol="R",
-    )
+    return _build_split_step_bench(5, math.pi/2, math.pi/4, math.pi/4, init_pol="R", gamma_m1=0.7)
 
 
 def _make_p16() -> BenchState:
     rng = np.random.default_rng(2022)
-    disorder = {x: float(rng.uniform(-0.65 * math.pi, 0.65 * math.pi)) for x in range(-4, 5)}
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, x: 0.50 * math.pi + disorder.get(x, 0.0),
-        theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, _x: 0.45,
-        init_pol="R",
-    )
+    return build_p16(5, 0.45, math.pi/2, math.pi/4, {x: rng.uniform(-0.65*math.pi, 0.65*math.pi) for x in range(-5, 6)})
 
 
 def _make_p17() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.25 * math.pi,
-        theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, _x: 0.28,
-        phase_deg_fn=lambda t, _x: 60.0 * t,
-        init_pol="R",
-    )
+    return build_p17(3, -22.5, 0.28, 60.0)
 
 
 def _make_p19() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.35 * math.pi,
-        theta2_fn=lambda _t, _x: 0.20 * math.pi,
-        gamma_fn=lambda _t, _x: 0.40,
-        init_pol="D",
-    )
+    return build_p19(3, -31.5, 0.45)
 
 
 def _make_p20() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.50 * math.pi,
-        theta2_fn=lambda _t, x: (0.25 * math.pi if x >= 0 else -0.25 * math.pi),
-        gamma_fn=lambda _t, x: (0.45 if x >= 0 else 0.0),
-        init_pol="H",
-    )
+    return build_p20(3, 3, math.exp(-4*0.8), 0.85*math.pi, 0.12*math.pi, 0.12*math.pi)
 
 
 def _make_p22() -> BenchState:
-    return _build_split_step_interactive(
-        3,
-        theta1_fn=lambda _t, _x: 0.10 * math.pi,
-        theta2_fn=lambda _t, _x: 0.40 * math.pi,
-        gamma_fn=lambda _t, _x: 0.35,
-        init_pol="H",
-    )
+    return build_p22(3, math.exp(-4*0.3), 0.9*math.pi, 0.1*math.pi)
 
 
 def _make_p28() -> BenchState:
-    return _build_split_step_interactive(
+    return _build_general_split_step_bench(
         3,
         theta1_fn=lambda _t, _x: -0.50 * math.pi,
         theta2_fn=lambda _t, x: (-0.30 * math.pi if x <= 0 else 0.70 * math.pi),
@@ -583,42 +414,42 @@ def _make_p28() -> BenchState:
 
 
 def _make_p29() -> BenchState:
-    return _build_split_step_interactive(
+    return _build_general_split_step_bench(
         3,
         theta1_fn=lambda _t, _x: 0.25 * math.pi,
         theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, _x: 0.38,
-        init_pol="H",
+        gamma_fn=lambda _t, _x: 0.55,
+        init_pol="R",
     )
 
 
 def _make_p30() -> BenchState:
     alpha = (math.sqrt(5.0) - 1.0) / 2.0
-    return _build_split_step_interactive(
+    return _build_general_split_step_bench(
         3,
-        theta1_fn=lambda _t, x: 0.50 * math.pi + 0.35 * math.pi * math.cos(2.0 * math.pi * alpha * x),
+        theta1_fn=lambda _t, x: 0.25 * math.pi + 0.75 * math.pi * math.cos(2.0 * math.pi * alpha * x),
         theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, _x: 0.30,
-        init_pol="H",
+        gamma_fn=lambda _t, _x: 0.15,
+        init_pol="R",
     )
 
 
 def _make_p32() -> BenchState:
-    return _build_split_step_interactive(
+    return _build_general_split_step_bench(
         3,
-        theta1_fn=lambda _t, _x: 0.55 * math.pi,
-        theta2_fn=lambda _t, _x: -0.30 * math.pi,
-        gamma_fn=lambda _t, _x: 0.30,
+        theta1_fn=lambda _t, _x: 0.30 * math.pi,
+        theta2_fn=lambda _t, _x: -0.35 * math.pi,
+        gamma_fn=lambda _t, _x: 0.42,
         init_pol="D",
     )
 
 
 def _make_p33() -> BenchState:
     rng = np.random.default_rng(2026)
-    phases = {(t, x): float(rng.uniform(0.0, 360.0)) for t in range(4) for x in range(-4, 5)}
-    return _build_split_step_interactive(
+    phases = {(t, x): float(rng.uniform(-180.0, 180.0)) for t in range(4) for x in range(-4, 5)}
+    return _build_general_split_step_bench(
         3,
-        theta1_fn=lambda _t, _x: 0.50 * math.pi,
+        theta1_fn=lambda _t, _x: 0.25 * math.pi,
         theta2_fn=lambda _t, _x: 0.25 * math.pi,
         gamma_fn=lambda _t, _x: 0.45,
         phase_deg_fn=lambda t, x: phases.get((t, x), 0.0),
@@ -627,12 +458,12 @@ def _make_p33() -> BenchState:
 
 
 def _make_p34() -> BenchState:
-    return _build_split_step_interactive(
+    return _build_general_split_step_bench(
         3,
-        theta1_fn=lambda _t, _x: 0.45 * math.pi,
-        theta2_fn=lambda _t, _x: 0.25 * math.pi,
-        gamma_fn=lambda _t, x: (0.55 if x == 0 else 0.0),
-        init_pol="H",
+        theta1_fn=lambda _t, _x: 0.30 * math.pi,
+        theta2_fn=lambda _t, _x: 0.30 * math.pi,
+        gamma_fn=lambda _t, x: (0.65 if x == 0 else 0.0),
+        init_pol="R",
     )
 
 
@@ -659,7 +490,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="基于 1D BD 光子量子行走的单比特对称信息完备广义测量 (SIC-POVM)",
             short_name="2015 · 4-BD SIC-POVM",
             category="广义测量与层析",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "QWP", "BD", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "LENS", "BD", "HWP", "QWP", "FC", "APD"],
             build_highlights="5 块冰洲石 BD + 关键角度 17.63° / 36.25° / 130.62° 实现单次四端口正四面体 SIC-POVM。",
             key_observables="四端口 E0–E3 投影保真度 F > 0.998",
             recommended_profile="xue_csrc_bd",
@@ -672,7 +503,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="混合光子比特-三能级对中的量子上下文性 (KCBS) 与非局域性 (CHSH) 单配权衡",
             short_name="2016 · KCBS-CHSH 单配权衡",
             category="纠缠与量子基础",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "MIRROR", "HWP", "QWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "QWP", "PBS", "FC", "APD", "MIRROR", "BD"],
             build_highlights="PPKTP 纠缠源分双臂：Alice 端常规偏振分析，Bob 端由双级 BD 扩维为三路径 qutrit 测五角星 KCBS。",
             key_observables="χ_KCBS + S_CHSH ≤ 5.0 单配边界",
             recommended_profile="xue_csrc_bd",
@@ -685,8 +516,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="被动 PT 对称非幺正 BD 量子行走中的拓扑边界态观测",
             short_name="2017 · PT 拓扑边界态",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
-            build_highlights="x≥0 与 x<0 设不同 θ₂ 形成拓扑畴壁，PPBS 引入被动非厄米损耗 γ=0.25 仍保持边界局域峰。",
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
+            build_highlights="x≥0 与 x<0 设不同 θ₂ 形成拓扑畴壁，PPBS 引入被动非厄米损耗 γ=0.35 仍保持边界局域峰。",
             key_observables="x=0 边界局域峰显著高于平庸体相",
             recommended_profile="xue_csrc_bd",
             builder=_make_p03,
@@ -698,7 +529,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非幺正量子行走中基于逃逸光子平均位移的拓扑不变量量子化直测",
             short_name="2017 · 非幺正拓扑缠绕数",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "HWP", "BD", "PBS", "APD"],
             build_highlights="通过 PPBS 部分透射导出逃逸光子分布，直接测得量子化体拓扑缠绕数。",
             key_observables="逃逸光子平均位移收敛至量子化缠绕数",
             recommended_profile="xue_csrc_bd",
@@ -711,7 +542,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="零陈数 (C=0) 拓扑相中的反常 π-模拓扑保护边界束缚态观测",
             short_name="2018 · 零陈数反常边界态",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "HWP", "BD", "APD"],
             build_highlights="奇偶步交替施加 180° BD 相位 + 空间分域 θ₂，在 C=0 相中构造反常 π-模束缚态。",
             key_observables="x=0 畴壁处显著束缚局域概率",
             recommended_profile="xue_csrc_bd",
@@ -724,8 +555,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="光子量子行走淬火动力学中的动力学量子相变 (DQPT) 与 Loschmidt 回波零点",
             short_name="2019 · 淬火动力学相变 DQPT",
             category="动力学相变",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "FC", "APD"],
-            build_highlights="跨拓扑相界参数淬火（θ₁=0.65π, θ₂=-0.25π），由波片投影监测回波率函数非解析尖峰。",
+            devices_used=["PPKTP", "DM", "IF", "QWP", "HWP", "PBS", "APD"],
+            build_highlights="跨拓扑相界参数淬火（k=1.1781），用三组 QHQ 制备、演化和投影，监测回波率函数非解析尖峰。",
             key_observables="Loschmidt 回波率尖峰与临界时间 t_c",
             recommended_profile="xue_csrc_bd",
             builder=_make_p05,
@@ -737,7 +568,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="PT 对称异常点临界动力学：信息回流振荡 vs 不可逆衰减",
             short_name="2019 · PT 异常点临界动力学",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "QWP", "HWP", "PBS", "LENS", "APD"],
             build_highlights="调节 PPBS 损耗比 α 跨越 PT 异常点 (EP)，直接观测信息回流由振荡转为单调衰减。",
             key_observables="EP 两侧迹距离演化分化",
             recommended_profile="xue_csrc_bd",
@@ -750,8 +581,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非厄米量子动力学中的非厄米趋肤效应 (NHSE) 单向边界堆积",
             short_name="2020 · 非厄米趋肤效应 NHSE",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
-            build_highlights="最经典的非厄米分步光路：PPBS 非对称损耗 γ=0.45 + BD(H↑/V↓) 驱动概率流单向堆积至边界。",
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
+            build_highlights="最经典的非厄米分步光路：五步 PPBS 非对称损耗 γ=0.7 与同向走离 BD 驱动概率流单向堆积至边界。",
             key_observables="质心 <x> 显著单向漂移，边界态高度堆积",
             recommended_profile="xue_csrc_bd",
             builder=_make_p07,
@@ -763,8 +594,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非布洛赫 PT 对称性与广义布里渊区非布洛赫异常点 (Non-Bloch EP) 观测",
             short_name="2021 · 非布洛赫 PT 对称性",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
-            build_highlights="开放边界下通过 γ=0.38 与 θ=π/4 探测广义布里渊区 (GBZ) 非布洛赫 PT 相变阈值。",
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
+            build_highlights="开放边界下通过 γ=0.55 与 θ=π/4 探测广义布里渊区 (GBZ) 非布洛赫 PT 相变阈值。",
             key_observables="非布洛赫 PT 破缺相与实谱相分化",
             recommended_profile="xue_csrc_bd",
             builder=_make_p29,
@@ -776,7 +607,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非厄米拓扑安德森绝缘体：静态无序与非厄米趋肤效应竞争导致的逆向局域化",
             short_name="2022 · 非厄米安德森绝缘体",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="各空间格点 HWP 设定静态随机无序角 δθ(x) 与 PPBS 趋肤流竞争，观测无序压制单向漂移。",
             key_observables="无序态质心回拉、原点局域概率显著提升",
             recommended_profile="xue_csrc_bd",
@@ -789,7 +620,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非厄米准晶中的拓扑相变与迁移率边 (AAH 黄金比例准周期调制)",
             short_name="2022 · 非厄米准晶迁移率边",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="按黄金分割无理频率 α=(√5-1)/2 调制空间 HWP 角度，实现 Aubry-André-Harper 非厄米准晶。",
             key_observables="准周期局域化与迁移率边分布特征",
             recommended_profile="xue_csrc_bd",
@@ -802,7 +633,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="合成磁场 Peierls 磁通 Φ 与非厄米趋肤效应定向流的磁束缚调控",
             short_name="2023 · 合成磁场调控趋肤流",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "HWP", "PBS", "BD", "APD"],
             build_highlights="按步长线性调节 BD 俯仰相位 Φ(t)=60°·t 模拟人工 Peierls 磁通，对 NHSE 产生磁回旋抑制。",
             key_observables="Φ=π/3 显著抑制单向趋肤漂移",
             recommended_profile="xue_csrc_bd",
@@ -815,9 +646,9 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="不确定因果序 (自由空间光子量子开关) 突破确定因果序的量子电池充电增益",
             short_name="2023 · 量子开关 ICO 电池",
             category="因果序与量子开关",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "QWP", "BD", "PBS", "FC", "APD"],
-            build_highlights="纯自由空间 BD 光子量子开关：控制偏振 |+⟩ 经 BD 路由至 A→B 与 B→A 两条等光程干涉臂后再合束读出。",
-            key_observables="ICO 控制端口 |+⟩/|-⟩ 干涉对比度与电池储能增益",
+            devices_used=["PPKTP", "DM", "IF", "LENS", "BS", "MIRROR", "QWP", "HWP", "FC", "SMF", "APD"],
+            build_highlights="BS 将光子分入两条等光程臂，各臂用独立波片分别实现 AB、BA，再合束读取控制端口。",
+            key_observables="两个控制端口的相位条纹与偏振计数",
             recommended_profile="xue_csrc_bd",
             builder=_build_p31_ico_battery,
         ),
@@ -828,8 +659,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="开放量子系统杨-李量子临界性：等光程 MZI 直测配分函数 Z(β,φ) 与杨-李零点",
             short_name="2024 · 杨-李零点等光程 MZI",
             category="动力学相变",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "BS", "MIRROR", "HWP", "QWP", "PBS", "FC", "SMF", "APD"],
-            build_highlights="上臂恒等参考、下臂 Q-H-Q + PPBS + Q-H-Q SVD 非厄米演化；严控两臂 ΔOPL < 97 μm，以 (D+ - D-) 直测 Re[Z]。",
+            devices_used=["PPKTP", "DM", "IF", "LENS", "BS", "MIRROR", "QWP", "HWP", "PBS", "FC", "SMF", "APD"],
+            build_highlights="上臂恒等参考、下臂 Q-H-Q + PPBS + Q-H-Q SVD 非厄米演化；用镜台匹配群时延，以两正交输入的校准双端差分重建 Re[Z]。",
             key_observables="等光程 MZI 差分干涉直测配分函数过零点",
             recommended_profile="xue_csrc_bd",
             builder=_build_p18_yang_lee_mzi,
@@ -841,8 +672,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="耗散量子行走中的谱几何波包自加速（短时质心加速正比于复能谱环面积）",
             short_name="2024 · 谱几何波包自加速",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
-            build_highlights="非厄米分步行走初态 |D⟩ 激发复能谱环面积，观测无需外力的波包短时自加速漂移。",
+            devices_used=["PPKTP", "DM", "IF", "HWP", "PBS", "BD", "APD"],
+            build_highlights="非厄米分步行走初态 |R⟩ 激发复能谱环面积，观测无需外力的波包短时自加速漂移。",
             key_observables="质心速度随步长非线性自加速",
             recommended_profile="xue_csrc_bd",
             builder=_make_p19,
@@ -854,7 +685,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非厄米动力学中的边界爆发效应 (Edge Burst)：虚能隙闭合诱导域壁反常损耗陡峰",
             short_name="2024 · 非厄米边界爆发",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="x≥0 施损耗 γ=0.45、x<0 无损，域壁处虚能隙闭合触发异常逃逸爆发峰。",
             key_observables="域壁附近反常强概率堆积/逃逸峰",
             recommended_profile="xue_csrc_bd",
@@ -867,7 +698,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非厄米量子行走中的自归一 (Self-Normal) 与双正交 (Biorthogonal) 动力学相变",
             short_name="2025 · 双正交非厄米 DQPT",
             category="动力学相变",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="初态 |D⟩ 经非厄米淬火 (γ=0.30)，对比自归一与双正交投影下的非解析临界点。",
             key_observables="原点回波与空间概率分布非解析跃变",
             recommended_profile="xue_csrc_bd",
@@ -880,7 +711,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="非幺正量子行走临界增强量子传感：点能隙闭合临界点 (θ_c=0.10π) 处费雪信息陡增",
             short_name="2026 · 临界增强量子传感",
             category="量子传感",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="精准调谐 HWP 硬币角逼近非厄米点能隙闭合临界点 θ_c=0.10π，用 2D 相图可直观看到费雪信息陡坡。",
             key_observables="θ≈0.10π 附近经典/量子费雪信息尖峰",
             recommended_profile="xue_csrc_bd",
@@ -893,7 +724,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="全随机相位退相干下非厄米趋肤效应 (NHSE) 的鲁棒存活观测",
             short_name="2026 · 退相干鲁棒 NHSE",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="每块 BD 施加独立随机俯仰相位 φ(t,x)∈[0,360°)，检验退相干噪声下非厄米趋肤效应依然存活。",
             key_observables="强随机相位下仍保持显著单向趋肤堆积",
             recommended_profile="xue_csrc_bd",
@@ -906,7 +737,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="赝厄米单点非厄米缺陷量子行走中的无标度局域化 (ξ ∝ L 线性缩放)",
             short_name="2026 · 无标度局域化",
             category="非厄米与拓扑",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "HWP", "BD", "PBS", "FC", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "PBS", "HWP", "BD", "APD"],
             build_highlights="仅在原点 x=0 放单点 PPBS 非厄米缺陷 (γ=0.55)，其余格点全幺正，观测局域长度随系统尺寸线性缩放。",
             key_observables="单点缺陷诱导的幂律/无标度空间分布",
             recommended_profile="xue_csrc_bd",
@@ -919,7 +750,7 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="纠缠光子量子开关中的器件无关 Bell 型因果不等式违背",
             short_name="2026 · 因果 Bell 不等式违背",
             category="因果序与量子开关",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "MIRROR", "HWP", "QWP", "BD", "PBS", "FC", "SMF", "APD"],
+            devices_used=["PPKTP", "DM", "IF", "LENS", "SMF", "QWP", "HWP", "PBS", "FC", "APD", "MIRROR", "BD"],
             build_highlights="PPKTP 偏振纠缠对结合 Bob 臂自由空间 BD 量子开关，以双光子符合计数违背器件无关因果 Bell 界。",
             key_observables="双光子符合违背因果 Bell 经典上界",
             recommended_profile="xue_csrc_bd",
@@ -932,8 +763,8 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
             title="耗散量子动力学驱动的手性纠缠态定向生成 (左/右手性分选 |Ψ⁻⟩ 与 |Ψ⁺⟩)",
             short_name="2026 · 耗散手性纠缠态生成",
             category="纠缠与量子基础",
-            devices_used=["PPKTP", "DM", "IF", "LENS", "MIRROR", "HWP", "QWP", "PBS", "FC", "APD"],
-            build_highlights="在 PPKTP 纠缠双臂对称插入手性耗散 PPBS 滤波器，按手性定向提纯高保真度 Bell 态。",
+            devices_used=["PPKTP", "DM", "IF", "LENS", "QWP", "HWP", "PBS", "FC", "APD", "MIRROR"],
+            build_highlights="在纠缠双臂插入静态 PPBS 偏振滤波器，通过符合计数读取条件 Bell 态。",
             key_observables="Bell 态保真度 F > 0.96 与 CHSH S > 2.6",
             recommended_profile="xue_csrc_bd",
             builder=_build_p36_chiral_entang,
@@ -954,6 +785,7 @@ def list_paper_templates() -> list[dict[str, Any]]:
             "title": s.title,
             "name": f"{s.short_name} ({s.journal})",
             "short_name": s.short_name,
+            "implementation_note": s.implementation_note,
             "category": s.category,
             "devices_used": list(s.devices_used),
             "build_highlights": s.build_highlights,

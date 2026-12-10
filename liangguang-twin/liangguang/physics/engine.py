@@ -18,6 +18,7 @@ from liangguang.core.catalog import get_component_meta
 from liangguang.core.types import (
     APDReadout,
     BeamSegment,
+    DanglingBeam,
     BenchState,
     CHSHMeasurement,
     CoincidenceEntry,
@@ -47,6 +48,10 @@ from liangguang.physics.jones import (
     rho_to_stokes,
     state_vector,
     uhlmann_fidelity,
+)
+
+from liangguang.physics.optical_path import (
+    WAVELENGTH_UM, _N_AIR_810, material_paths_mm, coherence_length_um, mirror_delay_mm, temporal_overlap_matrix,
 )
 
 # 45-degree reflection map for "/" and "\" mirror/splitter planes
@@ -90,7 +95,16 @@ class _WavePacket:
     direction: Direction
     arm: str  # "signal" | "idler"
     transfer: np.ndarray  # 2x2 complex transfer matrix
-    path_len_cells: float = 0.0
+    geom_opl_um: float = 0.0
+    material_opl_um: float = 0.0
+    group_material_um: float = 0.0
+    coherence_length_um: float = coherence_length_um(810.0, 30.0)
+    environment: tuple = ()
+    splitter_count: int = 0
+    analyzer: str | None = None
+    recombiner_input: Direction | None = None
+    mirrors_visited: tuple = ()
+    segments: tuple = ()
     pump_rate_hz: float = 0.0
     coherence: float = 0.72  # Broadband SPDC coherence before narrowband IF
     mode_quality: float = 1.0  # Gaussian transverse mode overlap quality
@@ -132,6 +146,26 @@ def _get_param(comp: ComponentSpec, key: str, default=None):
     return default
 
 
+def _terminal_analyzer(comp, direction, grid, bench):
+    """An analyzer resolves both PBS ports at APDs without further path mixing."""
+    if comp is None or comp.type != ComponentType.PBS or comp.params.get("beam_dump_reflected"):
+        return False
+    reflected = reflect_dir(direction, _get_param(comp, "orientation", "/"))
+    for output in (direction, reflected):
+        dx, dy = output.delta()
+        x, y = comp.x + dx, comp.y + dy
+        while 0 <= x < bench.width and 0 <= y < bench.height:
+            optic = grid.get((x, y))
+            if optic and optic.type == ComponentType.APD:
+                break
+            if optic and optic.type not in (ComponentType.FC, ComponentType.SMF, ComponentType.LENS, ComponentType.IF):
+                return False
+            x, y = x + dx, y + dy
+        else:
+            return False
+    return True
+
+
 def _dead_time_rate(true_rate_hz: float, dead_time_ns: float) -> float:
     """Non-paralyzable APD dead-time saturation model R_obs = R / (1 + R * tau_d)."""
     tau_s = max(0.0, dead_time_ns) * 1e-9
@@ -141,7 +175,8 @@ def _dead_time_rate(true_rate_hz: float, dead_time_ns: float) -> float:
 class QuantumOpticsEngine:
     """Deterministic coherent quantum optics simulator with seeded Poisson photon counting."""
 
-    def __init__(self, max_hops: int = 128, intensity_cutoff: float = 1e-8) -> None:
+    def __init__(self, max_hops: int = 128, intensity_cutoff: float = 1e-12, max_rays: int = 100000) -> None:
+        self.max_rays = max_rays
         self.max_hops = max_hops
         self.intensity_cutoff = intensity_cutoff
 
@@ -151,6 +186,7 @@ class QuantumOpticsEngine:
         seed: int = 42,
         integration_time_s: float | None = None,
         deterministic_counts: bool = False,
+        path_trace: dict | None = None,
     ) -> SimulationResult:
         rng = np.random.default_rng(seed)
         int_time = float(integration_time_s if integration_time_s is not None else bench.integration_time_s)
@@ -219,45 +255,51 @@ class QuantumOpticsEngine:
         rho_in_single = self._build_single_input_rho(src, crystal_vis, crystal_phase_rad)
         rho_in_two = self._build_two_photon_input_rho(src, crystal_vis, crystal_phase_rad)
 
+        rho_arms = {"signal": rho_in_single}
+        if spdc_mode == "entangled":
+            pair = rho_in_two.reshape(2, 2, 2, 2)
+            rho_arms = {"signal": pair.trace(axis1=1, axis2=3), "idler": pair.trace(axis1=0, axis2=2)}
+
         # Seed initial wave packets from PPKTP source
         initial_packets: list[_WavePacket] = []
         emit_dir = Direction(str(_get_param(src, "emit_dir", "E")))
         dx, dy = emit_dir.delta()
         nx, ny = src.x + dx, src.y + dy
-        if 0 <= nx < bench.width and 0 <= ny < bench.height:
-            initial_packets.append(
-                _WavePacket(
-                    x=nx,
-                    y=ny,
-                    direction=emit_dir,
-                    arm="signal",
-                    transfer=np.eye(2, dtype=np.complex128),
-                    path_len_cells=1.0,
-                    pump_rate_hz=pump_leakage_base,
-                    coherence=0.74 * crystal_vis,
-                    mode_quality=float(src.hidden_params.get("initial_mode_quality", 1.0)),
-                )
+        initial_packets.append(
+            _WavePacket(
+                x=nx,
+                y=ny,
+                direction=emit_dir,
+                arm="signal",
+                transfer=np.eye(2, dtype=np.complex128),
+
+                pump_rate_hz=pump_leakage_base,
+                coherence=0.74 * crystal_vis,
+                mode_quality=float(src.hidden_params.get("initial_mode_quality", 1.0)),
             )
+        )
 
         if spdc_mode == "entangled":
             idler_dir = Direction(str(_get_param(src, "idler_dir", "S")))
             idx, idy = idler_dir.delta()
             inx, iny = src.x + idx, src.y + idy
-            if 0 <= inx < bench.width and 0 <= iny < bench.height:
-                initial_packets.append(
-                    _WavePacket(
-                        x=inx,
-                        y=iny,
-                        direction=idler_dir,
-                        arm="idler",
-                        transfer=np.eye(2, dtype=np.complex128),
-                        path_len_cells=1.0,
-                        pump_rate_hz=pump_leakage_base * 0.7,
-                        coherence=0.74 * crystal_vis,
-                        mode_quality=float(src.hidden_params.get("initial_mode_quality", 1.0)),
-                    )
-                )
+            initial_packets.append(
+                _WavePacket(
+                    x=inx,
+                    y=iny,
+                    direction=idler_dir,
+                    arm="idler",
+                    transfer=np.eye(2, dtype=np.complex128),
 
+                    pump_rate_hz=pump_leakage_base * 0.7,
+                    coherence=0.74 * crystal_vis,
+                    mode_quality=float(src.hidden_params.get("initial_mode_quality", 1.0)),
+                )
+            )
+
+        air_step_um = bench.grid_pitch_mm * _N_AIR_810 * 1000
+        for packet in initial_packets:
+            packet.geom_opl_um = air_step_um
         # Trace initial segments leaving PPKTP
         beam_map: dict[tuple[float, float, float, float, str], dict] = {}
         self._record_beam(
@@ -268,7 +310,7 @@ class QuantumOpticsEngine:
             src.y + dy,
             "signal",
             np.eye(2, dtype=np.complex128),
-            rho_in_single if spdc_mode != "entangled" else 0.5 * PAULI_I,
+            rho_arms["signal"],
             pump_leakage_base / max(effective_pair_rate, 1.0),
             0.74 * crystal_vis,
         )
@@ -283,7 +325,7 @@ class QuantumOpticsEngine:
                 src.y + idy,
                 "idler",
                 np.eye(2, dtype=np.complex128),
-                0.5 * PAULI_I,
+                rho_arms["idler"],
                 (pump_leakage_base * 0.7) / max(effective_pair_rate, 1.0),
                 0.74 * crystal_vis,
             )
@@ -297,6 +339,13 @@ class QuantumOpticsEngine:
         frontier: list[_WavePacket] = initial_packets
         max_transfer_norm = 1.0
 
+        terminals = {}
+        analyzer_ports = {}
+        processed = 0
+        def terminate(reason, pkt, port=None):
+            key = (reason, pkt.arm, pkt.x, pkt.y, pkt.direction, port)
+            terminals.setdefault(key, []).append(pkt)
+
         for _hop in range(self.max_hops):
             if not frontier:
                 break
@@ -306,10 +355,15 @@ class QuantumOpticsEngine:
             merged_buckets: dict[tuple[int, int, Direction, str], list[_WavePacket]] = {}
             for pkt in frontier:
                 if not (0 <= pkt.x < bench.width and 0 <= pkt.y < bench.height):
+                    terminate("escaped_edge", pkt)
                     continue
                 norm_sq = float(np.real(np.trace(pkt.transfer.conj().T @ pkt.transfer))) * 0.5
-                if norm_sq < self.intensity_cutoff:
+                if norm_sq == 0:
                     continue
+                if norm_sq < self.intensity_cutoff or processed >= self.max_rays:
+                    terminate("truncated", pkt)
+                    continue
+                processed += 1
                 key = (pkt.x, pkt.y, pkt.direction, pkt.arm)
                 merged_buckets.setdefault(key, []).append(pkt)
 
@@ -324,19 +378,21 @@ class QuantumOpticsEngine:
                     continue
 
                 # If multiple coherent paths meet at a cell, propagate each cleanly (or merge if identical coherence)
-                # Merging packets with same (has_dm, has_if, has_lens, round(coherence, 3)) preserves exact interference
-                # while keeping exponential blowup bounded in multi-step BD quantum walks!
-                sub_buckets: dict[tuple[bool, bool, bool, int], _WavePacket] = {}
+                # Only indistinguishable propagation histories share a Jones amplitude.
+                # The delay key is in micrometers, with picometer precision.
+                sub_buckets: dict[tuple, _WavePacket] = {}
                 for p in group:
-                    skey = (p.has_dm, p.has_if, p.has_lens, int(round(p.coherence * 200)))
+                    skey = (p.has_dm, p.has_if, p.has_lens, p.coherence, p.mode_quality, p.waist_error, p.environment, p.analyzer, p.recombiner_input, p.coherence_length_um, p.splitter_count, p.mirrors_visited, round(p.geom_opl_um + p.group_material_um, 6))
                     if skey not in sub_buckets:
-                        sub_buckets[skey] = copy.deepcopy(p)
+                        sub_buckets[skey] = copy.copy(p)
+                        sub_buckets[skey].transfer = p.transfer.copy()
                     else:
                         existing = sub_buckets[skey]
-                        existing.transfer = existing.transfer + p.transfer
+                        carrier_delta = (p.geom_opl_um - existing.geom_opl_um
+                                         + p.material_opl_um - existing.material_opl_um)
+                        existing.transfer += np.exp(2j * math.pi * carrier_delta / WAVELENGTH_UM) * p.transfer
                         existing.pump_rate_hz += p.pump_rate_hz
                         existing.mode_quality = min(existing.mode_quality, p.mode_quality)
-                        existing.path_len_cells = 0.5 * (existing.path_len_cells + p.path_len_cells)
 
                 for pkt in sub_buckets.values():
                     # Check spectral norm for energy conservation audit
@@ -344,8 +400,35 @@ class QuantumOpticsEngine:
                     if sv > max_transfer_norm:
                         max_transfer_norm = sv
 
+                    if spdc_mode == "entangled" and _terminal_analyzer(comp, cdir, grid, bench):
+                        analyzer_ports.setdefault((pkt.arm, comp.id, cdir), []).append(pkt)
+                        pkt.analyzer = comp.id
                     out_packets = self._step_packet(pkt, comp, bench)
-                    for op in out_packets:
+                    if comp is not None and comp.type != ComponentType.PPKTP:
+                        # Each catalog element has scalar insertion loss before its unitary/isometry.
+                        # Construct the independent loss port before any interference or port clipping.
+                        input_norm = np.vdot(pkt.transfer, pkt.transfer).real
+                        output_norm = sum(np.vdot(q.transfer, q.transfer).real for q in out_packets)
+                        lost = 1 - output_norm / input_norm if input_norm else 0.0
+                        if lost > 1e-14:
+                            loss = copy.copy(pkt)
+                            loss.transfer = math.sqrt(lost) * pkt.transfer
+                            terminate("absorption", loss, comp.id)
+                    for branch, op in enumerate(out_packets):
+                        op.geom_opl_um += air_step_um
+                        if comp:
+                            phase_mm, group_mm = material_paths_mm(comp, comp.type == ComponentType.BD and branch == 1)
+                            op.material_opl_um += 1000 * phase_mm
+                            op.group_material_um += 1000 * group_mm
+                            if comp.type == ComponentType.MIRROR:
+                                op.geom_opl_um += 1000 * mirror_delay_mm(comp)
+                                if path_trace is not None:
+                                    op.mirrors_visited += (comp.id,)
+                        if path_trace is not None:
+                            op.segments += ((cx, cy, op.x, op.y),)
+                        if comp and comp.type == ComponentType.PBS and branch == 1 and comp.params.get("beam_dump_reflected"):
+                            terminate("beam_dump", op, comp.id)
+                            continue
                         self._record_beam(
                             beam_map,
                             cx,
@@ -354,18 +437,39 @@ class QuantumOpticsEngine:
                             op.y,
                             op.arm,
                             op.transfer,
-                            rho_in_single if spdc_mode != "entangled" else 0.5 * PAULI_I,
+                            rho_arms[op.arm],
                             op.pump_rate_hz / max(effective_pair_rate, 1.0),
                             op.coherence,
                         )
-                        if 0 <= op.x < bench.width and 0 <= op.y < bench.height:
-                            next_layer.append(op)
+                        if comp and comp.type == ComponentType.BS:
+                            op.splitter_count += 1
+                            # At a recombiner, unmatched transverse/spectral modes remain
+                            # orthogonal at both outputs and at every downstream loss port.
+                            if pkt.splitter_count:
+                                op.recombiner_input = cdir
+                                weight = np.clip(pkt.coherence * pkt.mode_quality, 0, 1)
+                                if weight < 1:
+                                    orth = copy.copy(op)
+                                    orth.environment += ((comp.id, cdir, pkt.hops),)
+                                    orth.transfer = math.sqrt(1-weight) * op.transfer
+                                    orth.pump_rate_hz = 0
+                                    next_layer.append(orth)
+                                    op.transfer = math.sqrt(weight) * op.transfer
+                        next_layer.append(op)
 
             frontier = next_layer
 
+        for pkt in frontier:
+            outside = not (0 <= pkt.x < bench.width and 0 <= pkt.y < bench.height)
+            terminate("escaped_edge" if outside else "truncated", pkt)
+        if path_trace is not None:
+            path_trace.update(arrivals={k: a.packets for k, a in detectors.items() if a.packets},
+                              truncated=any(key[0] == "truncated" for key in terminals))
+
         # Evaluate each APD readout
         apd_readouts: list[APDReadout] = []
-        apd_effective_transfers: dict[str, tuple[str, np.ndarray, float]] = {}
+        efficiencies = {}
+        detector_effects = {}
         total_detected_prob = 0.0
         total_pump_leakage = 0.0
         total_signal_rate = 0.0
@@ -379,16 +483,30 @@ class QuantumOpticsEngine:
             rel_eff = float(_get_param(comp, "rel_efficiency", 1.0)) * float(
                 comp.hidden_params.get("rel_efficiency", 1.0)
             )
-            qe = max(0.01, min(1.0, base_qe * rel_eff))
+            qe = max(0.0, min(1.0, base_qe * rel_eff))
             dark_hz = float(_get_param(comp, "dark_count_hz", 150.0))
             dead_ns = float(_get_param(comp, "dead_time_ns", 50.0))
 
-            rho_local, m_coh, vis_local = self._combine_detector_packets(
-                acc.packets,
-                rho_in_single if spdc_mode != "entangled" else 0.5 * PAULI_I,
-            )
-            prob = float(np.real(np.trace(rho_local)))
-            prob = max(0.0, min(1.0, prob))
+            efficiencies[comp.id] = qe
+            rho_local = np.zeros((2, 2), complex)
+            signal_rho = np.zeros_like(rho_local)
+            vis_local = 1.0
+            active_arms = {p.arm for p in acc.packets}
+            if active_arms:
+                acc.arm = next(iter(active_arms)) if len(active_arms) == 1 else "both"
+            weighted_local_visibility = 0.0
+            for arm in sorted(active_arms):
+                packets = [p for p in acc.packets if p.arm == arm]
+                rho, _, vis_local = self._combine_detector_packets(packets, rho_arms[arm])
+                weighted_local_visibility += np.trace(rho).real * vis_local
+                rho_local += rho
+                detector_effects[comp.id, arm] = self._port_effect(packets)
+                if arm == "signal":
+                    signal_rho += rho
+            # Singles at a shared detector can reach two photons per emitted pair.
+            prob = float(np.trace(rho_local).real)
+            if prob > 0:
+                vis_local = float(weighted_local_visibility / prob)
             h_prob = float(max(0.0, np.real(rho_local[0, 0])))
             v_prob = float(max(0.0, np.real(rho_local[1, 1])))
             stokes = rho_to_stokes(rho_local)
@@ -428,11 +546,9 @@ class QuantumOpticsEngine:
                     jones_re_im=jones_re_im,
                 )
             )
-            apd_effective_transfers[comp.id] = (acc.arm, m_coh, vis_local)
 
-            if acc.arm == "signal" or spdc_mode != "entangled":
-                total_detected_prob += prob
-                rho_out_accum += rho_local
+            total_detected_prob += float(np.trace(signal_rho).real)
+            rho_out_accum += signal_rho
             total_pump_leakage += pump_rate
             total_signal_rate += sig_rate
             if prob > 1e-6:
@@ -457,27 +573,11 @@ class QuantumOpticsEngine:
         chsh_exact = 0.0
 
         if spdc_mode == "entangled":
-            sig_apds = [r for r in apd_readouts if r.arm == "signal"]
-            idl_apds = [r for r in apd_readouts if r.arm == "idler"]
+            sig_apds = [r for r in apd_readouts if (r.detector_id, "signal") in detector_effects]
+            idl_apds = [r for r in apd_readouts if (r.detector_id, "idler") in detector_effects]
             tau_c = bench.coincidence_window_ns * 1e-9
-
-            # Compute effective two-photon state arriving at the analysis stations
-            # (taking the pre-PBS / combined optical channel on each arm)
-            m_sig_total = np.zeros((2, 2), dtype=np.complex128)
-            m_idl_total = np.zeros((2, 2), dtype=np.complex128)
-            vis_sig_list: list[float] = []
-            vis_idl_list: list[float] = []
-
-            for ra in sig_apds:
-                _, ma, va = apd_effective_transfers[ra.detector_id]
-                m_sig_total += ma
-                if ra.exact_prob > 1e-5:
-                    vis_sig_list.append(va)
-            for rb in idl_apds:
-                _, mb, vb = apd_effective_transfers[rb.detector_id]
-                m_idl_total += mb
-                if rb.exact_prob > 1e-5:
-                    vis_idl_list.append(vb)
+            vis_sig_list = [p.coherence for r in sig_apds for p in detectors[r.detector_id].packets if p.arm == "signal"]
+            vis_idl_list = [p.coherence for r in idl_apds for p in detectors[r.detector_id].packets if p.arm == "idler"]
 
             # Effective joint visibility from both arms
             v_s = float(np.mean(vis_sig_list)) if vis_sig_list else crystal_vis
@@ -486,17 +586,14 @@ class QuantumOpticsEngine:
             rho_ab_vis = v_joint * rho_in_two + (1.0 - v_joint) * (0.25 * np.eye(4, dtype=np.complex128))
 
             for ra in sig_apds:
-                _, ma, va = apd_effective_transfers[ra.detector_id]
-                qe_a = float(_get_param(grid[(ra.x, ra.y)], "quantum_efficiency", 0.65))
+                qe_a = efficiencies[ra.detector_id]
                 for rb in idl_apds:
-                    _, mb, vb = apd_effective_transfers[rb.detector_id]
-                    qe_b = float(_get_param(grid[(rb.x, rb.y)], "quantum_efficiency", 0.65))
-                    op = np.kron(ma, mb)
-                    # Local joint visibility between this pair of paths
-                    vj = max(0.0, min(1.0, va * vb))
-                    rho_pair = vj * rho_in_two + (1.0 - vj) * (0.25 * np.eye(4, dtype=np.complex128))
-                    c_prob = float(np.real(np.trace(op @ rho_pair @ op.conj().T)))
-                    c_prob = max(0.0, min(1.0, c_prob))
+                    if ra.detector_id == rb.detector_id:
+                        continue
+                    qe_b = efficiencies[rb.detector_id]
+                    effect = np.kron(detector_effects[ra.detector_id, "signal"],
+                                     detector_effects[rb.detector_id, "idler"])
+                    c_prob = float(np.real(np.trace(effect @ rho_ab_vis)))
                     true_c_rate = effective_pair_rate * c_prob * qe_a * qe_b
                     acc_rate = ra.total_rate_hz * rb.total_rate_hz * tau_c
                     exp_c = max(0.0, (true_c_rate + acc_rate) * int_time)
@@ -516,16 +613,22 @@ class QuantumOpticsEngine:
                         )
                     )
 
-            # Reconstruct the transmitted 2-qubit density matrix across Signal & Idler arms
-            # (If PBS splits each arm into 2 APDs, sum of projectors reconstructs the channel before PBS!)
-            if np.linalg.norm(m_sig_total) > 1e-6 and np.linalg.norm(m_idl_total) > 1e-6:
-                op_tot = np.kron(m_sig_total, m_idl_total)
-                raw_two = op_tot @ rho_ab_vis @ op_tot.conj().T
-                tr_two = float(np.real(np.trace(raw_two)))
-                if tr_two > 1e-12:
-                    two_qubit_rho = raw_two / tr_two
-                else:
-                    two_qubit_rho = rho_ab_vis
+            # Evaluate polarization at designated analyzer entrances. Elsewhere trace
+            # over distinct output ports while retaining temporal overlap within a port.
+            channels = {arm: np.zeros((2, 2, 2, 2), complex) for arm in rho_arms}
+            stations = list(analyzer_ports.values())
+            stations.extend([p for p in acc.packets if p.arm == arm and p.analyzer is None]
+                            for acc in detectors.values() for arm in rho_arms)
+            for packets in stations:
+                if packets:
+                    mats = np.array([p.transfer for p in packets])
+                    channels[packets[0].arm] += np.einsum(
+                        "ij,iab,jcd->acbd", self._overlap(packets), mats, mats.conj())
+            raw_two = np.einsum("acbd,egfh,bfdh->aecg", channels["signal"], channels["idler"],
+                                rho_ab_vis.reshape(2, 2, 2, 2)).reshape(4, 4)
+            tr_two = float(np.trace(raw_two).real)
+            if tr_two > 1e-12:
+                two_qubit_rho = raw_two / tr_two
                 concurrence = concurrence_two_qubit(two_qubit_rho)
                 psi_m = bell_state_vector("psi_minus")
                 phi_p = bell_state_vector("phi_plus")
@@ -552,13 +655,43 @@ class QuantumOpticsEngine:
                 f"光子干涉可见度偏低 (V = {global_vis * 100:.1f}%)，可能缺少窄带滤波片 (IF)、存在晶体温漂或空间模式失配。"
             )
 
-        energy_conserved = (total_detected_prob <= 1.0 + 1e-6) and (max_transfer_norm <= 1.0 + 1e-6)
+        # One emitted photon per arm. The public partition averages over arms;
+        # completeness is independently tested as a 2x2 operator on each arm.
+        arms = [p.arm for p in initial_packets]
+        totals = {key: 0.0 for key in ("detected_prob", "rejected_dump_prob", "escaped_edge_prob",
+                                       "absorption_loss_prob", "truncated_prob")}
+        effects = {arm: np.zeros((2, 2), complex) for arm in arms}
+        dangling = []
+        reasons = {"absorption": "absorption_loss_prob", "escaped_edge": "escaped_edge_prob",
+                   "truncated": "truncated_prob", "beam_dump": "rejected_dump_prob"}
+        ports = [(key[0], packets) for key, packets in terminals.items()]
+        ports.extend(("detected", [p for p in acc.packets if p.arm == arm])
+                     for acc in detectors.values() for arm in arms)
+        for reason, packets in ports:
+            if not packets:
+                continue
+            first = packets[0]
+            effect = self._port_effect(packets)
+            effects[first.arm] += effect
+            prob_port = float(np.trace(effect @ rho_arms[first.arm]).real)
+            totals[reasons.get(reason, "detected_prob")] += prob_port / len(arms)
+            if reason not in ("absorption", "detected"):
+                rho, _, _ = self._combine_detector_packets(packets, rho_arms[first.arm])
+                st = rho_to_stokes(rho)
+                label, _, _ = _pol_classification(st.s0, st.s1, st.s2, st.s3, 0)
+                dangling.append(DanglingBeam(x=first.x, y=first.y, direction=first.direction,
+                                             arm=first.arm, intensity=prob_port, pol_label=label, reason=reason))
+        residual = max(np.linalg.norm(PAULI_I - effect, ord=2) for effect in effects.values())
+        totals["completeness_residual"] = float(residual)
+        energy_conserved = residual < 1e-6
 
         beams = [BeamSegment(**b) for b in beam_map.values()]
 
         return SimulationResult(
             spdc_mode=spdc_mode,
             beams=beams,
+            dangling_beams=dangling,
+            port_accounting=totals,
             apds=apd_readouts,
             coincidences=coincidences,
             total_detected_prob=round(total_detected_prob, 8),
@@ -630,10 +763,10 @@ class QuantumOpticsEngine:
         """Propagate one coherent wavepacket through an empty cell or one of the 13 optical devices."""
         if comp is None or comp.type == ComponentType.PPKTP:
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -647,13 +780,13 @@ class QuantumOpticsEngine:
             if cutoff > 770.0:
                 trans *= 0.15
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = math.sqrt(max(0.0, min(1.0, trans))) * pkt.transfer
             nxt.pump_rate_hz = pkt.pump_rate_hz * (10.0 ** (-rej_db / 10.0))
             nxt.has_dm = True
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -671,14 +804,15 @@ class QuantumOpticsEngine:
             # Narrowband filter dramatically boosts temporal coherence length & blocks 405 nm pump
             coherence_boost = 0.996 if fwhm <= 4.0 else max(0.78, 0.996 - 0.015 * (fwhm - 4.0))
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = math.sqrt(max(0.0, min(1.0, eff_t))) * pkt.transfer
             nxt.pump_rate_hz = pkt.pump_rate_hz * 1e-4
             nxt.coherence = max(pkt.coherence, coherence_boost)
+            nxt.coherence_length_um = coherence_length_um(eff_center, fwhm)
             nxt.has_if = True
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -697,11 +831,11 @@ class QuantumOpticsEngine:
             trans = float(_get_param(comp, "transmission", 0.992))
             j = math.sqrt(max(0.0, min(1.0, trans))) * hwp_matrix(angle, ret_err)
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = j @ pkt.transfer
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -720,11 +854,11 @@ class QuantumOpticsEngine:
             trans = float(_get_param(comp, "transmission", 0.992))
             j = math.sqrt(max(0.0, min(1.0, trans))) * qwp_matrix(angle, ret_err)
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = j @ pkt.transfer
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -763,22 +897,22 @@ class QuantumOpticsEngine:
             dx_s, dy_s = pkt.direction.delta()
             dx_d, dy_d = bd_displacement_delta(pkt.direction, disp_dir)
 
-            p_straight = copy.deepcopy(pkt)
+            p_straight = copy.copy(pkt)
             p_straight.transfer = m_pass @ pkt.transfer
             p_straight.coherence = pkt.coherence * mode_vis
             p_straight.pump_rate_hz = pkt.pump_rate_hz * 0.5
             p_straight.x += dx_s
             p_straight.y += dy_s
-            p_straight.path_len_cells += 1.0
+
             p_straight.hops += 1
 
-            p_disp = copy.deepcopy(pkt)
+            p_disp = copy.copy(pkt)
             p_disp.transfer = m_disp @ pkt.transfer
             p_disp.coherence = pkt.coherence * mode_vis
             p_disp.pump_rate_hz = pkt.pump_rate_hz * 0.5
             p_disp.x += dx_d
             p_disp.y += dy_d
-            p_disp.path_len_cells += 1.0
+
             p_disp.hops += 1
 
             return [p_straight, p_disp]
@@ -806,25 +940,22 @@ class QuantumOpticsEngine:
             r_dir = reflect_dir(pkt.direction, orient)
             dx_r, dy_r = r_dir.delta()
 
-            p_t = copy.deepcopy(pkt)
+            p_t = copy.copy(pkt)
             p_t.transfer = m_t @ pkt.transfer
             p_t.pump_rate_hz = pkt.pump_rate_hz * 0.5
             p_t.x += dx_t
             p_t.y += dy_t
-            p_t.path_len_cells += 1.0
+
             p_t.hops += 1
 
-            if comp.params.get("beam_dump_reflected", False):
-                # PPBS / loss plate dumping rejected polarization out-of-plane into beam block
-                return [p_t]
 
-            p_r = copy.deepcopy(pkt)
-            p_r.transfer = m_r @ pkt.transfer
+            p_r = copy.copy(pkt)
+            p_r.transfer = 1j * m_r @ pkt.transfer
             p_r.pump_rate_hz = pkt.pump_rate_hz * 0.5
             p_r.direction = r_dir
             p_r.x += dx_r
             p_r.y += dy_r
-            p_r.path_len_cells += 1.0
+
             p_r.hops += 1
 
             return [p_t, p_r]
@@ -842,21 +973,21 @@ class QuantumOpticsEngine:
             r_dir = reflect_dir(pkt.direction, orient)
             dx_r, dy_r = r_dir.delta()
 
-            p_t = copy.deepcopy(pkt)
+            p_t = copy.copy(pkt)
             p_t.transfer = t_amp * pkt.transfer
             p_t.pump_rate_hz = pkt.pump_rate_hz * (1.0 - refl)
             p_t.x += dx_t
             p_t.y += dy_t
-            p_t.path_len_cells += 1.0
+
             p_t.hops += 1
 
-            p_r = copy.deepcopy(pkt)
+            p_r = copy.copy(pkt)
             p_r.transfer = r_amp * pkt.transfer
             p_r.pump_rate_hz = pkt.pump_rate_hz * refl
             p_r.direction = r_dir
             p_r.x += dx_r
             p_r.y += dy_r
-            p_r.path_len_cells += 1.0
+
             p_r.hops += 1
 
             return [p_t, p_r]
@@ -870,12 +1001,8 @@ class QuantumOpticsEngine:
                 comp.hidden_params.get("yaw_fault_mrad", 0.0)
             )
             net_tilt = math.hypot(pitch, yaw)
-            piezo_nm = float(_get_param(comp, "piezo_nm", 0.0))
-            # 45 deg incidence optical path phase shift: dphi = (2*sqrt(2)*180 / 810 nm) * dz_nm
-            piezo_phase_deg = (2.0 * math.sqrt(2.0) * 180.0 / 810.0) * piezo_nm
             phase_deg = (
                 float(_get_param(comp, "phase_shift_deg", 0.0))
-                + piezo_phase_deg
                 + float(comp.hidden_params.get("phase_fault_deg", 0.0))
             )
             refl = float(_get_param(comp, "reflectivity", 0.995))
@@ -887,16 +1014,16 @@ class QuantumOpticsEngine:
 
             r_dir = reflect_dir(pkt.direction, orient)
             dx, dy = r_dir.delta()
-            amp = math.sqrt(max(0.0, min(1.0, refl * align_eff))) * np.exp(1j * math.radians(phase_deg))
+            amp = math.sqrt(max(0.0, min(1.0, refl * align_eff * float(comp.params.get("transmission", 1.0))))) * np.exp(1j * math.radians(phase_deg))
 
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = amp * pkt.transfer
             nxt.direction = r_dir
             nxt.mode_quality = pkt.mode_quality * align_eff
             nxt.coherence = pkt.coherence * vis_factor
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -915,14 +1042,14 @@ class QuantumOpticsEngine:
             match_eff = math.exp(-0.5 * waist_err**2)
 
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = math.sqrt(max(0.0, min(1.0, trans))) * pkt.transfer
             nxt.has_lens = True
             nxt.waist_error = max(0.0, waist_err * 0.4)
             nxt.mode_quality = min(1.0, max(pkt.mode_quality, 0.98 * match_eff))
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -940,13 +1067,13 @@ class QuantumOpticsEngine:
             eta = max_c * (1.0 - waist_penalty) * math.exp(-0.5 * (lateral_exp + angular_exp)) * pkt.mode_quality
 
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = math.sqrt(max(0.0, min(1.0, eta))) * pkt.transfer
             nxt.pump_rate_hz = pkt.pump_rate_hz * max(0.02, eta)
             nxt.mode_quality = min(1.0, 0.96)
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -961,13 +1088,13 @@ class QuantumOpticsEngine:
             j = math.sqrt(max(0.0, min(1.0, eff_t))) * fiber_birefringence_matrix(net_rot, net_ph)
 
             dx, dy = pkt.direction.delta()
-            nxt = copy.deepcopy(pkt)
+            nxt = copy.copy(pkt)
             nxt.transfer = j @ pkt.transfer
             nxt.mode_quality = 0.995
             nxt.coherence = min(0.998, max(pkt.coherence, 0.94 if pkt.has_if else 0.80))
             nxt.x += dx
             nxt.y += dy
-            nxt.path_len_cells += 1.0
+
             nxt.hops += 1
             return [nxt]
 
@@ -982,23 +1109,53 @@ class QuantumOpticsEngine:
         if not packets:
             return np.zeros((2, 2), dtype=np.complex128), np.zeros((2, 2), dtype=np.complex128), 1.0
 
-        m_coh = np.zeros((2, 2), dtype=np.complex128)
-        rho_incoh = np.zeros((2, 2), dtype=np.complex128)
-        vis_num = 0.0
-        vis_den = 0.0
-        for p in packets:
-            c = max(0.0, min(1.0, p.coherence))
-            m_coh += math.sqrt(c) * p.transfer
-            rho_incoh += (1.0 - c) * (p.transfer @ rho_in @ p.transfer.conj().T)
-            p_weight = float(np.real(np.trace(p.transfer @ rho_in @ p.transfer.conj().T)))
-            vis_num += p_weight * c
-            vis_den += p_weight
+        mats = np.array([p.transfer for p in packets])
+        gram = self._overlap(packets)
+        rho_total = np.einsum("ij,iab,bc,jdc->ad", gram, mats, rho_in, mats.conj())
+        weights = np.maximum(0, np.array([np.trace(m @ rho_in @ m.conj().T).real for m in mats]))
+        vis = np.average([p.coherence for p in packets], weights=weights) if weights.sum() > 1e-15 else 1.0
+        if len(packets) > 1:
+            # With separated packets the Gaussian overlap, and hence the
+            # attainable two-path contrast, tends to zero regardless of IF purity.
+            modes = [(i, j) for i, left in enumerate(packets) for j, right in enumerate(packets[:i])
+                     if left.environment == right.environment and left.direction == right.direction]
+            if modes:
+                weight_sum = sum(math.sqrt(weights[i]*weights[j]) for i, j in modes)
+                if weight_sum > 1e-15:
+                    vis *= sum(abs(gram[i, j])*math.sqrt(weights[i]*weights[j]) for i, j in modes) / weight_sum
+        if any(p.recombiner_input for p in packets) and len({p.recombiner_input for p in packets}) == 1:
+            vis = 0.0
+        return rho_total, mats.sum(axis=0), float(vis)
 
-        rho_total = m_coh @ rho_in @ m_coh.conj().T + rho_incoh
-        # Clean coherent transfer matrix (preserving full amplitude for two-photon channel audit)
-        m_sum = sum((p.transfer for p in packets), np.zeros((2, 2), dtype=np.complex128))
-        vis_local = (vis_num / vis_den) if vis_den > 1e-12 else 1.0
-        return rho_total, m_sum, max(0.0, min(1.0, vis_local))
+    @staticmethod
+    def _overlap(packets):
+        # Inner products of normalized Gaussian envelopes, also valid for unequal
+        # bandwidths. The diagonal includes the orthogonal unmatched mode.
+        opl = np.array([p.geom_opl_um + p.group_material_um for p in packets])
+        length = np.array([p.coherence_length_um for p in packets])
+        gamma = temporal_overlap_matrix(opl, length)
+        # Resolved recombiner modes already carry their spatial amplitudes in
+        # transfer and their orthogonal environments; applying them twice would
+        # change interference after an ordinary output attenuator.
+        quality = np.sqrt([1.0 if p.recombiner_input is not None else
+                           np.clip(p.coherence * p.mode_quality, 0, 1) for p in packets])
+        gamma *= quality[:, None] * quality
+        for i, left in enumerate(packets):
+            for j in range(i):
+                if left.environment != packets[j].environment or left.arm != packets[j].arm or left.direction != packets[j].direction:
+                    gamma[i, j] = gamma[j, i] = 0.0
+        np.fill_diagonal(gamma, 1.0)
+        phase = np.array([p.geom_opl_um + p.material_opl_um for p in packets])
+        return gamma * np.exp(2j * math.pi * (phase[:, None] - phase) / WAVELENGTH_UM)
+
+    def _port_effect(self, packets):
+        if not packets:
+            return np.zeros((2, 2), complex)
+        if len(packets) == 1:
+            mat = packets[0].transfer
+            return mat.conj().T @ mat
+        mats = np.array([p.transfer for p in packets])
+        return np.einsum("ij,jab,iac->bc", self._overlap(packets), mats.conj(), mats)
 
     def _dominant_jones_re_im(self, rho: np.ndarray) -> list[float]:
         tr = float(np.real(np.trace(rho)))
@@ -1026,7 +1183,7 @@ class QuantumOpticsEngine:
         rho_seg = transfer @ rho_in @ transfer.conj().T
         st = rho_to_stokes(rho_seg)
         intensity = st.s0
-        if intensity < 1e-5 and pump_ratio < 0.05:
+        if not np.any(transfer) and pump_ratio < 0.05:
             return
         pol_label, h_frac, v_frac = _pol_classification(st.s0, st.s1, st.s2, st.s3, pump_ratio)
         key = (round(x1, 2), round(y1, 2), round(x2, 2), round(y2, 2), arm)
@@ -1149,6 +1306,7 @@ def evaluate_chsh_experiment(
     corrs_meas: dict[str, float] = {}
     vars_meas: dict[str, float] = {}
 
+    sampled_singles = 0
     for idx, (key, ta, tb) in enumerate(settings):
         cloned = bench.model_copy(deep=True)
         cloned.get_component(hwp_a_id).params["angle_deg"] = float(ta)  # type: ignore[union-attr]
@@ -1159,6 +1317,7 @@ def evaluate_chsh_experiment(
             integration_time_s=integration_time_s,
             deterministic_counts=deterministic_counts,
         )
+        sampled_singles += sum(a.counts for a in sim.apds)
         sig_ids = [a.detector_id for a in sim.apds if a.arm == "signal"]
         idl_ids = [a.detector_id for a in sim.apds if a.arm == "idler"]
         if len(sig_ids) < 2 or len(idl_ids) < 2:
@@ -1216,6 +1375,7 @@ def evaluate_chsh_experiment(
         e_a_prime_b=round(corrs_meas["apb"], 5),
         e_a_prime_b_prime=round(corrs_meas["apbp"], 5),
         s_exact=round(s_exact, 5),
+        sampled_singles=sampled_singles,
         s_measured=round(s_meas, 5),
         s_stderr=round(s_stderr, 5),
     )

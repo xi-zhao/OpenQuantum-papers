@@ -23,8 +23,24 @@ with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     import qutip as qt
 
+from liangguang.physics.optical_path import _N_AIR_810, material_paths_mm, set_delay_stage
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine
+
+
+def _balance_control_arms(bench):
+    comps = bench.components
+    split = bench.get_component("bd_split")
+    mirror = bench.get_component("m_arm1")
+    geometry = abs(mirror.y - split.y) * bench.grid_pitch_mm * _N_AIR_810
+    deltas = []
+    for index in (0, 1):  # carrier path, group-delay path
+        delta = material_paths_mm(split)[index] - material_paths_mm(split, True)[index] - geometry
+        for c in comps:
+            if split.x < c.x < mirror.x:
+                delta += material_paths_mm(c)[index] * (1 if c.y == split.y else -1)
+        deltas.append(delta)
+    set_delay_stage(mirror, *deltas)
 
 
 def _build_quantum_switch_kraus_bench(
@@ -102,7 +118,9 @@ def _build_quantum_switch_kraus_bench(
         ]
     )
     # Note: let's place m_minus at y=1 -> wait y=1 is occupied by apd_plus_V! Place arm0 at y=3, arm1 at y=4, m_minus at y=1!
-    return BenchState(width=col + 5, height=6, components=comps)
+    bench = BenchState(width=col + 5, height=6, components=comps)
+    _balance_control_arms(bench)
+    return bench
 
 
 def _build_clean_switch_bench(
@@ -159,7 +177,9 @@ def _build_clean_switch_bench(
             ComponentSpec(id="apd_minus_V", type=ComponentType.APD, label="Ctrl|-⟩·|1⟩", x=col + 2, y=0),
         ]
     )
-    return BenchState(width=col + 5, height=6, components=comps)
+    bench = BenchState(width=col + 5, height=6, components=comps)
+    _balance_control_arms(bench)
+    return bench
 
 
 def simulate_photonic_quantum_switch_battery(

@@ -237,9 +237,10 @@ def _hardware_mount_spec(comp: ComponentSpec) -> tuple[str, str, str]:
         yaw = float(p.get("yaw_tilt_mrad", 0.0))
         ph = float(p.get("phase_shift_deg", 0.0))
         pzt = float(p.get("piezo_nm", 0.0))
+        stage = float(p.get("stage_offset_mm", 0.0))
         return (
-            "Ø25.4 mm 810 nm 高反介质镜 (R>99.5%) + KM100 100-TPI 两轴镜架" + (" + PZT 压电位移台" if (abs(ph) > 0.1 or abs(pzt) > 0.1) else ""),
-            f"镜面={p.get('orientation', '/')} (45°) · 俯仰={pitch:.2f} mrad · 偏摆={yaw:.2f} mrad · 相位={ph:.1f}°",
+            "Ø25.4 mm 810 nm 高反介质镜 (R>99.5%) + KM100 100-TPI 两轴镜架" + (" + PZT 压电位移台" if (abs(ph) > 0.1 or abs(pzt) > 0.1 or stage) else ""),
+            f"镜面={p.get('orientation', '/')} (45°) · 俯仰={pitch:.2f} mrad · 偏摆={yaw:.2f} mrad · 相位={ph:.1f}° · 镜台={stage:.5f} mm · PZT={pzt:.2f} nm",
             "采用双镜双光阑法则（近光阑调前一镜、远光阑调后一镜）迭代 2–3 轮锁紧光轴至 < 0.1 mrad",
         )
     if t == ComponentType.LENS:

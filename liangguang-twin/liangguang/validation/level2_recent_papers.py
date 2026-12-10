@@ -21,6 +21,9 @@ from typing import Any
 import numpy as np
 import qutip as qt
 
+from liangguang.physics.optical_path import parallel_walkoff_layout
+from liangguang.physics.paper_templates import build_yang_lee_mzi
+from liangguang.physics.paper_benches import build_p16, build_p17, build_p19, build_p20, build_p22
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.jones import hwp_matrix, qwp_matrix
@@ -53,88 +56,8 @@ def _repro_p16_lin_2022_nh_tai(engine: QuantumOpticsEngine) -> dict[str, Any]:
     dim = len(xs)
 
     def run_single_realization(dth_by_x: dict[int, float]) -> tuple[list[float], list[float]]:
-        y0 = steps + 2
-        comps: list[ComponentSpec] = [
-            ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=y0, params={"emit_dir": "E", "initial_pol": "R"}),
-            ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0),
-            ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.0}),
-        ]
-        col = 3
-        tv = math.exp(-4.0 * gamma)
-        for st in range(steps):
-            for x in range(-st, st + 1):
-                y = y0 + x
-                th1 = th1_0 + dth_by_x.get(x, 0.0)
-                comps.append(
-                    ComponentSpec(
-                        id=f"m_{st}_{x}",
-                        type=ComponentType.PBS,
-                        x=col,
-                        y=y,
-                        params={"t_h": 1.0, "t_v": tv, "beam_dump_reflected": True, "transmission": 1.0},
-                    )
-                )
-                comps.append(
-                    ComponentSpec(
-                        id=f"r1a_{st}_{x}",
-                        type=ComponentType.HWP,
-                        x=col + 1,
-                        y=y,
-                        params={"angle_deg": math.degrees(-th1 / 4.0), "transmission": 1.0},
-                    )
-                )
-                comps.append(
-                    ComponentSpec(
-                        id=f"r1b_{st}_{x}",
-                        type=ComponentType.HWP,
-                        x=col + 2,
-                        y=y,
-                        params={"angle_deg": 0.0, "transmission": 1.0},
-                    )
-                )
-                comps.append(
-                    ComponentSpec(
-                        id=f"bdu_{st}_{x}",
-                        type=ComponentType.BD,
-                        x=col + 3,
-                        y=y,
-                        params={"displaced_pol": "H", "displacement_dir": 1, "transmission": 1.0},
-                    )
-                )
-            for x in range(-st, st + 2):
-                y = y0 + x
-                comps.append(
-                    ComponentSpec(
-                        id=f"r2a_{st}_{x}",
-                        type=ComponentType.HWP,
-                        x=col + 4,
-                        y=y,
-                        params={"angle_deg": math.degrees(-th2_0 / 4.0), "transmission": 1.0},
-                    )
-                )
-                comps.append(
-                    ComponentSpec(
-                        id=f"r2b_{st}_{x}",
-                        type=ComponentType.HWP,
-                        x=col + 5,
-                        y=y,
-                        params={"angle_deg": 0.0, "transmission": 1.0},
-                    )
-                )
-                comps.append(
-                    ComponentSpec(
-                        id=f"bdd_{st}_{x}",
-                        type=ComponentType.BD,
-                        x=col + 6,
-                        y=y,
-                        params={"displaced_pol": "V", "displacement_dir": -1, "transmission": 1.0},
-                    )
-                )
-            col += 7
-
-        for x in xs:
-            comps.append(ComponentSpec(id=f"apd_{x}", type=ComponentType.APD, x=col + 1, y=y0 + x))
-        sim = engine.simulate(BenchState(width=col + 4, height=2 * steps + 6, components=comps), seed=42, deterministic_counts=True)
+        bench = build_p16(steps, gamma, th1_0, th2_0, dth_by_x)
+        sim = engine.simulate(bench, seed=42, deterministic_counts=True)
         tot = sum(a.exact_prob for a in sim.apds)
         p_eng = [next(a.exact_prob for a in sim.apds if a.detector_id == f"apd_{x}") / max(tot, 1e-12) for x in xs]
 
@@ -236,47 +159,8 @@ def _repro_p17_lin_2023_synth_magnetic(engine: QuantumOpticsEngine) -> dict[str,
         cms_e: list[float] = []
         cms_q: list[float] = []
         for t in range(1, max_steps + 1):
-            y0 = t + 2
-            comps: list[ComponentSpec] = [
-                ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=y0, params={"emit_dir": "E", "initial_pol": "R"}),
-                ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0),
-                ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.0}),
-            ]
-            col = 3
-            tv = math.exp(-4.0 * gamma)
-            for st in range(t):
-                for x in range(-st, st + 1):
-                    y = y0 + x
-                    comps.append(ComponentSpec(id=f"c1_{st}_{x}", type=ComponentType.HWP, x=col, y=y, params={"angle_deg": h_ang, "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"c2_{st}_{x}", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": 0.0, "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"m_{st}_{x}", type=ComponentType.PBS, x=col + 2, y=y, params={"t_h": 1.0, "t_v": tv, "beam_dump_reflected": True, "transmission": 1.0}))
-                    # S_x with spin-independent Peierls flux e^{i * x_dest * Phi}:
-                    # |H> shifts x -> x-1 (so destination site is x-1 -> phase = (x-1)*phi_deg)
-                    comps.append(
-                        ComponentSpec(
-                            id=f"bd1_{st}_{x}",
-                            type=ComponentType.BD,
-                            x=col + 3,
-                            y=y,
-                            params={"displaced_pol": "H", "displacement_dir": -1, "phase_offset_deg": (x - 1) * phi_deg, "transmission": 1.0},
-                        )
-                    )
-                for x in range(-st - 1, st + 1):
-                    y = y0 + x
-                    # |V> shifts x -> x+1 (destination site is x+1 -> phase = (x+1)*phi_deg)
-                    comps.append(
-                        ComponentSpec(
-                            id=f"bd2_{st}_{x}",
-                            type=ComponentType.BD,
-                            x=col + 4,
-                            y=y,
-                            params={"displaced_pol": "V", "displacement_dir": 1, "phase_offset_deg": (x + 1) * phi_deg, "transmission": 1.0},
-                        )
-                    )
-                col += 5
-            for x in range(-t, t + 1):
-                comps.append(ComponentSpec(id=f"apd_{x}", type=ComponentType.APD, x=col + 1, y=y0 + x))
-            sim = engine.simulate(BenchState(width=col + 4, height=2 * t + 6, components=comps), seed=42, deterministic_counts=True)
+            bench = build_p17(t, h_ang, gamma, phi_deg)
+            sim = engine.simulate(bench, seed=42, deterministic_counts=True)
             tot = sum(a.exact_prob for a in sim.apds)
             cm_e = -sum(int(a.detector_id.split("_")[1]) * (a.exact_prob / max(tot, 1e-12)) for a in sim.apds)
 
@@ -359,52 +243,20 @@ def _repro_p18_gao_2024_yang_lee(engine: QuantumOpticsEngine, decompose_su2_fn) 
             m_np = m_qt.full()
             zq = float(np.real(m_qt.tr()))
 
-            # SVD decomposition M = s1 * U * diag(1, s2/s1) * V^dag into QWP-HWP-QWP + PPBS + QWP-HWP-QWP
-            u_m, sv, vh_m = np.linalg.svd(m_np)
-            s1 = float(sv[0])
-            tv = float((sv[1] / max(s1, 1e-12)) ** 2)
-            vq1, vh, vq2 = decompose_su2_fn(vh_m)
-            uq1, uh, uq2 = decompose_su2_fn(u_m)
-            j_opt = (
-                qwp_matrix(uq2)
-                @ hwp_matrix(uh)
-                @ qwp_matrix(uq1)
-                @ np.diag([1.0, math.sqrt(tv)])
-                @ qwp_matrix(vq2)
-                @ hwp_matrix(vh)
-                @ qwp_matrix(vq1)
-            )
-            comp_phase_deg = math.degrees(np.angle(np.vdot(j_opt.ravel(), (m_np / s1).ravel())))
-
-            # Equal-path MZI: upper arm = Identity, lower arm = M / s1 -> P_east - P_north = Re<psi|M/s1|psi>
+            s1 = float(np.linalg.svd(m_np, compute_uv=False)[0])
+            # Calibrate the fixed collection paths and arm insertion loss once,
+            # independently of beta, input polarization and the observed counts.
+            east_eff = 0.92 * 0.94 * (0.65 + 0.35 * 0.96)
+            north_eff = 0.995 * 0.92
+            common = 0.985 * 0.96 * 0.99 * 0.99**2 * 0.995
+            amplitude = math.sqrt(0.992**6 * 0.985)
             tr_acc = 0.0
+            bench = build_yang_lee_mzi(m_np)
             for pol in ("H", "V"):
-                bench = BenchState(
-                    width=15,
-                    height=9,
-                    components=[
-                        ComponentSpec(id="s", type=ComponentType.PPKTP, x=0, y=6, params={"emit_dir": "E", "initial_pol": pol}),
-                        ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=6, params={"transmission_810": 1.0}),
-                        ComponentSpec(id="if", type=ComponentType.IF, x=2, y=6, params={"center_nm": 810.0, "fwhm_nm": 2.0, "peak_transmission": 1.0}),
-                        ComponentSpec(id="bs1", type=ComponentType.BS, x=3, y=6, params={"orientation": "/", "reflectivity": 0.5, "transmission_loss": 0.0}),
-                        ComponentSpec(id="m_up", type=ComponentType.MIRROR, x=3, y=2, params={"orientation": "/", "reflectivity": 1.0}),
-                        ComponentSpec(id="vq1", type=ComponentType.QWP, x=4, y=6, params={"angle_deg": vq1, "transmission": 1.0}),
-                        ComponentSpec(id="vh", type=ComponentType.HWP, x=5, y=6, params={"angle_deg": vh, "transmission": 1.0}),
-                        ComponentSpec(id="vq2", type=ComponentType.QWP, x=6, y=6, params={"angle_deg": vq2, "transmission": 1.0}),
-                        ComponentSpec(id="ppbs", type=ComponentType.PBS, x=7, y=6, params={"t_h": 1.0, "t_v": tv, "beam_dump_reflected": True, "transmission": 1.0}),
-                        ComponentSpec(id="uq1", type=ComponentType.QWP, x=8, y=6, params={"angle_deg": uq1, "transmission": 1.0}),
-                        ComponentSpec(id="uh", type=ComponentType.HWP, x=9, y=6, params={"angle_deg": uh, "transmission": 1.0}),
-                        ComponentSpec(id="uq2", type=ComponentType.QWP, x=10, y=6, params={"angle_deg": uq2, "transmission": 1.0}),
-                        ComponentSpec(id="m_lo", type=ComponentType.MIRROR, x=11, y=6, params={"orientation": "/", "reflectivity": 1.0, "phase_shift_deg": comp_phase_deg}),
-                        ComponentSpec(id="bs2", type=ComponentType.BS, x=11, y=2, params={"orientation": "/", "reflectivity": 0.5, "transmission_loss": 0.0}),
-                        ComponentSpec(id="apd_e", type=ComponentType.APD, x=13, y=2),
-                        ComponentSpec(id="apd_n", type=ComponentType.APD, x=11, y=0),
-                    ],
-                )
-                sim = engine.simulate(bench, seed=42, deterministic_counts=True)
-                pe = next(a.exact_prob for a in sim.apds if a.detector_id == "apd_e")
-                pn = next(a.exact_prob for a in sim.apds if a.detector_id == "apd_n")
-                tr_acc += s1 * (pe - pn)
+                bench.get_component("ppktp").params["initial_pol"] = pol
+                ports = {a.detector_id: a.exact_prob for a in engine.simulate(bench, deterministic_counts=True).apds}
+                fringe = ports["apd_e"]/east_eff - ports["apd_n"]/north_eff
+                tr_acc += s1 * fringe / (common * amplitude * 0.996)
             z_eng.append(tr_acc)
             z_qt.append(zq)
         return z_eng, z_qt
@@ -477,29 +329,8 @@ def _repro_p19_xue_2024_self_accel(engine: QuantumOpticsEngine) -> dict[str, Any
         cms_e: list[float] = []
         cms_q: list[float] = []
         for t in range(1, max_steps + 1):
-            y0 = t + 2
-            comps: list[ComponentSpec] = [
-                ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=y0, params={"emit_dir": "E", "initial_pol": "R"}),
-                ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0),
-                ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.0}),
-            ]
-            col = 3
-            tv = math.exp(-4.0 * gamma)
-            for st in range(t):
-                for x in range(-st, st + 1):
-                    y = y0 + x
-                    comps.append(ComponentSpec(id=f"c1_{st}_{x}", type=ComponentType.HWP, x=col, y=y, params={"angle_deg": h_ang, "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"c2_{st}_{x}", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": 0.0, "transmission": 1.0}))
-                    if gamma > 0:
-                        comps.append(ComponentSpec(id=f"m_{st}_{x}", type=ComponentType.PBS, x=col + 2, y=y, params={"t_h": 1.0, "t_v": tv, "beam_dump_reflected": True, "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"bd1_{st}_{x}", type=ComponentType.BD, x=col + 3, y=y, params={"displaced_pol": "H", "displacement_dir": -1, "transmission": 1.0}))
-                for x in range(-st - 1, st + 1):
-                    y = y0 + x
-                    comps.append(ComponentSpec(id=f"bd2_{st}_{x}", type=ComponentType.BD, x=col + 4, y=y, params={"displaced_pol": "V", "displacement_dir": 1, "transmission": 1.0}))
-                col += 5
-            for x in range(-t, t + 1):
-                comps.append(ComponentSpec(id=f"apd_{x}", type=ComponentType.APD, x=col + 1, y=y0 + x))
-            sim = engine.simulate(BenchState(width=col + 4, height=2 * t + 6, components=comps), seed=42, deterministic_counts=True)
+            bench = build_p19(t, h_ang, gamma)
+            sim = engine.simulate(bench, seed=42, deterministic_counts=True)
             tot = sum(a.exact_prob for a in sim.apds)
             cm_e = -sum(int(a.detector_id.split("_")[1]) * (a.exact_prob / max(tot, 1e-12)) for a in sim.apds)
 
@@ -586,38 +417,8 @@ def _repro_p20_xiao_2024_edge_burst(engine: QuantumOpticsEngine) -> dict[str, An
         # measured directly on our optical breadboard via APD exact_prob & local Stokes S1 = (P_H - P_V)/(P_H + P_V)!
         for t_prev in range(steps):
             # Build t_prev-step breadboard starting at x0=3 (offset y0 = 6 so y = y0 + x in [0, 18])
-            y0 = 6
-            comps: list[ComponentSpec] = [
-                ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=y0 + x0, params={"emit_dir": "E", "initial_pol": "H"}),
-                ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0 + x0, params={"transmission_810": 1.0}),
-                ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0 + x0, params={"center_nm": 810.0, "fwhm_nm": 2.0, "peak_transmission": 1.0}),
-            ]
-            col = 3
-            active_min, active_max = x0, x0
-            for st in range(t_prev):
-                # U = R(th2/2) S R(th1/2) L(gamma)
-                for x in range(active_min, active_max + 1):
-                    y = y0 + x
-                    th1 = th_l if x <= 0 else th1_r
-                    comps.append(ComponentSpec(id=f"l_{st}_{x}", type=ComponentType.PBS, x=col, y=y, params={"t_h": 1.0, "t_v": tv, "beam_dump_reflected": True, "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"r1a_{st}_{x}", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": math.degrees(-th1 / 4.0), "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"r1b_{st}_{x}", type=ComponentType.HWP, x=col + 2, y=y, params={"angle_deg": 0.0, "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"bd1_{st}_{x}", type=ComponentType.BD, x=col + 3, y=y, params={"displaced_pol": "H", "displacement_dir": -1, "transmission": 1.0}))
-                for x in range(active_min - 1, active_max + 1):
-                    y = y0 + x
-                    comps.append(ComponentSpec(id=f"bd2_{st}_{x}", type=ComponentType.BD, x=col + 4, y=y, params={"displaced_pol": "V", "displacement_dir": 1, "transmission": 1.0}))
-                active_min -= 1
-                active_max += 1
-                for x in range(active_min, active_max + 1):
-                    y = y0 + x
-                    th2 = th_l if x <= 0 else th2_r
-                    comps.append(ComponentSpec(id=f"r2a_{st}_{x}", type=ComponentType.HWP, x=col + 5, y=y, params={"angle_deg": math.degrees(-th2 / 4.0), "transmission": 1.0}))
-                    comps.append(ComponentSpec(id=f"r2b_{st}_{x}", type=ComponentType.HWP, x=col + 6, y=y, params={"angle_deg": 0.0, "transmission": 1.0}))
-                col += 7
-            for x in range(active_min, active_max + 1):
-                if 0 <= y0 + x < 20:
-                    comps.append(ComponentSpec(id=f"apd_{x}", type=ComponentType.APD, x=col + 1, y=y0 + x))
-            sim = engine.simulate(BenchState(width=col + 4, height=20, components=comps), seed=42, deterministic_counts=True)
+            bench = build_p20(t_prev, x0, tv, th_l, th1_r, th2_r)
+            sim = engine.simulate(bench, seed=42, deterministic_counts=True)
             for a in sim.apds:
                 x_site = int(a.detector_id.split("_")[1])
                 if x_site in p_esc_eng:
@@ -805,33 +606,23 @@ def build_p21_zhou2025_bench(psi_qubit: np.ndarray, decompose_su2_fn, compiled_l
 
     col = 8
     for li, (par, cg) in enumerate(compiled_layers):
-        if par == 0:
-            for c, (q1, h, q2) in cg.items():
-                y = 2 + c // 2
-                comps.extend(
-                    [
-                        ComponentSpec(id=f"L{li}_{c}_q1", type=ComponentType.QWP, x=col, y=y, params={"angle_deg": q1, "transmission": 1.0}),
-                        ComponentSpec(id=f"L{li}_{c}_h", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": h, "transmission": 1.0}),
-                        ComponentSpec(id=f"L{li}_{c}_q2", type=ComponentType.QWP, x=col + 2, y=y, params={"angle_deg": q2, "transmission": 1.0}),
-                    ]
-                )
-            col += 3
-        else:
+        if par:
             for y in (2, 3, 4):
-                comps.append(ComponentSpec(id=f"L{li}_bdo_{y}", type=ComponentType.BD, x=col, y=y, params={"displaced_pol": "V", "displacement_dir": 1, "transmission": 1.0}))
+                comps.append(ComponentSpec(id=f"L{li}_bdo_{y}", type=ComponentType.BD, x=col, y=y,
+                                           params={"displaced_pol": "V", "displacement_dir": 1, "transmission": 1.0}))
             col += 1
-            for c, (q1, h, q2) in cg.items():
-                y = 2 + (c + 1) // 2
-                comps.extend(
-                    [
-                        ComponentSpec(id=f"L{li}_{c}_q1", type=ComponentType.QWP, x=col, y=y, params={"angle_deg": q1, "transmission": 1.0}),
-                        ComponentSpec(id=f"L{li}_{c}_h", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": h, "transmission": 1.0}),
-                        ComponentSpec(id=f"L{li}_{c}_q2", type=ComponentType.QWP, x=col + 2, y=y, params={"angle_deg": q2, "transmission": 1.0}),
-                    ]
-                )
-            col += 3
-            for y in (3, 4, 5):
-                comps.append(ComponentSpec(id=f"L{li}_bdi_{y}", type=ComponentType.BD, x=col, y=y, params={"displaced_pol": "V", "displacement_dir": -1, "transmission": 1.0}))
+        # Idle rails traverse an identity QHQ with the same three substrates.
+        by_row = {2 + (channel + par) // 2: angles for channel, angles in cg.items()}
+        for y in range(2, 5 + par):
+            angles = by_row.get(y, (0.0, 0.0, 0.0))
+            for offset, plate in enumerate((ComponentType.QWP, ComponentType.HWP, ComponentType.QWP)):
+                comps.append(ComponentSpec(id=f"L{li}_{y}_{offset}", type=plate, x=col+offset, y=y,
+                                           params={"angle_deg": angles[offset], "transmission": 1.0}))
+        col += 3
+        if par:
+            for y in (2, 3, 4, 5):
+                comps.append(ComponentSpec(id=f"L{li}_bdi_{y}", type=ComponentType.BD, x=col, y=y,
+                                           params={"displaced_pol": "V", "displacement_dir": -1, "transmission": 1.0}))
             col += 1
 
     comps.extend(
@@ -847,7 +638,7 @@ def build_p21_zhou2025_bench(psi_qubit: np.ndarray, decompose_su2_fn, compiled_l
             ComponentSpec(id="apd_3", type=ComponentType.APD, label="E4(|A⟩)", x=col + 2, y=4),
         ]
     )
-    return BenchState(width=col + 5, height=7, components=comps)
+    return parallel_walkoff_layout(BenchState(width=col + 5, height=7, components=comps))
 
 
 def _repro_p21_zhou_2025_ustc_3copy(engine: QuantumOpticsEngine, decompose_su2_fn) -> dict[str, Any]:
@@ -932,34 +723,8 @@ def _repro_p22_xiao_2026_crit_sensing(engine: QuantumOpticsEngine) -> dict[str, 
     tv = math.exp(-4.0 * gamma)
 
     def prob_dist_engine(th_var: float) -> np.ndarray:
-        y0 = steps + 2
-        comps: list[ComponentSpec] = [
-            ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=y0, params={"emit_dir": "E", "initial_pol": "V"}),
-            ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0),
-            ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.0}),
-        ]
-        col = 3
-        for st in range(steps):
-            # U = R(th1/2) S R(th2/2) Gamma(gamma), left x<=0: (th1=th_fix, th2=th_var), right x>0: (th1=th_var, th2=th_fix)
-            for x in range(-st, st + 1):
-                y = y0 + x
-                th2 = th_var if x <= 0 else th_fix
-                comps.append(ComponentSpec(id=f"g_{st}_{x}", type=ComponentType.PBS, x=col, y=y, params={"t_h": 1.0, "t_v": tv, "beam_dump_reflected": True, "transmission": 1.0}))
-                comps.append(ComponentSpec(id=f"r2a_{st}_{x}", type=ComponentType.HWP, x=col + 1, y=y, params={"angle_deg": math.degrees(-th2 / 4.0), "transmission": 1.0}))
-                comps.append(ComponentSpec(id=f"r2b_{st}_{x}", type=ComponentType.HWP, x=col + 2, y=y, params={"angle_deg": 0.0, "transmission": 1.0}))
-                comps.append(ComponentSpec(id=f"bd1_{st}_{x}", type=ComponentType.BD, x=col + 3, y=y, params={"displaced_pol": "H", "displacement_dir": -1, "transmission": 1.0}))
-            for x in range(-st - 1, st + 1):
-                y = y0 + x
-                comps.append(ComponentSpec(id=f"bd2_{st}_{x}", type=ComponentType.BD, x=col + 4, y=y, params={"displaced_pol": "V", "displacement_dir": 1, "transmission": 1.0}))
-            for x in range(-st - 1, st + 2):
-                y = y0 + x
-                th1 = th_fix if x <= 0 else th_var
-                comps.append(ComponentSpec(id=f"r1a_{st}_{x}", type=ComponentType.HWP, x=col + 5, y=y, params={"angle_deg": math.degrees(-th1 / 4.0), "transmission": 1.0}))
-                comps.append(ComponentSpec(id=f"r1b_{st}_{x}", type=ComponentType.HWP, x=col + 6, y=y, params={"angle_deg": 0.0, "transmission": 1.0}))
-            col += 7
-        for x in range(-steps, steps + 1):
-            comps.append(ComponentSpec(id=f"apd_{x}", type=ComponentType.APD, x=col + 1, y=y0 + x))
-        sim = engine.simulate(BenchState(width=col + 4, height=2 * steps + 6, components=comps), seed=42, deterministic_counts=True)
+        bench = build_p22(steps, tv, th_fix, th_var)
+        sim = engine.simulate(bench, seed=42, deterministic_counts=True)
         tot = sum(a.exact_prob for a in sim.apds)
         return np.array(
             [max(1e-12, next(a.exact_prob for a in sim.apds if a.detector_id == f"apd_{x}") / max(tot, 1e-12)) for x in range(-steps, steps + 1)]

@@ -11,24 +11,16 @@ from __future__ import annotations
 
 import html
 import math
-from dataclasses import dataclass, field
+import unicodedata
 from datetime import datetime, timezone
 from typing import Any
+from collections import defaultdict
 
-from liangguang.core.types import BenchState, ComponentSpec, ComponentType, Direction, SimulationResult
-from liangguang.physics.engine import QuantumOpticsEngine, bd_displacement_delta, reflect_dir
+from liangguang.core.types import BenchState, ComponentSpec, ComponentType, SimulationResult
+from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.gaussian_3d import match_thorlabs_nir_lens, trace_3d_gaussian_bench
+from liangguang.physics.optical_path import coherence_length_um, temporal_overlap_matrix
 from liangguang.physics.lab_engineering import _hardware_mount_spec, generate_alignment_guide
-
-# Refractive indices at 810 nm and nominal physical optical thicknesses (mm)
-_N_AIR_810 = 1.00027
-_N_BK7_810 = 1.5106
-_N_FS_810 = 1.4531
-_N_QUARTZ_810 = 1.5382
-_N_CALCITE_O_810 = 1.6484
-_N_CALCITE_E_810 = 1.4819
-_N_YVO4_O_810 = 1.9718
-_N_YVO4_E_810 = 2.1856
 
 # Real commercial optical mount footprints on 25 mm M6 grid: (axial_mm, transverse_mm, mount_label)
 _MOUNT_FOOTPRINT_MM: dict[ComponentType, tuple[float, float, str]] = {
@@ -64,347 +56,51 @@ _CLEAR_APERTURE_RADIUS_MM: dict[ComponentType, float] = {
 }
 
 
-@dataclass
-class _OPLRay:
-    x: int
-    y: int
-    direction: Direction
-    arm: str
-    geom_opl_mm: float = 0.0
-    material_opl_mm: float = 0.0
-    bd_disp_count: int = 0
-    bd_straight_count: int = 0
-    path_components: list[str] = field(default_factory=list)
-    mirrors_visited: list[str] = field(default_factory=list)
-    segments: list[tuple[int, int, int, int]] = field(default_factory=list)
-    hops: int = 0
-
-
-def _component_material_opl_mm(comp: ComponentSpec, bd_displaced: bool = False) -> float:
-    """Extra optical path length (n - n_air) * L in mm introduced by passing through comp's substrate."""
-    t = comp.type
-    p = comp.params or {}
-    if t in (ComponentType.PBS, ComponentType.BS):
-        # 25.4 mm N-BK7 cube
-        return (_N_BK7_810 - _N_AIR_810) * 25.4
-    if t in (ComponentType.HWP, ComponentType.QWP):
-        # 1.5 mm zero-order quartz waveplate
-        return (_N_QUARTZ_810 - _N_AIR_810) * 1.5
-    if t in (ComponentType.IF, ComponentType.DM):
-        return (_N_FS_810 - _N_AIR_810) * 3.0
-    if t == ComponentType.LENS:
-        return (_N_BK7_810 - _N_AIR_810) * 4.5
-    if t == ComponentType.BD:
-        wo = float(p.get("walkoff_mm", 4.0))
-        mat = str(p.get("material", "Calcite")).lower()
-        if mat == "yvo4":
-            length = wo * 9.90
-            n_eff = _N_YVO4_E_810 if bd_displaced else _N_YVO4_O_810
-        else:
-            length = wo * 9.42
-            n_eff = _N_CALCITE_E_810 if bd_displaced else _N_CALCITE_O_810
-        return (n_eff - _N_AIR_810) * length
-    return 0.0
-
-
-def analyze_multipath_opl(bench: BenchState) -> dict[str, Any]:
-    """Trace exact geometric + substrate optical path lengths (OPL) for every coherent path to each APD."""
-    pitch = float(bench.grid_pitch_mm)
-    grid: dict[tuple[int, int], ComponentSpec] = {(c.x, c.y): c for c in bench.components}
-    sources = [c for c in bench.components if c.type == ComponentType.PPKTP]
-
-    if_comps = [c for c in bench.components if c.type == ComponentType.IF]
-    fwhm_nm = min((float(c.params.get("fwhm_nm", 3.0)) for c in if_comps), default=3.0)
-    lam_nm = float(if_comps[0].params.get("center_nm", 810.0)) if if_comps else 810.0
-    # Gaussian spectral filter coherence length: L_c = (2 ln 2 / pi) * lambda^2 / Delta_lambda
-    coherence_len_um = (2.0 * math.log(2.0) / math.pi) * (lam_nm * lam_nm) / max(fwhm_nm, 0.05) * 1e-3
-
-    if not sources:
-        return {
-            "coherence_length_um": round(coherence_len_um, 1),
-            "filter_fwhm_nm": fwhm_nm,
-            "all_matched": True,
-            "max_geom_mismatch_um": 0.0,
-            "max_total_mismatch_um": 0.0,
-            "detector_reports": [],
-            "mismatched_segments": [],
-            "recommendations": [],
-        }
-
-    src = sources[0]
-    queue: list[_OPLRay] = [
-        _OPLRay(
-            x=src.x,
-            y=src.y,
-            direction=Direction(str(src.params.get("emit_dir", "E"))),
-            arm="signal",
-            path_components=[src.id],
-        )
-    ]
-    if str(src.params.get("spdc_mode", "heralded")) == "entangled":
-        idler_d = Direction(str(src.params.get("idler_dir", "S")))
-        queue.append(_OPLRay(x=src.x, y=src.y, direction=idler_d, arm="idler", path_components=[src.id]))
-
-    arrivals: dict[str, list[_OPLRay]] = {}
-    max_rays = 2400
-    processed = 0
-
-    while queue and processed < max_rays:
-        ray = queue.pop(0)
-        processed += 1
-        if ray.hops > 72:
-            continue
-        dx, dy = ray.direction.delta()
-        nx, ny = ray.x + dx, ray.y + dy
-        if not (0 <= nx < bench.width and 0 <= ny < bench.height):
-            continue
-
-        step_geom = pitch * _N_AIR_810
-        seg = (ray.x, ray.y, nx, ny)
-        comp = grid.get((nx, ny))
-
-        if comp is None:
-            queue.append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=ray.direction,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom,
-                    material_opl_mm=ray.material_opl_mm,
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components,
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            continue
-
-        if comp.type == ComponentType.APD:
-            arrivals.setdefault(comp.id, []).append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=ray.direction,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom,
-                    material_opl_mm=ray.material_opl_mm,
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            continue
-
-        if comp.type == ComponentType.MIRROR:
-            orient = str(comp.params.get("orientation", "/"))
-            ndir = reflect_dir(ray.direction, orient)
-            stage_mm = float(comp.params.get("stage_offset_mm", 0.0))
-            piezo_mm = float(comp.params.get("piezo_nm", 0.0)) * 1e-6
-            # Mirror on 45-deg linear stage shifts OPL by sqrt(2) * stage_offset
-            extra_geom = stage_mm * math.sqrt(2.0) + piezo_mm
-            queue.append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=ndir,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom + extra_geom,
-                    material_opl_mm=ray.material_opl_mm,
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited + [comp.id],
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            continue
-
-        if comp.type == ComponentType.BS:
-            orient = str(comp.params.get("orientation", "/"))
-            mat_opl = _component_material_opl_mm(comp)
-            # Transmitted branch
-            queue.append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=ray.direction,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom,
-                    material_opl_mm=ray.material_opl_mm + mat_opl,
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            # Reflected branch
-            rdir = reflect_dir(ray.direction, orient)
-            queue.append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=rdir,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom,
-                    material_opl_mm=ray.material_opl_mm + mat_opl,
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            continue
-
-        if comp.type == ComponentType.PBS:
-            mat_opl = _component_material_opl_mm(comp)
-            # PPBS with beam_dump_reflected only transmits
-            queue.append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=ray.direction,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom,
-                    material_opl_mm=ray.material_opl_mm + mat_opl,
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            if not bool(comp.params.get("beam_dump_reflected", False)):
-                orient = str(comp.params.get("orientation", "/"))
-                rdir = reflect_dir(ray.direction, orient)
-                queue.append(
-                    _OPLRay(
-                        x=nx,
-                        y=ny,
-                        direction=rdir,
-                        arm=ray.arm,
-                        geom_opl_mm=ray.geom_opl_mm + step_geom,
-                        material_opl_mm=ray.material_opl_mm + mat_opl,
-                        bd_disp_count=ray.bd_disp_count,
-                        bd_straight_count=ray.bd_straight_count,
-                        path_components=ray.path_components + [comp.id],
-                        mirrors_visited=ray.mirrors_visited,
-                        segments=ray.segments + [seg],
-                        hops=ray.hops + 1,
-                    )
-                )
-            continue
-
-        if comp.type == ComponentType.BD:
-            disp_dir = int(comp.params.get("displacement_dir", 1))
-            ddx, ddy = bd_displacement_delta(ray.direction, disp_dir)
-            # Straight branch (ordinary ray)
-            queue.append(
-                _OPLRay(
-                    x=nx,
-                    y=ny,
-                    direction=ray.direction,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + step_geom,
-                    material_opl_mm=ray.material_opl_mm + _component_material_opl_mm(comp, bd_displaced=False),
-                    bd_disp_count=ray.bd_disp_count,
-                    bd_straight_count=ray.bd_straight_count + 1,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg],
-                    hops=ray.hops + 1,
-                )
-            )
-            # Displaced branch (extraordinary ray shifted to (nx + ddx - dx, ny + ddy - dy) -> actually next cell is (nx+ddx, ny+ddy) in engine!)
-            # Engine steps BD from (nx, ny) directly to (nx+ddx, ny+ddy) for displaced pol.
-            tx, ty = nx + ddx, ny + ddy
-            if 0 <= tx < bench.width and 0 <= ty < bench.height:
-                # In a BD walk, the walkoff lateral displacement is 4 mm (not 25 mm grid), so physical geometric path length equals step_geom;
-                # the actual OPL difference comes from birefringent refractive index (n_e vs n_o) in _component_material_opl_mm.
-                next_comp = grid.get((tx, ty))
-                disp_ray = _OPLRay(
-                    x=tx,
-                    y=ty,
-                    direction=ray.direction,
-                    arm=ray.arm,
-                    geom_opl_mm=ray.geom_opl_mm + 2.0 * step_geom,
-                    material_opl_mm=ray.material_opl_mm + _component_material_opl_mm(comp, bd_displaced=True),
-                    bd_disp_count=ray.bd_disp_count + 1,
-                    bd_straight_count=ray.bd_straight_count,
-                    path_components=ray.path_components + [comp.id],
-                    mirrors_visited=ray.mirrors_visited,
-                    segments=ray.segments + [seg, (nx, ny, tx, ty)],
-                    hops=ray.hops + 2,
-                )
-                if next_comp is not None and next_comp.type == ComponentType.APD:
-                    disp_ray.path_components = disp_ray.path_components + [next_comp.id]
-                    arrivals.setdefault(next_comp.id, []).append(disp_ray)
-                else:
-                    # Back-step x,y so loop advances into (tx, ty) cleanly — instead handle inline if comp at (tx, ty)
-                    # Simpler: step ray from (tx - dx, ty - dy) only for clean handling? No, handle comp at (tx, ty) by stepping virtual coordinate:
-                    disp_ray.x = tx - dx
-                    disp_ray.y = ty - dy
-                    disp_ray.geom_opl_mm -= step_geom
-                    disp_ray.hops -= 1
-                    queue.append(disp_ray)
-            continue
-
-        # Straight-through components: DM, IF, LENS, HWP, QWP, FC, SMF
-        queue.append(
-            _OPLRay(
-                x=nx,
-                y=ny,
-                direction=ray.direction,
-                arm=ray.arm,
-                geom_opl_mm=ray.geom_opl_mm + step_geom,
-                material_opl_mm=ray.material_opl_mm + _component_material_opl_mm(comp),
-                bd_disp_count=ray.bd_disp_count,
-                bd_straight_count=ray.bd_straight_count,
-                path_components=ray.path_components + [comp.id],
-                mirrors_visited=ray.mirrors_visited,
-                segments=ray.segments + [seg],
-                hops=ray.hops + 1,
-            )
-        )
-
+def analyze_multipath_opl(bench: BenchState, *, max_rays: int = 2400, max_hops: int = 72) -> dict[str, Any]:
+    """Use the propagation engine's actual arrivals and path histories for fabrication diagnostics."""
+    trace = {}
+    QuantumOpticsEngine(max_hops=max_hops, intensity_cutoff=0.0, max_rays=max_rays).simulate(
+        bench, deterministic_counts=True, path_trace=trace
+    )
+    arrivals = trace.get("arrivals", {})
+    fwhm_nm = min((float(c.params.get("fwhm_nm", 3)) for c in bench.components if c.type == ComponentType.IF), default=3.0)
+    coherence_len_um = min((p.coherence_length_um for paths in arrivals.values() for p in paths), default=coherence_length_um(810, fwhm_nm))
     detector_reports: list[dict[str, Any]] = []
     mismatched_segments: list[dict[str, Any]] = []
     recommendations: list[str] = []
     max_geom_um = 0.0
     max_total_um = 0.0
 
-    for apd_id, rays in sorted(arrivals.items()):
+    groups = defaultdict(list)
+    for detector_id, packets in arrivals.items():
+        for packet in packets:
+            groups[detector_id, packet.arm, packet.direction].append(packet)
+    for (apd_id, arm, direction), rays in sorted(groups.items()):
+        local_length_um = min(r.coherence_length_um for r in rays)
         # Deduplicate rays by identical (round(geom, 4), round(mat, 4), mirrors)
-        unique_rays: list[_OPLRay] = []
-        seen_sig: set[tuple[float, float, tuple[str, ...]]] = set()
+        unique_rays: list = []
+        seen_sig = set()
         for r in rays:
-            sig = (round(r.geom_opl_mm, 4), round(r.material_opl_mm, 4), tuple(r.mirrors_visited))
+            sig = (round(r.geom_opl_um, 6), round(r.group_material_um, 6), r.coherence_length_um, r.mirrors_visited)
             if sig not in seen_sig:
                 seen_sig.add(sig)
                 unique_rays.append(r)
 
-        geoms = [r.geom_opl_mm for r in unique_rays]
-        totals = [r.geom_opl_mm + r.material_opl_mm for r in unique_rays]
+        geoms = [(r.geom_opl_um / 1000) for r in unique_rays]
+        totals = [(r.geom_opl_um / 1000) + (r.group_material_um / 1000) for r in unique_rays]
         delta_geom_um = (max(geoms) - min(geoms)) * 1000.0 if len(geoms) >= 2 else 0.0
         delta_total_um = (max(totals) - min(totals)) * 1000.0 if len(totals) >= 2 else 0.0
-        delta_mat_um = abs(delta_total_um - delta_geom_um)
+        material_um = [r.group_material_um for r in unique_rays]
+        delta_mat_um = max(material_um) - min(material_um)
         max_geom_um = max(max_geom_um, delta_geom_um)
         max_total_um = max(max_total_um, delta_total_um)
 
-        geom_ok = delta_geom_um <= coherence_len_um
-        total_ok = delta_total_um <= coherence_len_um
-        vis_est = math.exp(-4.0 * math.log(2.0) * ((delta_total_um / max(coherence_len_um, 1.0)) ** 2)) if len(totals) >= 2 else 1.0
+        geom_ok = delta_geom_um <= local_length_um
+        total_ok = delta_total_um <= local_length_um
+        vis_est = float(temporal_overlap_matrix(
+            [r.geom_opl_um + r.group_material_um for r in unique_rays],
+            [r.coherence_length_um for r in unique_rays],
+        ).min())
 
         # Recommend exact mirror stage shift to zero out ΔOPL
         comp_action = "各干涉臂光程自动配平，无需额外光程补偿。"
@@ -413,8 +109,8 @@ def analyze_multipath_opl(bench: BenchState) -> dict[str, Any]:
 
         if len(unique_rays) >= 2 and not total_ok:
             # Find shortest arm and longest arm
-            r_min = min(unique_rays, key=lambda r: r.geom_opl_mm + r.material_opl_mm)
-            r_max = max(unique_rays, key=lambda r: r.geom_opl_mm + r.material_opl_mm)
+            r_min = min(unique_rays, key=lambda r: (r.geom_opl_um / 1000) + (r.group_material_um / 1000))
+            r_max = max(unique_rays, key=lambda r: (r.geom_opl_um / 1000) + (r.group_material_um / 1000))
             # Mirrors unique to the shorter arm (extending it matches longer arm)
             short_mirrors = [m for m in r_min.mirrors_visited if m not in r_max.mirrors_visited]
             long_mirrors = [m for m in r_max.mirrors_visited if m not in r_min.mirrors_visited]
@@ -429,6 +125,7 @@ def analyze_multipath_opl(bench: BenchState) -> dict[str, Any]:
                     + (f"（其中玻璃/晶体色散光程占 {delta_mat_um:.0f} μm）。" if delta_mat_um > 50.0 else "。")
                 )
             elif long_mirrors:
+                recommended_mirror_shift_um = -round(shift_um, 1)
                 target_mirror = long_mirrors[0]
                 comp_action = (
                     f"将 45° 反射镜 '{target_mirror}' 平移台向内回缩 -{shift_um:.1f} μm "
@@ -468,7 +165,10 @@ def analyze_multipath_opl(bench: BenchState) -> dict[str, Any]:
                 "delta_geom_um": round(delta_geom_um, 1),
                 "delta_substrate_um": round(delta_mat_um, 1),
                 "delta_total_um": round(delta_total_um, 1),
-                "coherence_length_um": round(coherence_len_um, 1),
+                "carrier_mismatch_um": round(max(p.geom_opl_um+p.material_opl_um for p in rays) - min(p.geom_opl_um+p.material_opl_um for p in rays), 3),
+                "coherence_length_um": round(local_length_um, 1),
+                "arm": arm,
+                "direction": direction.value,
                 "geom_matched": geom_ok,
                 "total_matched": total_ok,
                 "status": "ok" if total_ok else ("warn_substrate" if geom_ok else "error_geom"),
@@ -488,13 +188,17 @@ def analyze_multipath_opl(bench: BenchState) -> dict[str, Any]:
             seen_s.add(key)
             dedup_segs.append(s)
 
-    all_matched = all(r["total_matched"] for r in detector_reports) if detector_reports else True
-    geom_all_matched = all(r["geom_matched"] for r in detector_reports) if detector_reports else True
+    unknown = trace.get("truncated", False) or not detector_reports
+    all_matched = not unknown and all(r["total_matched"] for r in detector_reports)
+    geom_all_matched = not unknown and all(r["geom_matched"] for r in detector_reports)
+    if unknown:
+        recommendations.append("光程尚未确定，请检查探测端口和追迹上限。")
 
     return {
         "coherence_length_um": round(coherence_len_um, 1),
         "filter_fwhm_nm": fwhm_nm,
         "all_matched": all_matched,
+        "opl_status": "unknown" if unknown else "matched" if all_matched else "mismatched",
         "geom_all_matched": geom_all_matched,
         "max_geom_mismatch_um": round(max_geom_um, 1),
         "max_total_mismatch_um": round(max_total_um, 1),
@@ -510,6 +214,23 @@ def analyze_mount_collisions(bench: BenchState) -> dict[str, Any]:
     comps = bench.components
     issues: list[dict[str, Any]] = []
     component_flags: dict[str, str] = {}
+    groups = defaultdict(list)
+    for comp in comps:
+        if comp.params.get("physical_id"):
+            groups[str(comp.params["physical_id"])].append(comp)
+    shared_groups = {}
+    for physical_id, group in groups.items():
+        first = group[0]
+        span_mm = pitch * (max(c.y for c in group) - min(c.y for c in group))
+        ready = (
+            first.type in (ComponentType.BD, ComponentType.HWP, ComponentType.QWP, ComponentType.PBS)
+            and all(c.x == first.x and c.type == first.type and c.params == first.params
+                    and c.hidden_params == first.hidden_params for c in group)
+            and float(first.params.get("clear_aperture_mm", 0)) >= span_mm + float(first.params.get("beam_diameter_mm", 2))
+        )
+        if len(group) > 1:
+            shared_groups[physical_id] = {"members": [c.id for c in group], "ready": ready}
+
 
     for i in range(len(comps)):
         a = comps[i]
@@ -544,12 +265,13 @@ def analyze_mount_collisions(bench: BenchState) -> dict[str, Any]:
             # Shared-aperture parallel multi-rail BD/HWP exception note
             shared_rail = (
                 axis_mode == "transverse_y"
-                and a.type == b.type
-                and a.type in (ComponentType.BD, ComponentType.HWP, ComponentType.QWP, ComponentType.PBS)
+                and a.params.get("physical_id")
+                and a.params.get("physical_id") == b.params.get("physical_id")
+                and shared_groups.get(str(a.params["physical_id"]), {}).get("ready", False)
             )
             if shared_rail:
                 severity = "shared_optic_note"
-                advice = f"{a.id} 与 {b.id} 为并行光束相邻通道：真实光学台上通常共用单块大口径 {a.type.value} 或采用 Ø12.7 mm 微型波片架并排。"
+                advice = f"{a.id} 与 {b.id} 为并行光束相邻通道：真实光学台上通常在相同设置下共用已标注 physical_id 的大口径 {a.type.value} 或采用 Ø12.7 mm 微型波片架并排。"
             elif clearance_mm < 0.0:
                 severity = "collision"
                 advice = f"{a.id} ({lbl_a}) 与 {b.id} ({lbl_b}) 中心距 {dist_mm:.1f} mm 小于外径和 {req_mm:.1f} mm，建议错开 1 个 M6 孔位（+25 mm）或改用紧凑底座。"
@@ -586,6 +308,7 @@ def analyze_mount_collisions(bench: BenchState) -> dict[str, Any]:
         "collision_count": len(hard_collisions),
         "tight_count": len(tight_pairs),
         "shared_rail_count": len(shared_notes),
+        "physical_groups": shared_groups,
         "ok": len(hard_collisions) == 0,
         "issues": issues,
         "component_flags": component_flags,
@@ -656,6 +379,7 @@ def build_assembly_plan(bench: BenchState) -> list[dict[str, Any]]:
                 {
                     "build_order": order_counter,
                     "component_id": comp.id,
+                    "physical_id": comp.params.get("physical_id"),
                     "type": comp.type.value,
                     "label": comp.label or comp.id,
                     "grid": [comp.x, comp.y],
@@ -817,6 +541,7 @@ def diagnose_bench_manufacturability(
         "pump_suppression_ok": sim.pump_suppression_ok,
         "global_visibility": round(sim.global_visibility, 4),
         "total_detected_prob": round(sim.total_detected_prob, 4),
+        "opl_status": opl["opl_status"],
         "opl_all_matched": opl["all_matched"],
         "opl_geom_matched": opl["geom_all_matched"],
         "max_opl_mismatch_um": opl["max_total_mismatch_um"],
@@ -999,11 +724,20 @@ def generate_blueprint_svg(
     board_h = bench.height * cell
     svg_w = max(980, pad_x * 2 + board_w)
     # Space below breadboard for side-elevation strip + BOM table
-    bom_rows = sum(len(s["items"]) for s in mfg["assembly_stages"])
-    bom_shown = min(bom_rows, 28)
+    flat_items = [it for stage in mfg["assembly_stages"] for it in stage["items"]]
+    bom_rows = len(flat_items)
+    groups = mounts["physical_groups"]
+    physical_count = bom_rows - sum(len(g["members"]) - 1 for g in groups.values() if g["ready"])
+    def column_width(strings):
+        return max((sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in v) * 6 + 16
+                    for v in strings), default=0)
+    hardware_x = 340
+    settings_x = hardware_x + max(216, column_width(it["hardware"] for it in flat_items))
+    tolerance_x = settings_x + max(258, column_width(it["setting"] for it in flat_items))
+    svg_w = max(svg_w, tolerance_x + 200)
     elev_y = pad_y + board_h + 44
     bom_y = elev_y + 92
-    svg_h = bom_y + 44 + bom_shown * 20 + 48
+    svg_h = bom_y + 44 + bom_rows * 20 + len(groups) * 16 + 48
 
     pitch = float(bench.grid_pitch_mm)
     cx = lambda gx: pad_x + gx * cell + cell / 2.0
@@ -1019,7 +753,9 @@ def generate_blueprint_svg(
         return "#d97706" if is_print else "#fbbf24"
 
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w} {svg_h}" width="{svg_w}" height="{svg_h}">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w*pitch/cell:.6f} {svg_h*pitch/cell:.6f}" '
+        f'width="{svg_w*pitch/cell:.6f}mm" height="{svg_h*pitch/cell:.6f}mm">',
+        f'<g transform="scale({pitch/cell:.15g})">',
         f'<rect x="0" y="0" width="{svg_w}" height="{svg_h}" fill="{bg}"/>',
         # Header engineering title block
         f'<rect x="20" y="14" width="{svg_w - 40}" height="58" rx="6" fill="{card_bg}" stroke="{plate_border}" stroke-width="1"/>',
@@ -1140,17 +876,16 @@ def generate_blueprint_svg(
     # Bottom BOM & Assembly Order Table
     parts.append(
         f'<text x="24" y="{bom_y + 14}" fill="{fg}" font-size="12" font-weight="700" font-family="system-ui, sans-serif">'
-        f'分步物理装调清单 (BOM · 共 {bom_rows} 件，按 ①→{bom_rows} 搭建顺序排列)</text>'
+        f'分步物理装调清单 (BOM · {bom_rows} 个安装位置，按经核实共用口径计 {physical_count} 件)</text>'
     )
-    cols = [24, 64, 154, 274, 490, 748]
+    cols = [24, 64, 235, hardware_x, settings_x, tolerance_x]
     headers = ["序", "器件 ID", "M6 孔位 (mm)", "推荐架具/晶体规格", "设定参数", "公差/自检"]
     hy = bom_y + 34
     parts.append(f'<rect x="20" y="{hy - 13}" width="{svg_w - 40}" height="20" fill="{card_bg}" stroke="{plate_border}" stroke-width="0.8"/>')
     for hx, htxt in zip(cols, headers):
         parts.append(f'<text x="{hx}" y="{hy}" fill="{fg}" font-size="9.5" font-weight="700" font-family="system-ui, sans-serif">{htxt}</text>')
 
-    flat_items = [it for st in mfg["assembly_stages"] for it in st["items"]]
-    for idx, it in enumerate(flat_items[:bom_shown]):
+    for idx, it in enumerate(flat_items):
         ry = hy + 20 + idx * 20
         cid = it["component_id"]
         tol_info = tols.get(cid)
@@ -1159,10 +894,10 @@ def generate_blueprint_svg(
             tol_str += " · 占空冲突"
         row_vals = [
             f'#{it["build_order"]}',
-            f'{cid} ({it["type"]})',
+            f'{cid} ({it["type"]})' + (f' / {it["physical_id"]}' if it["physical_id"] else ""),
             f'({it["grid"][0]},{it["grid"][1]}) {it["position_mm"]["x"]:.0f},{it["position_mm"]["y"]:.0f}',
-            it["hardware"][:26],
-            it["setting"][:34],
+            it["hardware"],
+            it["setting"],
             tol_str,
         ]
         if idx % 2 == 1:
@@ -1172,10 +907,21 @@ def generate_blueprint_svg(
                 f'<text x="{cx_t}" y="{ry}" fill="{fg if cx_t == cols[0] else muted}" font-size="9" font-family="monospace">{html.escape(str(val))}</text>'
             )
 
+    for row, (physical_id, group) in enumerate(groups.items()):
+        members = html.escape(", ".join(group["members"]))
+        status = "共用一件，设定及全跨度净口径已核对" if group["ready"] else "共用条件未满足，按独立件计数并复核架具"
+        parts.append(f'<text x="24" y="{hy + (bom_rows + 1)*20 + row*16}" fill="{fg}" font-size="9">'
+                     f'physical_id={html.escape(physical_id)} · {members} · {status}</text>')
+    bar_end = 24 + 100 * cell / pitch
+    parts.extend([
+        f'<path d="M24 {svg_h-42} H{bar_end}" stroke="{fg}" stroke-width="2"/>',
+        f'<text x="{bar_end+5}" y="{svg_h-39}" fill="{fg}" font-size="10">100 mm</text>',
+        f'<text x="24" y="{svg_h-26}" fill="{fg}" font-size="9">公用设施：泵浦激光、对准光阑、符合电子学、光束终端。共享光学件须核实 physical_id、同一光学设定与净口径；独立通道须核实微型架具间隙。</text>',
+    ])
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     parts.append(
         f'<text x="24" y="{svg_h - 14}" fill="{muted}" font-size="9" font-family="monospace">'
         f'LiangGuang Twin (量光孪生) · 13-Device Free-Space Quantum Optics Engineering Blueprint · Generated {ts}</text>'
     )
-    parts.append("</svg>")
+    parts.append("</g></svg>")
     return "\n".join(parts)

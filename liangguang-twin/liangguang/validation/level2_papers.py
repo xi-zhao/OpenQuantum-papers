@@ -34,12 +34,15 @@ import warnings
 from typing import Any
 
 import numpy as np
-from scipy.optimize import minimize
 
 with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     import qutip as qt
 
+from liangguang.physics.paper_benches import (
+    _build_split_step_bench, _decompose_su2_to_qhq, build_bell_collective_bench,
+    build_p04, build_p05, build_p06, floquet_coin,
+)
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 from liangguang.physics.engine import QuantumOpticsEngine, evaluate_chsh_experiment
 from liangguang.physics.multiphoton_hom import (
@@ -85,31 +88,6 @@ def _qt_ry(theta_rad: float) -> qt.Qobj:
     return qt.Qobj(
         [[math.cos(theta_rad / 2.0), -math.sin(theta_rad / 2.0)], [math.sin(theta_rad / 2.0), math.cos(theta_rad / 2.0)]]
     )
-
-
-def _decompose_su2_to_qhq(u_target: np.ndarray) -> tuple[float, float, float]:
-    """Decompose any 2x2 unitary U (up to global phase) into QWP(q2) · HWP(h) · QWP(q1)."""
-    # Normalize determinant to SU(2)
-    det = np.linalg.det(u_target)
-    u = u_target / np.sqrt(det)
-
-    def loss(x: np.ndarray) -> float:
-        q1, h, q2 = float(x[0]), float(x[1]), float(x[2])
-        m = qwp_matrix(q2) @ hwp_matrix(h) @ qwp_matrix(q1)
-        # Overlap |Tr(u^dag m)| / 2 == 1 iff m == e^{i phi} u
-        tr_ov = abs(np.trace(u.conj().T @ m)) / 2.0
-        return 1.0 - tr_ov
-
-    best = (1e9, (0.0, 0.0, 0.0))
-    for q1_0 in (0.0, 45.0, 90.0):
-        for h_0 in (0.0, 22.5, 67.5):
-            for q2_0 in (0.0, 45.0):
-                res = minimize(loss, np.array([q1_0, h_0, q2_0]), method="Nelder-Mead", options={"xatol": 1e-5, "fatol": 1e-11})
-                if res.fun < best[0]:
-                    best = (float(res.fun), (float(res.x[0]) % 180.0, float(res.x[1]) % 180.0, float(res.x[2]) % 180.0))
-                    if best[0] < 1e-9:
-                        return best[1]
-    return best[1]
 
 
 def _build_n_step_bd_walk_bench(
@@ -183,108 +161,6 @@ def _qutip_1d_walk(
         float(np.real((psi.dag() * qt.tensor(qt.basis(n_pos, k) * qt.basis(n_pos, k).dag(), qt.qeye(2)) * psi)))
         for k in range(n_pos)
     ]
-
-
-def _build_split_step_bench(
-    steps: int,
-    theta1_rad: float,
-    theta2_neg_rad: float,
-    theta2_pos_rad: float,
-    init_pol: str = "H",
-    gamma_m1: float = 0.0,
-    gamma_m2: float = 0.0,
-    chiral_symmetric_frame: bool = False,
-) -> BenchState:
-    """General split-step BD optical bench supporting Hermitian, PT-symmetric, NHSE, and Chiral frames.
-
-    If chiral_symmetric_frame is False:
-      U = T_down · R_y(th2(x)) · M_2(gamma_m2) · T_up · R_y(th1) · M_1(gamma_m1)
-    If chiral_symmetric_frame is True:
-      U = R_y(th1/2) · T_down · R_y(th2(x)) · T_up · R_y(th1/2)
-    """
-    y_mid = steps + 1
-    height = 2 * steps + 3
-    comps: list[ComponentSpec] = [
-        ComponentSpec(
-            id="ppktp",
-            type=ComponentType.PPKTP,
-            x=0,
-            y=y_mid,
-            params={"spdc_mode": "heralded", "emit_dir": "E", "initial_pol": init_pol, "crystal_temp_c": 25.0, "target_temp_c": 25.0},
-        ),
-        ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y_mid),
-        ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y_mid, params={"center_nm": 810.0, "fwhm_nm": 2.5}),
-    ]
-
-    col = 3
-    active_xs = {0}
-
-    def add_ry(tag: str, xs: set[int], angle_fn) -> None:
-        nonlocal col
-        for xp in sorted(xs):
-            deg = (-math.degrees(angle_fn(xp)) / 4.0) % 180.0
-            comps.append(ComponentSpec(id=f"{tag}a_{xp}", type=ComponentType.HWP, x=col, y=y_mid + xp, params={"angle_deg": deg}))
-        col += 1
-        for xp in sorted(xs):
-            comps.append(ComponentSpec(id=f"{tag}b_{xp}", type=ComponentType.HWP, x=col, y=y_mid + xp, params={"angle_deg": 0.0}))
-        col += 1
-
-    def add_ppbs_loss(tag: str, xs: set[int], t_h: float, t_v: float) -> None:
-        nonlocal col
-        for xp in sorted(xs):
-            comps.append(
-                ComponentSpec(
-                    id=f"{tag}_{xp}",
-                    type=ComponentType.PBS,
-                    x=col,
-                    y=y_mid + xp,
-                    params={"t_h": t_h, "t_v": t_v, "beam_dump_reflected": True, "transmission": 0.995},
-                )
-            )
-        col += 1
-
-    for s in range(steps):
-        if gamma_m1 > 0.0:
-            add_ppbs_loss(f"m1_{s}", active_xs, 1.0, math.exp(-2.0 * gamma_m1))
-
-        th1_use = theta1_rad / 2.0 if chiral_symmetric_frame else theta1_rad
-        add_ry(f"r1_{s}", active_xs, lambda _x, a=th1_use: a)
-
-        # T_up: BD(H, +1)
-        after_up: set[int] = set()
-        for xp in sorted(active_xs):
-            comps.append(
-                ComponentSpec(id=f"bdup_{s}_{xp}", type=ComponentType.BD, x=col, y=y_mid + xp, params={"displaced_pol": "H", "displacement_dir": 1})
-            )
-            after_up.add(xp)
-            after_up.add(xp + 1)
-        col += 1
-
-        if gamma_m2 > 0.0:
-            # Passive PT/NHSE complementary loss diag(e^-gamma, 1)
-            add_ppbs_loss(f"m2_{s}", after_up, math.exp(-2.0 * gamma_m2), 1.0)
-
-        add_ry(f"r2_{s}", after_up, lambda xp: theta2_pos_rad if xp >= 0 else theta2_neg_rad)
-
-        # T_down: BD(V, -1)
-        after_dn: set[int] = set()
-        for xp in sorted(after_up):
-            comps.append(
-                ComponentSpec(id=f"bddn_{s}_{xp}", type=ComponentType.BD, x=col, y=y_mid + xp, params={"displaced_pol": "V", "displacement_dir": -1})
-            )
-            after_dn.add(xp)
-            after_dn.add(xp - 1)
-        col += 1
-
-        if chiral_symmetric_frame:
-            add_ry(f"r3_{s}", after_dn, lambda _x: theta1_rad / 2.0)
-
-        active_xs = after_dn
-
-    apd_x = col + 1
-    for xp in range(-steps, steps + 1):
-        comps.append(ComponentSpec(id=f"apd_{xp}", type=ComponentType.APD, label=f"x={xp}", x=apd_x, y=y_mid + xp))
-    return BenchState(width=apd_x + 2, height=height, components=comps)
 
 
 def _qutip_split_step(
@@ -407,41 +283,7 @@ def _repro_p02_bian_2015_sic_povm(engine: QuantumOpticsEngine) -> dict[str, Any]
         np.array([1.0 / math.sqrt(3.0), math.sqrt(2.0 / 3.0) * np.exp(1j * 4.0 * math.pi / 3.0)], dtype=np.complex128),
     ]
     povm_qt = [0.5 * qt.ket2dm(qt.Qobj(p)) for p in phis]
-    theta_split_23 = math.degrees(0.5 * math.acos(math.sqrt(2.0 / 3.0)))  # 17.6322°
-
-    def build_sic_bench(init_pol: str) -> BenchState:
-        return BenchState(
-            width=16,
-            height=7,
-            components=[
-                ComponentSpec(id="ppktp", type=ComponentType.PPKTP, x=0, y=1, params={"emit_dir": "E", "initial_pol": init_pol}),
-                ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=1),
-                ComponentSpec(id="if", type=ComponentType.IF, x=2, y=1, params={"center_nm": 810.0, "fwhm_nm": 2.5}),
-                # Stage 1: Split |H> (y=1) and |V> (y=2)
-                ComponentSpec(id="bd1", type=ComponentType.BD, x=3, y=1, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="h1_1", type=ComponentType.HWP, x=4, y=1, params={"angle_deg": 22.5}),
-                ComponentSpec(id="h1_2", type=ComponentType.HWP, x=4, y=2, params={"angle_deg": 45.0}),
-                # Stage 2: Extract Outcome 0 on y=1 (a/sqrt(2) |H>), merge b|H> + (a/sqrt(2))|V> on y=2
-                ComponentSpec(id="bd2_1", type=ComponentType.BD, x=5, y=1, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="bd2_2", type=ComponentType.BD, x=5, y=2, params={"displaced_pol": "V", "displacement_dir": 1}),
-                # Stage 3: Hadamard on y=2 -> H_comp = sqrt(3/2)*a1, V_comp = rem_V; separate & split 2/3 to Outcome 1
-                ComponentSpec(id="h2_2", type=ComponentType.HWP, x=6, y=2, params={"angle_deg": 22.5}),
-                ComponentSpec(id="bd3_2", type=ComponentType.BD, x=7, y=2, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="h3_2", type=ComponentType.HWP, x=8, y=2, params={"angle_deg": theta_split_23}),
-                ComponentSpec(id="h3_3", type=ComponentType.HWP, x=8, y=3, params={"angle_deg": 45.0}),
-                ComponentSpec(id="bd4_2", type=ComponentType.BD, x=9, y=2, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="bd4_3", type=ComponentType.BD, x=9, y=3, params={"displaced_pol": "V", "displacement_dir": 1}),
-                # Stage 4: Exact unitary W on y=3 -> QWP(36.2463°) + HWP(130.6231°) -> BD5 splits Outcome 2 (y=3) & Outcome 3 (y=4)
-                ComponentSpec(id="q4_3", type=ComponentType.QWP, x=10, y=3, params={"angle_deg": 36.24626}),
-                ComponentSpec(id="h4_3", type=ComponentType.HWP, x=11, y=3, params={"angle_deg": 130.62313}),
-                ComponentSpec(id="bd5_3", type=ComponentType.BD, x=12, y=3, params={"displaced_pol": "V", "displacement_dir": 1}),
-                # 4 SIC-POVM detectors
-                ComponentSpec(id="apd_0", type=ComponentType.APD, label="E0", x=14, y=1),
-                ComponentSpec(id="apd_1", type=ComponentType.APD, label="E1", x=14, y=2),
-                ComponentSpec(id="apd_2", type=ComponentType.APD, label="E2", x=14, y=3),
-                ComponentSpec(id="apd_3", type=ComponentType.APD, label="E3", x=14, y=4),
-            ],
-        )
+    from liangguang.physics.paper_templates import build_paper_bench
 
     probe_states = {
         "H": qt.basis(2, 0),
@@ -464,12 +306,22 @@ def _repro_p02_bian_2015_sic_povm(engine: QuantumOpticsEngine) -> dict[str, Any]
     sims_f: list[float] = []
     probe_bars: list[dict[str, Any]] = []
 
+    bench = build_paper_bench("P02-Bian2015-SICPOVM")
+    qe = 0.65
+    common_transmission = 0.985 * 0.96 * 0.99 * 0.92  # DM, IF, lens, FC
+    max_loss_error = 0.0
+    by_probe = {}
     for label, ket in probe_states.items():
-        sim = engine.simulate(build_sic_bench(label), seed=42, deterministic_counts=True)
-        raw_cal = [sim.apds[k].exact_prob / path_trans[k] for k in range(4)]
-        tot = sum(raw_cal)
-        p_eng = [v / tot for v in raw_cal]
+        bench.get_component("ppktp").params["initial_pol"] = label
+        sim = engine.simulate(bench, seed=42, deterministic_counts=True)
+        ports = {a.detector_id: a for a in sim.apds}
+        p_eng = [ports[f"apd_{k}"].signal_rate_hz / (50000 * qe * common_transmission * path_trans[k])
+                 for k in range(4)]
         p_qt = [float(np.real(qt.expect(e_k, ket))) for e_k in povm_qt]
+        predicted_loss = 1 - common_transmission * float(np.dot(path_trans, p_qt))
+        loss = sim.port_accounting["absorption_loss_prob"]
+        max_loss_error = max(max_loss_error, abs(loss - predicted_loss), sim.port_accounting["completeness_residual"])
+        by_probe[label] = {"absolute_apd": [ports[f"apd_{k}"].exact_prob for k in range(4)], "passive_loss": loss}
         err = max(abs(a - b) for a, b in zip(p_eng, p_qt))
         max_err = max(max_err, err)
         sims_f.append(_bhattacharyya_similarity(p_eng, p_qt))
@@ -479,7 +331,7 @@ def _repro_p02_bian_2015_sic_povm(engine: QuantumOpticsEngine) -> dict[str, Any]
             ]
 
     mean_fid = float(np.mean(sims_f))
-    passed = (mean_fid > 0.999) and (max_err < 0.005)
+    passed = (mean_fid > 0.999) and (max_err < 0.005) and max_loss_error < 1e-4
     return {
         "id": "P02-Bian2015-SICPOVM",
         "group": "薛鹏组",
@@ -488,7 +340,9 @@ def _repro_p02_bian_2015_sic_povm(engine: QuantumOpticsEngine) -> dict[str, Any]
         "title": "基于 1D BD 光子量子行走的单比特对称信息完备广义测量 (SIC-POVM)",
         "devices_used": ["PPKTP", "DM", "IF", "HWP", "QWP", "BD", "APD"],
         "passed": passed,
+        "absolute_probe_results": by_probe,
         "metrics": {
+            "max_passive_loss_error": round(max_loss_error, 8),
             "probe_states_tested": len(probe_states),
             "mean_povm_fidelity": round(mean_fid, 6),
             "max_outcome_prob_error": round(max_err, 6),
@@ -560,58 +414,9 @@ def _repro_p04_zhan_2017_nonunitary_winding(engine: QuantumOpticsEngine) -> dict
         mean_x_eng = 0.0
         tot_esc_eng = 0.0
         for t in range(1, steps + 1):
-            y0 = 1
-            comps: list[ComponentSpec] = [
-                ComponentSpec(id="ppktp", type=ComponentType.PPKTP, x=0, y=y0, params={"emit_dir": "E", "initial_pol": "H"}),
-                ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=y0),
-                ComponentSpec(id="if", type=ComponentType.IF, x=2, y=y0, params={"center_nm": 810.0, "fwhm_nm": 2.5}),
-            ]
-            col = 3
-            active_xs = {0}
-            d1 = (-math.degrees(th1) / 4.0) % 180.0
-            d2 = (-math.degrees(th2) / 4.0) % 180.0
-            for s in range(t):
-                # R_y(th1)
-                for xp in sorted(active_xs):
-                    comps.append(ComponentSpec(id=f"a1_{s}_{xp}", type=ComponentType.HWP, x=col, y=y0 + xp, params={"angle_deg": d1}))
-                col += 1
-                for xp in sorted(active_xs):
-                    comps.append(ComponentSpec(id=f"b1_{s}_{xp}", type=ComponentType.HWP, x=col, y=y0 + xp, params={"angle_deg": 0.0}))
-                col += 1
-                # BD(H, +1)
-                nxt_xs: set[int] = set()
-                for xp in sorted(active_xs):
-                    comps.append(ComponentSpec(id=f"bd_{s}_{xp}", type=ComponentType.BD, x=col, y=y0 + xp, params={"displaced_pol": "H", "displacement_dir": 1}))
-                    nxt_xs.add(xp)
-                    nxt_xs.add(xp + 1)
-                col += 1
-                # R_y(th2)
-                for xp in sorted(nxt_xs):
-                    comps.append(ComponentSpec(id=f"a2_{s}_{xp}", type=ComponentType.HWP, x=col, y=y0 + xp, params={"angle_deg": d2}))
-                col += 1
-                for xp in sorted(nxt_xs):
-                    comps.append(ComponentSpec(id=f"b2_{s}_{xp}", type=ComponentType.HWP, x=col, y=y0 + xp, params={"angle_deg": 0.0}))
-                col += 1
-                # For intermediate steps s < t-1, dump |V> (PPBS t_h=1, t_v=0) so only surviving |H> advances!
-                if s < t - 1:
-                    for xp in sorted(nxt_xs):
-                        comps.append(
-                            ComponentSpec(
-                                id=f"abs_{s}_{xp}",
-                                type=ComponentType.PBS,
-                                x=col,
-                                y=y0 + xp,
-                                params={"t_h": 1.0, "t_v": 0.0, "beam_dump_reflected": True, "transmission": 1.0},
-                            )
-                        )
-                    col += 1
-                active_xs = nxt_xs
-
-            # At final step t, measure escaped |V> probability at every site x (compensated for passive HWP/BD/DM/IF insertion loss)
+            bench = build_p04(t, th1, th2)
             step_loss = (0.985 * 0.96) * ((0.992**4) * 0.985) ** t
-            for xp in range(t + 1):
-                comps.append(ComponentSpec(id=f"apd_{xp}", type=ComponentType.APD, x=col + 1, y=y0 + xp))
-            sim = engine.simulate(BenchState(width=col + 3, height=steps + 4, components=comps), seed=42, deterministic_counts=True)
+            sim = engine.simulate(bench, seed=42, deterministic_counts=True)
             for xp, apd in enumerate(sim.apds):
                 p_v_cal = apd.v_prob / step_loss
                 mean_x_eng += xp * p_v_cal
@@ -669,15 +474,9 @@ def _repro_p04_zhan_2017_nonunitary_winding(engine: QuantumOpticsEngine) -> dict
 
 def _repro_p05_wang_2019_dqpt(engine: QuantumOpticsEngine) -> dict[str, Any]:
     """Wang et al., PRL 122, 020501 (2019): Dynamic Quantum Phase Transitions via Loschmidt echo in Floquet QWs."""
-    def u_k_mat(k: float, t1: float, t2: float) -> np.ndarray:
-        ry = lambda th: np.array([[math.cos(th / 2.0), -math.sin(th / 2.0)], [math.sin(th / 2.0), math.cos(th / 2.0)]], dtype=np.complex128)
-        s1 = np.array([[np.exp(-1j * k), 0.0], [0.0, 1.0]], dtype=np.complex128)
-        s2 = np.array([[1.0, 0.0], [0.0, np.exp(1j * k)]], dtype=np.complex128)
-        return ry(t1 / 2.0) @ s2 @ ry(t2) @ s1 @ ry(t1 / 2.0)
-
     def simulate_loschmidt_curve(k_val: float, t1_i: float, t2_i: float, t1_f: float, t2_f: float, max_t: int = 8):
-        ui = qt.Qobj(u_k_mat(k_val, t1_i, t2_i))
-        uf = qt.Qobj(u_k_mat(k_val, t1_f, t2_f))
+        ui = qt.Qobj(floquet_coin(k_val, t1_i, t2_i))
+        uf = qt.Qobj(floquet_coin(k_val, t1_f, t2_f))
         _, vi = ui.eigenstates()
         psi0 = vi[0]
         # Build preparation unitary V_prep mapping |H> -> |psi0>
@@ -693,30 +492,7 @@ def _repro_p05_wang_2019_dqpt(engine: QuantumOpticsEngine) -> dict[str, Any]:
         for t in range(1, max_t + 1):
             u_t = np.linalg.matrix_power(uf_np, t)
             qe1, he, qe2 = _decompose_su2_to_qhq(u_t)
-            bench = BenchState(
-                width=16,
-                height=6,
-                components=[
-                    ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=2, params={"emit_dir": "E", "initial_pol": "H"}),
-                    ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=2),
-                    ComponentSpec(id="if", type=ComponentType.IF, x=2, y=2),
-                    # Prepare |psi_i(k)>
-                    ComponentSpec(id="p1", type=ComponentType.QWP, x=3, y=2, params={"angle_deg": qp1}),
-                    ComponentSpec(id="p2", type=ComponentType.HWP, x=4, y=2, params={"angle_deg": hp}),
-                    ComponentSpec(id="p3", type=ComponentType.QWP, x=5, y=2, params={"angle_deg": qp2}),
-                    # Evolve under U_f(k)^t
-                    ComponentSpec(id="e1", type=ComponentType.QWP, x=6, y=2, params={"angle_deg": qe1}),
-                    ComponentSpec(id="e2", type=ComponentType.HWP, x=7, y=2, params={"angle_deg": he}),
-                    ComponentSpec(id="e3", type=ComponentType.QWP, x=8, y=2, params={"angle_deg": qe2}),
-                    # Project onto |psi_i(k)> via V_prep^dag + PBS
-                    ComponentSpec(id="m1", type=ComponentType.QWP, x=9, y=2, params={"angle_deg": qm1}),
-                    ComponentSpec(id="m2", type=ComponentType.HWP, x=10, y=2, params={"angle_deg": hm}),
-                    ComponentSpec(id="m3", type=ComponentType.QWP, x=11, y=2, params={"angle_deg": qm2}),
-                    ComponentSpec(id="pbs", type=ComponentType.PBS, x=12, y=2, params={"orientation": "\\"}),
-                    ComponentSpec(id="apd_l", type=ComponentType.APD, x=14, y=2),
-                    ComponentSpec(id="apd_o", type=ComponentType.APD, x=12, y=4),
-                ],
-            )
+            bench = build_p05(qp1, hp, qp2, qe1, he, qe2, qm1, hm, qm2)
             sim = engine.simulate(bench, seed=42, deterministic_counts=True)
             pl = sim.apds[0].exact_prob
             po = sim.apds[1].exact_prob
@@ -778,23 +554,7 @@ def _repro_p06_xiao_2019_pt_criticality(engine: QuantumOpticsEngine) -> dict[str
 
             rhos_eng = []
             for pol in ("H", "V"):
-                bench = BenchState(
-                    width=14,
-                    height=5,
-                    components=[
-                        ComponentSpec(id="s", type=ComponentType.PPKTP, x=0, y=2, params={"emit_dir": "E", "initial_pol": pol}),
-                        ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=2),
-                        ComponentSpec(id="if", type=ComponentType.IF, x=2, y=2),
-                        ComponentSpec(id="v1", type=ComponentType.QWP, x=3, y=2, params={"angle_deg": qv1}),
-                        ComponentSpec(id="v2", type=ComponentType.HWP, x=4, y=2, params={"angle_deg": hv}),
-                        ComponentSpec(id="v3", type=ComponentType.QWP, x=5, y=2, params={"angle_deg": qv2}),
-                        ComponentSpec(id="ppbs", type=ComponentType.PBS, x=6, y=2, params={"t_h": 1.0, "t_v": tv_ratio, "beam_dump_reflected": True, "transmission": 0.995}),
-                        ComponentSpec(id="u1", type=ComponentType.QWP, x=7, y=2, params={"angle_deg": qu1}),
-                        ComponentSpec(id="u2", type=ComponentType.HWP, x=8, y=2, params={"angle_deg": hu}),
-                        ComponentSpec(id="u3", type=ComponentType.QWP, x=9, y=2, params={"angle_deg": qu2}),
-                        ComponentSpec(id="apd", type=ComponentType.APD, x=12, y=2),
-                    ],
-                )
+                bench = build_p06(pol, qv1, hv, qv2, tv_ratio, qu1, hu, qu2)
                 sim = engine.simulate(bench, seed=42, deterministic_counts=True)
                 rho = np.array(sim.single_qubit_rho_re) + 1j * np.array(sim.single_qubit_rho_im)
                 rhos_eng.append(rho)
@@ -961,66 +721,6 @@ def _repro_p09_hou_2018_ustc_collective(engine: QuantumOpticsEngine) -> dict[str
     """
     # Prepare each of the 4 canonical 2-qubit Bell states encoded in Path (y=2,3) ⊗ Polarization (H,V)
     # and decode deterministically into 4 single-photon APDs (Phi+, Phi-, Psi+, Psi-) via BD + HWP interferometer!
-    def build_bell_collective_bench(bell_state: str) -> BenchState:
-        # Preparation of Path (0=y2, 1=y3) ⊗ Pol (H, V) Bell states:
-        # Start at y=2 with |H>, HWP(22.5°) -> (|H>+|V>)/√2 -> BD1(V,+1) -> (|0,H> + |1,V>)/√2 = |Phi+>!
-        # Local ops on y=3 convert |Phi+> into all 4 Bell states:
-        #   Phi+: no op on y=3 -> (|0,H> + |1,V>)/√2
-        #   Phi-: HWP(0°) on y=3 flips |V> -> -|V> => (|0,H> - |1,V>)/√2
-        #   Psi+: HWP(45°) on y=3 flips |V> -> |H>, wait: need |0,V> + |1,H>:
-        #         HWP(45°) on BOTH y=2 and y=3 gives (|0,V> + |1,H>)/√2 = |Psi+>!
-        #   Psi-: HWP(45°) on y=2, HWP(-45°)? HWP(45°) on y=2 (|H>->|V>) and HWP(45°)+HWP(0°) on y=3 (|V>->|H>->+|H>):
-        #         use BD phase 180° on y=2->y=3 for minus sign!
-        comps: list[ComponentSpec] = [
-            ComponentSpec(id="src", type=ComponentType.PPKTP, x=0, y=2, params={"emit_dir": "E", "initial_pol": "H"}),
-            ComponentSpec(id="dm", type=ComponentType.DM, x=1, y=2),
-            ComponentSpec(id="if", type=ComponentType.IF, x=2, y=2, params={"center_nm": 810.0, "fwhm_nm": 2.5}),
-            ComponentSpec(id="prep_h", type=ComponentType.HWP, x=3, y=2, params={"angle_deg": 22.5}),
-            ComponentSpec(
-                id="prep_bd",
-                type=ComponentType.BD,
-                x=4,
-                y=2,
-                params={"displaced_pol": "V", "displacement_dir": 1, "phase_offset_deg": 180.0 if bell_state in ("phi_minus", "psi_minus") else 0.0},
-            ),
-        ]
-        if bell_state in ("psi_plus", "psi_minus"):
-            comps.append(ComponentSpec(id="p_sw2", type=ComponentType.HWP, x=5, y=2, params={"angle_deg": 45.0}))
-            comps.append(ComponentSpec(id="p_sw3", type=ComponentType.HWP, x=5, y=3, params={"angle_deg": 45.0}))
-
-        # Deterministic Collective Bell-State Analyzer (CNOT via BD recombination + Hadamard + BD readout):
-        # 1) BD_recomb(H, +1) on y=2 shifts |0,H> -> y=3 (meets |1,V> on y=3 -> Phi± subspace!)
-        #    and leaves |0,V> on y=2; on y=3, BD(H,+1) shifts |1,H> -> y=4!
-        #    Even cleaner: swap pol on y=3 via HWP(45°):
-        #      Phi±: (|0,H> ± |1,H>)/√2 -> same polarization H, different paths!
-        #      Psi±: (|0,V> ± |1,V>)/√2 -> same polarization V, different paths!
-        #    Now shift |1,H> up via BD(H,-1) onto y=2 and |1,V> up? Instead use 50:50 BS / BD interferometer!
-        #    With BD(V, -1) on y=3:
-        #      - Keep y=2 HWP(0°), y=3 HWP(0°):
-        #        Phi± = (|0,H> ± |1,V>)/√2 -> BD(V,-1) on y=3 moves |1,V> UP to y=2!
-        #          y=2 now holds (|H> ± |V>)/√2 -> HWP(22.5°) converts to |H> (Phi+) vs |V> (Phi-)!
-        #        Psi± = (|0,V> ± |1,H>)/√2 -> BD(V,-1) on y=3 keeps |1,H> on y=3, while BD(V,+1) on y=2 moves |0,V> DOWN to y=3!
-        #          y=3 now holds (|V> ± |H>)/√2 -> HWP(22.5°) converts to |H> (Psi+) vs |V> (Psi-)!
-        #    CHECK THAT!! A SINGLE PAIR OF OPPOSITE BDs AT x=7 DISENTANGLES ALL 4 BELL STATES DETERMINISTICALLY!!
-        comps.extend(
-            [
-                # Disentangling CNOT stage: y=2 BD(V, +1) sends |0,V> down to y=3; y=3 BD(V, -1) sends |1,V> up to y=2!
-                ComponentSpec(id="cnot_2", type=ComponentType.BD, x=7, y=2, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="cnot_3", type=ComponentType.BD, x=7, y=3, params={"displaced_pol": "V", "displacement_dir": -1}),
-                # Hadamard Bell readout stage on y=2 (Phi±) and y=3 (Psi±)
-                ComponentSpec(id="h_phi", type=ComponentType.HWP, x=8, y=2, params={"angle_deg": 22.5}),
-                ComponentSpec(id="h_psi", type=ComponentType.HWP, x=8, y=3, params={"angle_deg": 22.5}),
-                # Polarization separation onto 4 distinct APDs!
-                ComponentSpec(id="ro_phi", type=ComponentType.BD, x=9, y=2, params={"displaced_pol": "V", "displacement_dir": -1}),
-                ComponentSpec(id="ro_psi", type=ComponentType.BD, x=9, y=3, params={"displaced_pol": "V", "displacement_dir": 1}),
-                ComponentSpec(id="apd_phi_minus", type=ComponentType.APD, label="Φ⁻", x=12, y=1),
-                ComponentSpec(id="apd_phi_plus", type=ComponentType.APD, label="Φ⁺", x=12, y=2),
-                ComponentSpec(id="apd_psi_plus", type=ComponentType.APD, label="Ψ⁺", x=12, y=3),
-                ComponentSpec(id="apd_psi_minus", type=ComponentType.APD, label="Ψ⁻", x=12, y=4),
-            ]
-        )
-        return BenchState(width=14, height=6, components=comps)
-
     expected_det = {
         "phi_plus": "apd_phi_plus",
         "phi_minus": "apd_phi_minus",

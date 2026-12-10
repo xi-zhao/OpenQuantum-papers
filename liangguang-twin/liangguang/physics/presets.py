@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from liangguang.physics.optical_path import balance_reference
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
 
 
@@ -147,7 +148,8 @@ def preset_mzi() -> BenchState:
         ComponentSpec(id="smf_dark", type=ComponentType.SMF, label="SMF Dark", x=13, y=1),
         ComponentSpec(id="apd_dark", type=ComponentType.APD, label="D2 (Dark)", x=14, y=1),
     ]
-    return BenchState(width=16, height=9, components=components, integration_time_s=1.0)
+    bench = BenchState(width=16, height=9, components=components, integration_time_s=1.0)
+    return balance_reference(bench, "m_lower", ("hwp_upper", "qwp_upper"))
 
 
 def preset_blank() -> BenchState:
