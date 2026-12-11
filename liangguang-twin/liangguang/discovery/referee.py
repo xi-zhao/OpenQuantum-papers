@@ -126,12 +126,41 @@ def _independent_paths(bench, src, engine, blocked):
                 refl = p["reflectivity"]
                 transmission = 1 - p["transmission_loss"]
                 outputs = [(dx, dy, math.sqrt(1 - refl) * mat), (rx, ry, 1j * math.sqrt(refl) * mat)]
+            elif c.type == T.DM:
+                transmission = p["transmission_810"] * (0.15 if p["cutoff_nm"] > 770 else 1)
+            elif c.type in (T.PBS, T.BD):
+                transmission = float(
+                    np.clip(p["transmission"] * c.hidden_params.get("transmission_scale", 1), 0.05, 1)
+                )
+                if c.type == T.PBS:
+                    leak = 1 / max(p["extinction_ratio"], 10)
+                    weights = np.array([1, leak]) / (1 + leak)
+                    if "t_h" in p or "t_v" in p:
+                        weights = np.array([p.get("t_h", 1), p.get("t_v", leak)])
+                    outputs = [
+                        (dx, dy, np.diag(np.sqrt(weights)) @ mat),
+                        (rx, ry, 1j * np.diag(np.sqrt(1 - weights)) @ mat),
+                    ]
+                else:
+                    extraordinary = np.diag([1.0, 0.0] if p.get("displaced_pol", "V") == "H" else [0.0, 1.0])
+                    pitch = p["pitch_tilt_mrad"] + c.hidden_params.get("pitch_tilt_mrad", 0)
+                    angle = (
+                        p["phase_offset_deg"]
+                        + c.hidden_params.get("phase_fault_deg", 0)
+                        + 10.5 * p["walkoff_mm"] * pitch
+                    )
+                    outputs = [
+                        (dx, dy, (np.eye(2) - extraordinary) @ mat),
+                        (dx, dy, np.exp(1j * np.deg2rad(angle)) * extraordinary @ mat),
+                    ]
             elif c.type == T.MIRROR:
                 tilt = math.hypot(
                     p["tip_tilt_mrad"] + c.hidden_params.get("tilt_fault_mrad", 0),
                     p["yaw_tilt_mrad"] + c.hidden_params.get("yaw_fault_mrad", 0),
                 )
-                transmission = p["reflectivity"] * p.get("transmission", 1) * math.exp(-0.5 * (tilt / 2.2) ** 2)
+                transmission = (
+                    p["reflectivity"] * p.get("transmission", 1) * math.exp(-0.5 * (tilt / 2.2) ** 2)
+                )
                 angle = p["phase_shift_deg"] + c.hidden_params.get("phase_fault_deg", 0)
                 outputs = [(rx, ry, np.exp(1j * np.deg2rad(angle)) * mat)]
                 stage = math.sqrt(2) * (p["stage_offset_mm"] * 1000 + p["piezo_nm"] * 0.001)
@@ -161,15 +190,29 @@ def _independent_paths(bench, src, engine, blocked):
             delay += 1000 * group_mm
         else:
             transmission = 1
-        for u, v, m in outputs:
-            if transmission:
-                todo.append(
-                    (x + u, y + v, u, v, m * math.sqrt(transmission), phase + air, delay + air, depth + 1)
+        for index, (u, v, m) in enumerate(outputs):
+            step_x, step_y = u, v
+            phase_out, delay_out = phase + air, delay + air
+            m = m * math.sqrt(transmission)
+            if index and c.type == T.BD:
+                offset = int(p.get("displacement_dir", 1)) * (
+                    -1 if c.hidden_params.get("flip_displacement") else 1
                 )
+                step_x += abs(v) * offset
+                step_y += abs(u) * offset
+                ep, eg = material_paths_mm(c, True)
+                phase_out += 1000 * (ep - phase_mm)
+                delay_out += 1000 * (eg - group_mm)
+            if index and c.type == T.PBS and p.get("beam_dump_reflected"):
+                ports["rejected_dump_prob", c.id, u, v].append((m, phase_out, delay_out))
+            elif transmission:
+                todo.append((x + step_x, y + step_y, u, v, m, phase_out, delay_out, depth + 1))
     return ports
 
 
-def independent_port_matrix_audit(bench, input_states, *, engine=None, blocked_incidence=None, tolerance=1e-6):
+def independent_port_matrix_audit(
+    bench, input_states, *, engine=None, blocked_incidence=None, tolerance=1e-6
+):
     """Compare all output, loss, dump and cutoff channels against an independent small-matrix solver."""
     eng = engine or QuantumOpticsEngine()
     b = bench.model_copy(deep=True)

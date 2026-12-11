@@ -540,6 +540,7 @@ def trace_3d_gaussian_bench(
     max_depth: int = 128,
     power_cutoff: float = 1e-15,
     max_branches: int = 4096,
+    port_operators: dict | None = None,
 ) -> dict[str, Any]:
     """Trace all branches on the grid with per-rail astigmatic ABCD envelopes.
 
@@ -554,6 +555,10 @@ def trace_3d_gaussian_bench(
         return {"error": "No PPKTP source on bench.", "profile": [], "couplings": []}
 
     src = sources[0]
+    if port_operators is not None:
+        if src.params.get("spdc_mode", "heralded") != "heralded" or list(src.hidden_params.get("hidden_bloch", [])) != [0, 0, 0]:
+            raise ValueError("Port tomography requires a full-rank unpolarized single-photon trace")
+        port_operators.clear()
     emit_dir = Direction(str(src.params.get("emit_dir", "E")))
     # Typical 810 nm SPDC beam waist inside 15 mm PPKTP crystal is ~85 um (collimated by f=100 mm lens to ~0.3-1.0 mm)
     w0_mm = float(src.params.get("waist_um", initial_waist_um)) * 1e-3
@@ -633,7 +638,7 @@ def trace_3d_gaussian_bench(
     first_detector_beam = None
     primary_path = None
 
-    def power(records):
+    def power(records, detector=None):
         total = 0.0
         for arm, rho in rho_arms.items():
             selected = [(p, mode) for p, mode in records if p.arm == arm]
@@ -649,6 +654,8 @@ def trace_3d_gaussian_bench(
                         gram[j, i] = gram[i, j].conjugate()
             mats = np.array([p.transfer for p in packets])
             total += np.einsum("ij,iab,bc,jac->", gram, mats, rho, mats.conj()).real
+            if detector is not None and port_operators is not None:
+                port_operators[detector] = np.einsum("ij,iab,jac->cb", gram, mats, mats.conj())
         return float(total)
 
     while frontier:
@@ -816,7 +823,7 @@ def trace_3d_gaussian_bench(
             else:
                 frontier.append((child, b, path))
 
-    apd_probs = {key[1]: power(ps) for key, ps in terminals.items() if key[0] == "detected"}
+    apd_probs = {key[1]: power(ps, key[1]) for key, ps in terminals.items() if key[0] == "detected"}
     for name, branches in fc_records.items():
         incident = power(incoming[name])
         coupled = power(outgoing[name])

@@ -21,3 +21,4 @@ data/benchmarks/quick/
 data/benchmarks/history.lock
 
 !data/benchmarks/paper_generalization_report.json
+!data/benchmarks/v2_discovery_rehearsal.json
