@@ -9,9 +9,13 @@ Unified single source of truth serving BOTH:
 
 from __future__ import annotations
 
+import numpy as np
+
 import html
+from dataclasses import replace
 import math
 import unicodedata
+from itertools import combinations
 from datetime import datetime, timezone
 from typing import Any
 from collections import defaultdict
@@ -19,7 +23,12 @@ from collections import defaultdict
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType, SimulationResult
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.gaussian_3d import match_thorlabs_nir_lens, trace_3d_gaussian_bench
-from liangguang.physics.optical_path import coherence_length_um, temporal_overlap_matrix
+from liangguang.physics.optical_path import (
+    _N_AIR_810,
+    coherence_length_um,
+    mirror_delay_mm,
+    temporal_overlap_matrix,
+)
 from liangguang.physics.lab_engineering import _hardware_mount_spec, generate_alignment_guide
 
 # Real commercial optical mount footprints on 25 mm M6 grid: (axial_mm, transverse_mm, mount_label)
@@ -56,267 +65,366 @@ _CLEAR_APERTURE_RADIUS_MM: dict[ComponentType, float] = {
 }
 
 
-def analyze_multipath_opl(bench: BenchState, *, max_rays: int = 2400, max_hops: int = 72) -> dict[str, Any]:
-    """Use the propagation engine's actual arrivals and path histories for fabrication diagnostics."""
-    trace = {}
-    QuantumOpticsEngine(max_hops=max_hops, intensity_cutoff=0.0, max_rays=max_rays).simulate(
-        bench, deterministic_counts=True, path_trace=trace
+def _mirror_trim(bench, a, b, difference_um):
+    # difference = path A minus path B. Move one unique mirror within its signed travel.
+    for path, other, sign in sorted(((a, b, -1), (b, a, 1)), key=lambda item: -item[2] * difference_um):
+        for mid in path.mirrors_visited:
+            mirror = bench.get_component(mid)
+            if (
+                mid in other.mirrors_visited
+                or path.mirrors_visited.count(mid) != 1
+                or not {"stage_offset_mm", "stage_travel_mm"}.intersection(mirror.params)
+                or mirror.params.get("orientation") not in ("/", "\\")
+            ):
+                continue
+            shift = sign * difference_um / math.sqrt(2)
+            initial = mirror.params.get("stage_offset_mm", 0)
+            final = initial + shift / 1000
+            travel = float(mirror.params.get("stage_travel_mm", 25))
+            if math.isfinite(travel) and max(abs(initial), abs(final)) <= travel:
+                return mid, shift
+    return None, None
+
+
+def _common_mode(a, b):
+    return (a.arm, a.direction, a.environment) == (b.arm, b.direction, b.environment) and all(
+        p.recombiner_input is not None or p.coherence * p.mode_quality > 0 for p in (a, b)
     )
+
+
+def _audit_projections(trace):
+    """Contract joint Jones cross terms against the partner's detector projection.
+
+    Keep partner histories separate here as well. Neither a temporal envelope
+    nor a dark fringe in an aggregated count can remove a candidate delay pair.
+    """
+    states = {arm: [rho] for arm, rho in trace.get("rho_arms", {}).items()}
+    pair = trace.get("rho_pair")
+    if pair is None:
+        return states
+    rho = pair.reshape(2, 2, 2, 2)
+    seen = set()
+    for packets in trace["arrivals"].values():
+        mats = [p.transfer / np.abs(p.transfer).max() for p in packets]
+        for i, left in enumerate(packets):
+            for j, right in enumerate(packets):
+                if i != j and not _common_mode(left, right):
+                    continue
+                effect = mats[j].conj().T @ mats[i]
+                key = (left.arm, effect.tobytes())
+                if key in seen:
+                    continue
+                seen.add(key)
+                if left.arm == "idler":
+                    states["signal"].append(np.einsum("ijkl,lj->ik", rho, effect))
+                else:
+                    states["idler"].append(np.einsum("ijkl,ki->jl", rho, effect))
+    return states
+
+
+def _placed_layout(bench):
+    from liangguang.core.optical_graph import bench_to_optical_graph
+    from liangguang.physics.layout import compile_physical_layout
+
+    return compile_physical_layout(bench_to_optical_graph(bench))
+
+
+def _apply_placed_paths(bench, layout, arrivals):
+    """Project each station interval onto its ray. Substrates already replace air."""
+    axes = {node: pt for o in layout.physical_optics for node, pt in zip(o.logical_node_ids, o.beam_axes_mm)}
+    for detector, rays in arrivals.items():
+        for ray in rays:
+            path = [*ray.stations, (detector, ray.direction)]
+            length_mm = math.fsum(
+                sum((axes[b][k] - axes[a][k]) * d for k, d in enumerate(direction.delta()))
+                for (a, direction), (b, _) in zip(path, path[1:])
+            )
+            trim_mm = math.fsum(mirror_delay_mm(bench.get_component(n)) for n in ray.mirrors_visited)
+            ray.geom_opl_um = 1000 * (_N_AIR_810 * length_mm + trim_mm)
+
+
+def analyze_multipath_opl(
+    bench: BenchState, *, max_rays: int = 2400, max_hops: int = 72, layout=None
+) -> dict[str, Any]:
+    from liangguang.core.optical_graph import bench_to_optical_graph
+
+    trace = {}
+    engine = QuantumOpticsEngine(max_hops=max_hops, intensity_cutoff=0.0, max_rays=max_rays)
+    engine.simulate(bench, deterministic_counts=True, path_trace=trace, preserve_paths=True)
     arrivals = trace.get("arrivals", {})
-    fwhm_nm = min((float(c.params.get("fwhm_nm", 3)) for c in bench.components if c.type == ComponentType.IF), default=3.0)
-    coherence_len_um = min((p.coherence_length_um for paths in arrivals.values() for p in paths), default=coherence_length_um(810, fwhm_nm))
-    detector_reports: list[dict[str, Any]] = []
-    mismatched_segments: list[dict[str, Any]] = []
-    recommendations: list[str] = []
-    max_geom_um = 0.0
-    max_total_um = 0.0
-
-    groups = defaultdict(list)
-    for detector_id, packets in arrivals.items():
-        for packet in packets:
-            groups[detector_id, packet.arm, packet.direction].append(packet)
-    for (apd_id, arm, direction), rays in sorted(groups.items()):
-        local_length_um = min(r.coherence_length_um for r in rays)
-        # Deduplicate rays by identical (round(geom, 4), round(mat, 4), mirrors)
-        unique_rays: list = []
-        seen_sig = set()
-        for r in rays:
-            sig = (round(r.geom_opl_um, 6), round(r.group_material_um, 6), r.coherence_length_um, r.mirrors_visited)
-            if sig not in seen_sig:
-                seen_sig.add(sig)
-                unique_rays.append(r)
-
-        geoms = [(r.geom_opl_um / 1000) for r in unique_rays]
-        totals = [(r.geom_opl_um / 1000) + (r.group_material_um / 1000) for r in unique_rays]
-        delta_geom_um = (max(geoms) - min(geoms)) * 1000.0 if len(geoms) >= 2 else 0.0
-        delta_total_um = (max(totals) - min(totals)) * 1000.0 if len(totals) >= 2 else 0.0
-        material_um = [r.group_material_um for r in unique_rays]
-        delta_mat_um = max(material_um) - min(material_um)
-        max_geom_um = max(max_geom_um, delta_geom_um)
-        max_total_um = max(max_total_um, delta_total_um)
-
-        geom_ok = delta_geom_um <= local_length_um
-        total_ok = delta_total_um <= local_length_um
-        vis_est = float(temporal_overlap_matrix(
-            [r.geom_opl_um + r.group_material_um for r in unique_rays],
-            [r.coherence_length_um for r in unique_rays],
-        ).min())
-
-        # Recommend exact mirror stage shift to zero out ΔOPL
-        comp_action = "各干涉臂光程自动配平，无需额外光程补偿。"
-        recommended_mirror_shift_um: float | None = None
-        target_mirror: str | None = None
-
-        if len(unique_rays) >= 2 and not total_ok:
-            # Find shortest arm and longest arm
-            r_min = min(unique_rays, key=lambda r: (r.geom_opl_um / 1000) + (r.group_material_um / 1000))
-            r_max = max(unique_rays, key=lambda r: (r.geom_opl_um / 1000) + (r.group_material_um / 1000))
-            # Mirrors unique to the shorter arm (extending it matches longer arm)
-            short_mirrors = [m for m in r_min.mirrors_visited if m not in r_max.mirrors_visited]
-            long_mirrors = [m for m in r_max.mirrors_visited if m not in r_min.mirrors_visited]
-            shift_um = delta_total_um / math.sqrt(2.0)  # 45-degree mirror translation stage
-            recommended_mirror_shift_um = round(shift_um, 1)
-
-            if short_mirrors:
-                target_mirror = short_mirrors[0]
-                comp_action = (
-                    f"将 45° 反射镜 '{target_mirror}' 平移台向外推进 +{shift_um:.1f} μm "
-                    f"(+{shift_um / 1000.0:.3f} mm)，即可精确补偿 ΔOPL = {delta_total_um:.1f} μm"
-                    + (f"（其中玻璃/晶体色散光程占 {delta_mat_um:.0f} μm）。" if delta_mat_um > 50.0 else "。")
-                )
-            elif long_mirrors:
-                recommended_mirror_shift_um = -round(shift_um, 1)
-                target_mirror = long_mirrors[0]
-                comp_action = (
-                    f"将 45° 反射镜 '{target_mirror}' 平移台向内回缩 -{shift_um:.1f} μm "
-                    f"(-{shift_um / 1000.0:.3f} mm)，以对齐两臂光程差 ΔOPL = {delta_total_um:.1f} μm。"
-                )
+    if layout is None:
+        layout = _placed_layout(bench)
+    if layout.feasible:
+        _apply_placed_paths(bench, layout, arrivals)
+    states = _audit_projections(trace)
+    topology = bench_to_optical_graph(bench)
+    source = next((c for c in bench.components if c.type == ComponentType.PPKTP), None)
+    reachable = defaultdict(set)
+    outgoing = defaultdict(list)
+    for edge in topology.edges:
+        outgoing[edge.src_node].append(edge)
+    pending = [(source.id, arm) for arm in states] if source else []
+    while pending:
+        node, arm = pending.pop()
+        if arm in reachable[node]:
+            continue
+        reachable[node].add(arm)
+        pending.extend((e.dst_node, arm) for e in outgoing[node] if e.arm == arm)
+    reports, segments, recommendations = [], [], []
+    fwhm = min(
+        (float(c.params.get("fwhm_nm", 3)) for c in bench.components if c.type == ComponentType.IF),
+        default=3.0,
+    )
+    default_length = coherence_length_um(810, fwhm)
+    for comp in bench.components:
+        if comp.type != ComponentType.APD:
+            continue
+        rays = arrivals.get(comp.id, [])
+        pairs = []
+        participating = set()
+        uncertain_pairs = []
+        normalized = [p.transfer / np.abs(p.transfer).max() for p in rays]
+        for (i, a), (j, b) in combinations(enumerate(rays), 2):
+            if not _common_mode(a, b):
+                continue
+            left, right = normalized[i], normalized[j]
+            cross = right.conj().T @ left
+            # The error bound scales with contributing Jones terms, not arm power.
+            # A tiny but well-conditioned cross term remains a measurable path pair.
+            magnitude = abs(right).T @ abs(left)
+            uncertain = False
+            for state in states[a.arm]:
+                value = abs(np.trace(cross @ state))
+                bound = 16 * np.finfo(float).eps * np.trace(magnitude @ abs(state))
+                if value > bound:
+                    break
+                uncertain |= value > 0
             else:
-                comp_action = (
-                    f"两干涉臂总光程差 ΔOPL = {delta_total_um:.1f} μm > L_c ({coherence_len_um:.0f} μm)；"
-                    f"建议在短臂补加匹配厚度玻璃补偿片/等厚冰洲石晶体或增设可调反射镜延迟线。"
+                if uncertain:
+                    uncertain_pairs.append([i, j])
+                continue
+            geom = a.geom_opl_um - b.geom_opl_um
+            group = a.group_material_um - b.group_material_um
+            total = geom + group
+            length = min(a.coherence_length_um, b.coherence_length_um)
+            mid, shift = _mirror_trim(bench, a, b, total) if abs(total) > length else (None, None)
+            pairs.append(
+                dict(
+                    path_indices=[i, j],
+                    delta_geom_um=geom,
+                    delta_substrate_um=group,
+                    delta_total_um=total,
+                    carrier_mismatch_um=geom + a.material_opl_um - b.material_opl_um,
+                    coherence_length_um=length,
+                    total_matched=abs(total) <= length,
+                    target_mirror_id=mid,
+                    recommended_mirror_shift_um=shift,
                 )
-            recommendations.append(f"[{apd_id}] {comp_action}")
-
-            # Flag mismatched segments on the longer/shorter arm for canvas overlay
-            common_segs = set(r_min.segments) & set(r_max.segments)
-            for sx1, sy1, sx2, sy2 in r_max.segments:
-                if (sx1, sy1, sx2, sy2) not in common_segs:
-                    mismatched_segments.append(
-                        {
-                            "x1": sx1,
-                            "y1": sy1,
-                            "x2": sx2,
-                            "y2": sy2,
-                            "apd_id": apd_id,
-                            "delta_opl_um": round(delta_total_um, 1),
-                            "kind": "geometry" if not geom_ok else "substrate_dispersion",
-                        }
+            )
+            participating.update((i, j))
+        totals = [p.geom_opl_um + p.group_material_um for p in rays]
+        active = [p for p, m in zip(rays, normalized) if np.trace(m @ states[p.arm][0] @ m.conj().T).real > 0]
+        power = 0.0
+        for arm, inputs in states.items():
+            packets = [p for p in rays if p.arm == arm]
+            if packets:
+                scale = max(np.abs(p.transfer).max() for p in packets)
+                scaled = [replace(p, transfer=p.transfer / scale) for p in packets]
+                power += np.trace(engine._port_effect(scaled) @ inputs[0]).real
+        dark = not active or power == 0
+        reason = None
+        if trace.get("truncated", True):
+            reason = "incomplete_trace"
+        elif dark and (
+            comp.id not in reachable
+            or comp.params.get("expected_bright")
+            or comp.id in bench.graph_metadata.get("expected_bright_ports", [])
+        ):
+            reason = "missing_expected_arrival"
+        elif uncertain_pairs:
+            reason = "unresolved_polarization_cross_term"
+        elif not dark and not pairs and len({p.stations for p in active}) > 1:
+            reason = "multiple_paths_without_a_common_projection"
+        unknown = reason is not None
+        # With different filter bandwidths, the largest raw delay need not be the
+        # out-of-tolerance pair. Recommend a correction for an actual violation.
+        failed = [p for p in pairs if not p["total_matched"]]
+        worst = max(failed or pairs, key=lambda p: abs(p["delta_total_um"]), default={})
+        mismatch = bool(failed)
+        status = (
+            "truncated_or_unknown"
+            if unknown
+            else "mismatched"
+            if mismatch
+            else "verified_dark_port"
+            if dark
+            else "multipath_matched"
+            if pairs
+            else "single_path"
+        )
+        geom_ok = all(abs(p["delta_geom_um"]) <= p["coherence_length_um"] for p in pairs)
+        mid, shift = worst.get("target_mirror_id"), worst.get("recommended_mirror_shift_um")
+        instruction = ""
+        if mismatch:
+            instruction = f"调整 {mid} 镜台 {shift:+.1f} μm。" if mid else "补偿两臂光程差。"
+            recommendations.append(f"[{comp.id}] {instruction}")
+            i, j = worst["path_indices"]
+            for x1, y1, x2, y2 in sorted(set(rays[i].segments) ^ set(rays[j].segments)):
+                segments.append(
+                    dict(
+                        x1=x1,
+                        y1=y1,
+                        x2=x2,
+                        y2=y2,
+                        apd_id=comp.id,
+                        delta_opl_um=abs(worst["delta_total_um"]),
+                        kind="substrate_dispersion" if geom_ok else "geometry",
                     )
-
-        apd_comp = bench.get_component(apd_id)
-        detector_reports.append(
-            {
-                "detector_id": apd_id,
-                "label": apd_comp.label if apd_comp else apd_id,
-                "num_interfering_paths": len(unique_rays),
-                "min_opl_mm": round(min(totals), 3) if totals else 0.0,
-                "max_opl_mm": round(max(totals), 3) if totals else 0.0,
-                "delta_geom_um": round(delta_geom_um, 1),
-                "delta_substrate_um": round(delta_mat_um, 1),
-                "delta_total_um": round(delta_total_um, 1),
-                "carrier_mismatch_um": round(max(p.geom_opl_um+p.material_opl_um for p in rays) - min(p.geom_opl_um+p.material_opl_um for p in rays), 3),
-                "coherence_length_um": round(local_length_um, 1),
-                "arm": arm,
-                "direction": direction.value,
-                "geom_matched": geom_ok,
-                "total_matched": total_ok,
-                "status": "ok" if total_ok else ("warn_substrate" if geom_ok else "error_geom"),
-                "estimated_visibility_factor": round(vis_est, 4),
-                "target_mirror_id": target_mirror,
-                "recommended_mirror_shift_um": recommended_mirror_shift_um,
-                "compensation_instruction": comp_action,
-            }
+                )
+        vis = min(
+            (
+                temporal_overlap_matrix(
+                    [0, p["delta_total_um"]], [rays[k].coherence_length_um for k in p["path_indices"]]
+                )[0, 1]
+                for p in pairs
+            ),
+            default=1.0,
         )
+        reports.append(
+            dict(
+                detector_id=comp.id,
+                label=comp.label or comp.id,
+                status=status,
+                reason=reason,
+                path_pairs=pairs,
+                uncertain_pair_indices=uncertain_pairs,
+                paths=[
+                    dict(
+                        arm=p.arm,
+                        direction=p.direction.value,
+                        mirrors=p.mirrors_visited,
+                        segments=p.segments,
+                        stations=[(n, d.value) for n, d in p.stations],
+                        geom_um=p.geom_opl_um,
+                        group_material_um=p.group_material_um,
+                        carrier_material_um=p.material_opl_um,
+                    )
+                    for p in rays
+                ],
+                num_interfering_paths=len(participating),
+                min_opl_mm=min(totals, default=0) / 1000,
+                max_opl_mm=max(totals, default=0) / 1000,
+                arm=rays[0].arm
+                if rays
+                else next(iter(reachable.get(comp.id, ())), comp.params.get("arm", "auto")),
+                direction=rays[0].direction.value if rays else None,
+                geom_matched=geom_ok and not unknown,
+                total_matched=not mismatch and not unknown,
+                coherence_length_um=min((p.coherence_length_um for p in rays), default=default_length),
+                estimated_visibility_factor=vis,
+                target_mirror_id=mid,
+                recommended_mirror_shift_um=shift,
+                compensation_instruction=instruction,
+                **{
+                    key: max((abs(p[key]) for p in pairs), default=0.0)
+                    for key in (
+                        "delta_geom_um",
+                        "delta_substrate_um",
+                        "delta_total_um",
+                        "carrier_mismatch_um",
+                    )
+                },
+            )
+        )
+    unknown = not reports or any(r["status"] == "truncated_or_unknown" for r in reports)
+    matched = not unknown and all(r["total_matched"] for r in reports)
+    return dict(
+        pair_sign_convention="path_indices[0] minus path_indices[1]",
+        geometry_basis="compiled_beam_axes" if layout.feasible else "executable_grid",
+        coherence_length_um=min((r["coherence_length_um"] for r in reports), default=default_length),
+        filter_fwhm_nm=fwhm,
+        all_matched=matched,
+        opl_status="unknown" if unknown else "matched" if matched else "mismatched",
+        geom_all_matched=not unknown and all(r["geom_matched"] for r in reports),
+        max_geom_mismatch_um=round(max((r["delta_geom_um"] for r in reports), default=0.0), 1),
+        max_total_mismatch_um=round(max((r["delta_total_um"] for r in reports), default=0.0), 1),
+        detector_reports=reports,
+        mismatched_segments=segments,
+        recommendations=recommendations,
+    )
 
-    # Deduplicate mismatched segments
-    dedup_segs: list[dict[str, Any]] = []
-    seen_s: set[tuple[int, int, int, int]] = set()
-    for s in mismatched_segments:
-        key = (s["x1"], s["y1"], s["x2"], s["y2"])
-        if key not in seen_s:
-            seen_s.add(key)
-            dedup_segs.append(s)
 
-    unknown = trace.get("truncated", False) or not detector_reports
-    all_matched = not unknown and all(r["total_matched"] for r in detector_reports)
-    geom_all_matched = not unknown and all(r["geom_matched"] for r in detector_reports)
-    if unknown:
-        recommendations.append("光程尚未确定，请检查探测端口和追迹上限。")
-
-    return {
-        "coherence_length_um": round(coherence_len_um, 1),
-        "filter_fwhm_nm": fwhm_nm,
-        "all_matched": all_matched,
-        "opl_status": "unknown" if unknown else "matched" if all_matched else "mismatched",
-        "geom_all_matched": geom_all_matched,
-        "max_geom_mismatch_um": round(max_geom_um, 1),
-        "max_total_mismatch_um": round(max_total_um, 1),
-        "detector_reports": detector_reports,
-        "mismatched_segments": dedup_segs,
-        "recommendations": recommendations,
-    }
-
-
-def analyze_mount_collisions(bench: BenchState) -> dict[str, Any]:
+def analyze_mount_collisions(bench: BenchState, *, layout=None) -> dict[str, Any]:
     """Check physical 25 mm M6 optical mount clearances and detect mechanical interference."""
-    pitch = float(bench.grid_pitch_mm)
-    comps = bench.components
-    issues: list[dict[str, Any]] = []
-    component_flags: dict[str, str] = {}
-    groups = defaultdict(list)
-    for comp in comps:
-        if comp.params.get("physical_id"):
-            groups[str(comp.params["physical_id"])].append(comp)
-    shared_groups = {}
-    for physical_id, group in groups.items():
-        first = group[0]
-        span_mm = pitch * (max(c.y for c in group) - min(c.y for c in group))
-        ready = (
-            first.type in (ComponentType.BD, ComponentType.HWP, ComponentType.QWP, ComponentType.PBS)
-            and all(c.x == first.x and c.type == first.type and c.params == first.params
-                    and c.hidden_params == first.hidden_params for c in group)
-            and float(first.params.get("clear_aperture_mm", 0)) >= span_mm + float(first.params.get("beam_diameter_mm", 2))
+    if layout is None:
+        layout = _placed_layout(bench)
+    issues = []
+    flags = {}
+    for c in layout.conflicts:
+        severity = (
+            "collision" if c.code in ("MOUNT_OVERLAP", "PHYSICAL_SETTING_CONFLICT") else "layout_conflict"
         )
-        if len(group) > 1:
-            shared_groups[physical_id] = {"members": [c.id for c in group], "ready": ready}
-
-
-    for i in range(len(comps)):
-        a = comps[i]
-        ax_a, tr_a, lbl_a = _MOUNT_FOOTPRINT_MM[a.type]
-        for j in range(i + 1, len(comps)):
-            b = comps[j]
-            dx_cells = abs(a.x - b.x)
-            dy_cells = abs(a.y - b.y)
-            if dx_cells > 1 or dy_cells > 1:
-                continue
-            ax_b, tr_b, lbl_b = _MOUNT_FOOTPRINT_MM[b.type]
-
-            # Distance between M6 hole centers
-            dist_mm = math.hypot(dx_cells * pitch, dy_cells * pitch)
-            if dy_cells == 0:
-                # Adjacent along main X optical axis -> compare axial thicknesses
-                req_mm = 0.5 * (ax_a + ax_b)
-                axis_mode = "axial_x"
-            elif dx_cells == 0:
-                # Adjacent transversely along Y -> compare transverse mount diameters
-                req_mm = 0.5 * (tr_a + tr_b)
-                axis_mode = "transverse_y"
-            else:
-                # Diagonal neighbors (distance ~35.35 mm for 25 mm pitch)
-                req_mm = 0.5 * (math.hypot(ax_a, tr_a) * 0.5 + math.hypot(ax_b, tr_b) * 0.5)
-                axis_mode = "diagonal"
-
-            clearance_mm = dist_mm - req_mm
-            if clearance_mm >= 3.0:
-                continue
-
-            # Shared-aperture parallel multi-rail BD/HWP exception note
-            shared_rail = (
-                axis_mode == "transverse_y"
-                and a.params.get("physical_id")
-                and a.params.get("physical_id") == b.params.get("physical_id")
-                and shared_groups.get(str(a.params["physical_id"]), {}).get("ready", False)
+        issues.append(
+            dict(
+                comp_a=c.node_ids[0] if c.node_ids else None,
+                comp_b=c.node_ids[-1] if c.node_ids else None,
+                severity=severity,
+                code=c.code,
+                advice=c.message,
             )
-            if shared_rail:
-                severity = "shared_optic_note"
-                advice = f"{a.id} 与 {b.id} 为并行光束相邻通道：真实光学台上通常在相同设置下共用已标注 physical_id 的大口径 {a.type.value} 或采用 Ø12.7 mm 微型波片架并排。"
-            elif clearance_mm < 0.0:
-                severity = "collision"
-                advice = f"{a.id} ({lbl_a}) 与 {b.id} ({lbl_b}) 中心距 {dist_mm:.1f} mm 小于外径和 {req_mm:.1f} mm，建议错开 1 个 M6 孔位（+25 mm）或改用紧凑底座。"
-            else:
-                severity = "tight"
-                advice = f"{a.id} 与 {b.id} 机械间隙仅 {clearance_mm:.1f} mm，建议先拧紧底座压板再装光学镜片。"
-
+        )
+        flags.update(dict.fromkeys(c.node_ids, severity))
+    for a, b in combinations(layout.physical_optics, 2):
+        margins = [
+            abs(x - y) - (wa + wb) / 2
+            for x, y, wa, wb in zip(a.hole_mm, b.hole_mm, a.mount_footprint_mm, b.mount_footprint_mm)
+        ]
+        gap = math.hypot(*(max(0.0, m) for m in margins))
+        if max(margins) >= 0 and gap < 3:
+            distance = math.dist(a.hole_mm, b.hole_mm)
             issues.append(
-                {
-                    "comp_a": a.id,
-                    "comp_b": b.id,
-                    "type_a": a.type.value,
-                    "type_b": b.type.value,
-                    "center_distance_mm": round(dist_mm, 1),
-                    "required_mm": round(req_mm, 1),
-                    "clearance_mm": round(clearance_mm, 1),
-                    "axis_mode": axis_mode,
-                    "severity": severity,
-                    "advice": advice,
-                }
+                dict(
+                    comp_a=a.physical_id,
+                    comp_b=b.physical_id,
+                    severity="tight",
+                    type_a=a.type.value,
+                    type_b=b.type.value,
+                    clearance_mm=gap,
+                    center_distance_mm=distance,
+                    required_mm=distance - gap,
+                    axis_mode="footprint",
+                    advice=f"{a.physical_id} 与 {b.physical_id} 支座边缘间隙 {gap:.1f} mm。",
+                )
             )
-            if severity == "collision":
-                component_flags[a.id] = "collision"
-                component_flags[b.id] = "collision"
-            elif severity == "tight":
-                component_flags.setdefault(a.id, "tight")
-                component_flags.setdefault(b.id, "tight")
-
-    hard_collisions = [x for x in issues if x["severity"] == "collision"]
-    tight_pairs = [x for x in issues if x["severity"] == "tight"]
-    shared_notes = [x for x in issues if x["severity"] == "shared_optic_note"]
-
-    return {
-        "collision_count": len(hard_collisions),
-        "tight_count": len(tight_pairs),
-        "shared_rail_count": len(shared_notes),
-        "physical_groups": shared_groups,
-        "ok": len(hard_collisions) == 0,
-        "issues": issues,
-        "component_flags": component_flags,
+            for n in a.logical_node_ids + b.logical_node_ids:
+                flags.setdefault(n, "tight")
+    groups = {
+        o.physical_id: dict(members=o.logical_node_ids, ready=layout.feasible)
+        for o in layout.physical_optics
+        if len(o.logical_node_ids) > 1
     }
+    return dict(
+        collision_count=sum(i["severity"] == "collision" for i in issues),
+        tight_count=sum(i["severity"] == "tight" for i in issues),
+        shared_rail_count=sum(g["ready"] for g in groups.values()),
+        physical_groups=groups,
+        ok=layout.feasible,
+        issues=issues,
+        component_flags=flags,
+        physical_optics=[o.model_dump() for o in layout.physical_optics],
+        breadboard_mm=layout.breadboard_mm,
+        routes=layout.metrics.get("routes", []),
+        placement_status="compiled" if layout.feasible else "infeasible",
+    )
 
 
-def build_assembly_plan(bench: BenchState) -> list[dict[str, Any]]:
+def build_assembly_plan(bench: BenchState, *, mounts=None) -> list[dict[str, Any]]:
     """Organize all components into 5 physical laboratory build stages with 1..N assembly order."""
+    if mounts is None:
+        mounts = analyze_mount_collisions(bench)
+    owners = {
+        node: optic for optic in mounts.get("physical_optics", []) for node in optic["logical_node_ids"]
+    }
     stage_defs = [
         (
             1,
@@ -374,18 +482,21 @@ def build_assembly_plan(bench: BenchState) -> list[dict[str, Any]]:
         matched.sort(key=lambda c: (c.x, c.y, c.id))
         items: list[dict[str, Any]] = []
         for comp in matched:
+            optic = owners.get(comp.id)
+            hole = optic["hole_xy"] if optic else (comp.x, comp.y)
             hw, setting, guide = _hardware_mount_spec(comp)
             items.append(
                 {
                     "build_order": order_counter,
                     "component_id": comp.id,
-                    "physical_id": comp.params.get("physical_id"),
+                    "physical_id": optic["physical_id"] if optic else comp.params.get("physical_id"),
                     "type": comp.type.value,
                     "label": comp.label or comp.id,
-                    "grid": [comp.x, comp.y],
+                    "grid": list(hole),
+                    "placement_status": mounts["placement_status"],
                     "position_mm": {
-                        "x": round(comp.x * pitch, 1),
-                        "y": round(comp.y * pitch, 1),
+                        "x": round(hole[0] * pitch, 1),
+                        "y": round(hole[1] * pitch, 1),
                         "z": round(bench.beam_height_mm, 1),
                     },
                     "hardware": hw,
@@ -416,11 +527,12 @@ def diagnose_bench_manufacturability(
     """Complete manufacturability audit combining OPL, mount collisions, 3D Gaussian clipping, tolerances & build plan."""
     eng = engine or QuantumOpticsEngine()
     sim = eng.simulate(bench, seed=42, deterministic_counts=True)
-    opl = analyze_multipath_opl(bench)
-    mounts = analyze_mount_collisions(bench)
+    layout = _placed_layout(bench)
+    opl = analyze_multipath_opl(bench, layout=layout)
+    mounts = analyze_mount_collisions(bench, layout=layout)
     gauss = trace_3d_gaussian_bench(bench)
     guide = generate_alignment_guide(bench, eng)
-    stages = build_assembly_plan(bench)
+    stages = build_assembly_plan(bench, mounts=mounts)
 
     # Map build_order per component
     build_order_map: dict[str, int] = {}
@@ -519,7 +631,8 @@ def diagnose_bench_manufacturability(
     if not opl["all_matched"]:
         # Penalize harder if even raw geometry is unbalanced vs pure substrate dispersion mismatch
         penalty += 0.30 if not opl["geom_all_matched"] else 0.14
-    penalty += min(0.30, 0.10 * mounts["collision_count"])
+    physical_errors = sum(i["severity"] in ("layout_conflict", "collision") for i in mounts["issues"])
+    penalty += min(0.30, 0.10 * physical_errors)
     penalty += min(0.20, 0.08 * len(clipping_warnings))
     mfg_score = round(max(0.0, 1.0 - penalty), 4)
 
@@ -556,7 +669,7 @@ def diagnose_bench_manufacturability(
         "lens_recommendation": lens_advice,
         "actionable_fixes": (
             list(opl["recommendations"])
-            + [i["advice"] for i in mounts["issues"] if i["severity"] == "collision"]
+            + [i["advice"] for i in mounts["issues"] if i["severity"] in ("collision", "layout_conflict")]
             + [w["advice"] for w in clipping_warnings]
             + ([lens_advice] if lens_advice else [])
         ),
@@ -722,8 +835,15 @@ def generate_blueprint_svg(
     cell = 52
     pad_x = 52
     pad_y = 92
-    board_w = bench.width * cell
-    board_h = bench.height * cell
+    pitch = bench.grid_pitch_mm
+    bw, bh = mounts.get("breadboard_mm", (bench.width * pitch, bench.height * pitch))
+    nx, ny = math.ceil(bw / pitch), math.ceil(bh / pitch)
+    board_w, board_h = bw / pitch * cell, bh / pitch * cell
+    placed = {
+        nid: (optic, point)
+        for optic in mounts.get("physical_optics", [])
+        for nid, point in zip(optic["logical_node_ids"], optic["beam_axes_mm"])
+    }
     svg_w = max(980, pad_x * 2 + board_w)
     # Space below breadboard for side-elevation strip + BOM table
     flat_items = [it for stage in mfg["assembly_stages"] for it in stage["items"]]
@@ -757,17 +877,17 @@ def generate_blueprint_svg(
         return "#d97706" if is_print else "#fbbf24"
 
     parts: list[str] = [
-        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w*pitch/cell:.6f} {svg_h*pitch/cell:.6f}" '
-        f'width="{svg_w*pitch/cell:.6f}mm" height="{svg_h*pitch/cell:.6f}mm">',
-        f'<g transform="scale({pitch/cell:.15g})">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {svg_w * pitch / cell:.6f} {svg_h * pitch / cell:.6f}" '
+        f'width="{svg_w * pitch / cell:.6f}mm" height="{svg_h * pitch / cell:.6f}mm">',
+        f'<g transform="scale({pitch / cell:.15g})">',
         f'<rect x="0" y="0" width="{svg_w}" height="{svg_h}" fill="{bg}"/>',
         # Header engineering title block
         f'<rect x="20" y="14" width="{svg_w - 40}" height="58" rx="6" fill="{card_bg}" stroke="{plate_border}" stroke-width="1"/>',
         f'<text x="34" y="37" fill="{fg}" font-size="16" font-weight="700" font-family="system-ui, -apple-system, sans-serif">{html.escape(title)}</text>',
         f'<text x="34" y="57" fill="{muted}" font-size="10.5" font-family="monospace">'
-        f'M6 孔距 {pitch:.0f} mm · 台面 {bench.width * pitch:.0f}×{bench.height * pitch:.0f} mm · 光轴高度 Z={bench.beam_height_mm:.0f} mm · '
-        f'相干长度 Lc={opl["coherence_length_um"]:.0f} μm · 器件 {len(bench.components)} 件 · 预测可见度 V={summary["global_visibility"]:.3f}'
-        f'</text>',
+        f"M6 孔距 {pitch:.0f} mm · 台面 {bw:.0f}×{bh:.0f} mm · 光轴高度 Z={bench.beam_height_mm:.0f} mm · "
+        f"相干长度 Lc={opl['coherence_length_um']:.0f} μm · 器件 {len(bench.components)} 件 · 预测可见度 V={summary['global_visibility']:.3f}"
+        f"</text>",
         # Verdict badge on right
         f'<rect x="{svg_w - 236}" y="26" width="202" height="34" rx="5" '
         f'fill="{"#dcfce7" if summary["verdict"] == "READY_TO_BUILD" else "#fef3c7"}" '
@@ -775,32 +895,37 @@ def generate_blueprint_svg(
         f'<text x="{svg_w - 135}" y="47" text-anchor="middle" '
         f'fill="{"#166534" if summary["verdict"] == "READY_TO_BUILD" else "#92400e"}" '
         f'font-size="11.5" font-weight="700" font-family="system-ui, sans-serif">'
-        f'{html.escape(summary["verdict_zh"])} ({summary["manufacturability_score"]*100:.0f}分)</text>',
+        f"{html.escape(summary['verdict_zh'])} ({summary['manufacturability_score'] * 100:.0f}分)</text>",
         # Breadboard frame
         f'<rect x="{pad_x - 6}" y="{pad_y - 6}" width="{board_w + 12}" height="{board_h + 12}" rx="6" fill="{plate_bg}" stroke="{plate_border}" stroke-width="1.3"/>',
     ]
 
     # Rulers in M6 hole index + mm
-    for gx in range(bench.width):
+    for gx in range(nx):
         parts.append(
             f'<text x="{cx(gx):.1f}" y="{pad_y - 12}" text-anchor="middle" fill="{muted}" font-size="9" font-family="monospace">'
             f'X{gx} ({gx * int(pitch)})</text>'
             if gx % 2 == 0
             else f'<text x="{cx(gx):.1f}" y="{pad_y - 12}" text-anchor="middle" fill="{muted}" font-size="8.5" font-family="monospace">{gx}</text>'
         )
-    for gy in range(bench.height):
+    for gy in range(ny):
         parts.append(
             f'<text x="{pad_x - 14}" y="{cy(gy) + 3:.1f}" text-anchor="end" fill="{muted}" font-size="9" font-family="monospace">'
             f'Y{gy}·{gy * int(pitch)}</text>'
         )
 
     # M6 tapped holes
-    for gy in range(bench.height):
-        for gx in range(bench.width):
+    for gy in range(ny):
+        for gx in range(nx):
             parts.append(f'<circle cx="{cx(gx):.1f}" cy="{cy(gy):.1f}" r="1.9" fill="{hole_col}"/>')
 
     # Optical beams
-    for b in sim.beams:
+    for edge in mounts.get("routes", []):
+        a, b = [placed[edge[k]][1] for k in ("src_node", "dst_node")]
+        parts.append(
+            f'<line x1="{cx(a[0] / pitch)}" y1="{cy(a[1] / pitch)}" x2="{cx(b[0] / pitch)}" y2="{cy(b[1] / pitch)}" stroke="#18869c"/>'
+        )
+    for b in [] if placed else sim.beams:
         col = _bcol(b.pol_label)
         sw = max(1.4, min(4.2, 1.5 + 2.5 * math.sqrt(max(b.intensity, 0.02))))
         x1, y1, x2, y2 = cx(b.x1), cy(b.y1), cx(b.x2), cy(b.y2)
@@ -816,7 +941,7 @@ def generate_blueprint_svg(
         )
 
     # Highlight OPL-mismatched segments in crimson dashed overlay
-    for seg in opl.get("mismatched_segments", []):
+    for seg in [] if placed else opl.get("mismatched_segments", []):
         x1, y1, x2, y2 = cx(seg["x1"]), cy(seg["y1"]), cx(seg["x2"]), cy(seg["y2"])
         parts.append(
             f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" '
@@ -825,7 +950,8 @@ def generate_blueprint_svg(
 
     # Components + build order badges + tolerance/collision rings
     for comp in bench.components:
-        px, py = cx(comp.x), cy(comp.y)
+        gx, gy = placed[comp.id][0]["hole_xy"] if comp.id in placed else (comp.x, comp.y)
+        px, py = cx(gx), cy(gy)
         tol_info = tols.get(comp.id)
         m_flag = mounts["component_flags"].get(comp.id)
         b_ord = build_order.get(comp.id, 0)
@@ -897,9 +1023,10 @@ def generate_blueprint_svg(
         if mounts["component_flags"].get(cid) == "collision":
             tol_str += " · 占空冲突"
         row_vals = [
-            f'#{it["build_order"]}',
-            f'{cid} ({it["type"]})' + (f' / {it["physical_id"]}' if it["physical_id"] else ""),
-            f'({it["grid"][0]},{it["grid"][1]}) {it["position_mm"]["x"]:.0f},{it["position_mm"]["y"]:.0f}',
+            f"#{it['build_order']}",
+            f"{cid} ({it['type']})"
+            + (f" / {it['physical_id']}" if it["physical_id"] and it["physical_id"] != cid else ""),
+            f"({it['grid'][0]},{it['grid'][1]}) {it['position_mm']['x']:.0f},{it['position_mm']['y']:.0f}",
             it["hardware"],
             it["setting"],
             tol_str,

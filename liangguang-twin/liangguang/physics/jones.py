@@ -15,13 +15,19 @@ PAULI_Y = np.array([[0.0, -1.0j], [1.0j, 0.0]], dtype=np.complex128)
 PAULI_Z = np.array([[1.0, 0.0], [0.0, -1.0]], dtype=np.complex128)
 
 
-def hwp_matrix(angle_deg: float, retardance_err_deg: float = 0.0) -> np.ndarray:
+def hwp_matrix(
+    angle_deg: float, retardance_err_deg: float = 0.0, *, zero_offset_deg: float = 0.0
+) -> np.ndarray:
     """Exact 2x2 Jones matrix for a Half-Wave Plate with fast-axis angle theta (deg).
 
     Standard convention: J_HWP(theta) = [[cos(2t), sin(2t)], [sin(2t), -cos(2t)]].
     Supports non-ideal retardance (pi + delta_err) for realistic laboratory optics.
     """
-    theta = math.radians(angle_deg)
+    if zero_offset_deg == 0.0 and retardance_err_deg == 0.0 and angle_deg % 45 == 0:
+        quarter = int((angle_deg % 180) / 45)
+        c, s = ((1, 0), (0, 1), (-1, 0), (0, -1))[quarter]
+        return np.array([[c, s], [s, -c]], dtype=np.complex128)
+    theta = math.radians(angle_deg + zero_offset_deg)
     delta = math.pi + math.radians(retardance_err_deg)
     c, s = math.cos(theta), math.sin(theta)
     rot = np.array([[c, s], [-s, c]], dtype=np.complex128)

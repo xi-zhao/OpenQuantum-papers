@@ -1,9 +1,9 @@
 """Mechanical packing of grid mounts; all footprint dimensions are in millimetres."""
 
 from collections import defaultdict
-from graphlib import TopologicalSorter
 import math
 
+from liangguang.core.types import ComponentType as T
 from liangguang.physics.manufacturability import _MOUNT_FOOTPRINT_MM
 
 
@@ -58,26 +58,103 @@ def grid_mounts(bench, reference_id):
     return {c.id: (maps[0][c.x], maps[1][c.y]) for c in bench.components}
 
 
-def bd_beam_heights(graph, bench, board_height):
-    """Propagate transverse coordinates: parallel calcite exits walk 4 mm,
-    whereas reflected analyzer paths traverse actual 25 mm grid increments.
-    """
-    nodes = {c.id: c for c in bench.components}
-    heights, edges, order = {}, defaultdict(list), TopologicalSorter()
-    for n in nodes:
-        order.add(n)
-    for e in graph.edges:
-        order.add(e.dst_node, e.src_node)
-        edges[e.src_node].append(e.dst_node)
-    for n in order.static_order():
-        a = nodes[n]
-        heights.setdefault(n, 4 * a.y)
-        for dest in edges[n]:
-            b = nodes[dest]
-            pitch = 25.0 if a.x == b.x else 4.0
-            y = heights[n] + pitch * (b.y - a.y)
-            if dest in heights and abs(y - heights[dest]) > 1e-8:
-                raise ValueError(f"Transverse beam axes do not coincide at {dest}.")
-            heights[dest] = y
-    mid = (min(heights.values()) + max(heights.values())) / 2 if heights else 0.0
-    return {n: y - mid + 25 * (board_height - 1) / 2 for n, y in heights.items()}
+def _axis_positions(initial, constraints):
+    """Solve x[b] >= x[a] + delta. A positive cycle has no physical solution."""
+    values = initial.copy()
+    for _ in range(len(values)):
+        changed = False
+        for a, b, delta in constraints:
+            if values[b] < values[a] + delta:
+                changed = True
+                values[b] = values[a] + delta
+        if not changed:
+            return values
+    raise ValueError("Incompatible transverse beam coordinates or station ordering.")
+
+
+def rail_mounts(groups, directions, transverse, footprints):
+    """Constrain each ray in its own propagation frame and stagger colliding mounts."""
+    nodes = {c.id: c for cs in groups.values() for c in cs}
+    grid = {c.id: (c.x, c.y) for c in nodes.values()}
+    initial = [{n: 25 * xy[k] for n, xy in grid.items()} for k in (0, 1)]
+    bounds = [[], []]
+
+    def equal(axis, a, b, delta):
+        bounds[axis].extend([(a, b, delta), (b, a, -delta)])
+
+    for (a, port, b, _), direction in directions.items():
+        dx, dy = direction.delta()
+        t = int(bool(dx))
+        walk = 4 * nodes[a].params.get("displacement_dir", 1) if port == "e" else 0
+        equal(t, a, b, walk)
+        lo, hi = (a, b) if dx + dy > 0 else (b, a)
+        bounds[1 - t].append((lo, hi, 25 * abs(grid[b][1 - t] - grid[a][1 - t])))
+    for pid, cs in groups.items():
+        t = transverse[pid]
+        first = cs[0].id
+        for c in cs[1:]:
+            equal(1 - t, first, c.id, 0)
+            if cs[0].type == T.BD:
+                equal(t, first, c.id, 4 * (grid[c.id][t] - grid[first][t]))
+            # Other shared optics receive the transverse axes already set by
+            # their incident rays. No unrelated arm inherits a crystal pitch.
+    values = [_axis_positions(initial[k], bounds[k]) for k in (0, 1)]
+
+    def anchor(pid):
+        cs = groups[pid]
+        center = []
+        for k in (0, 1):
+            points = [values[k][c.id] for c in cs]
+            if cs[0].type == T.BD and k == transverse[pid]:
+                points += [v + 4 * cs[0].params.get("displacement_dir", 1) for v in points]
+            center.append(round((min(points) + max(points)) / 50))
+        return tuple(center)
+
+    # Impose one permanent ordering per colliding pair. Use the beam direction
+    # first so that independent waveplates can clear each other's bypass rail.
+    pids = sorted(groups, key=lambda p: (grid[groups[p][0].id], p))
+    packed = set()
+    while True:
+        holes = {pid: anchor(pid) for pid in pids}
+        conflict = next(
+            (
+                (a, b)
+                for i, a in enumerate(pids)
+                for b in pids[:i]
+                if all(
+                    50 * abs(holes[a][k] - holes[b][k]) < footprints[a][k] + footprints[b][k] for k in (0, 1)
+                )
+            ),
+            None,
+        )
+        if conflict is None:
+            break
+        a, b = conflict
+        if conflict in packed:
+            raise ValueError(f"Mount footprints still overlap at {a} and {b}.")
+        packed.add(conflict)
+        resolved = False
+        for axis in (1 - transverse[a], transverse[a]):
+            ca, cb = groups[a][0].id, groups[b][0].id
+            lo, hi = sorted((ca, cb), key=lambda n: (grid[n][axis], grid[n][1 - axis], n))
+            gap = 25 * math.ceil((footprints[a][axis] + footprints[b][axis]) / 50)
+            # Off-axis beam coordinates need a rounding allowance for M6 anchoring.
+            for before, after in ((lo, hi), (hi, lo)):
+                sep = gap + abs(
+                    (values[axis][ca] - 25 * holes[a][axis]) - (values[axis][cb] - 25 * holes[b][axis])
+                )
+                constraint = (before, after, sep)
+                try:
+                    candidate = _axis_positions(initial[axis], [*bounds[axis], constraint])
+                except ValueError:
+                    continue
+                bounds[axis].append(constraint)
+                values[axis] = candidate
+                resolved = True
+                break
+            if resolved:
+                break
+        if not resolved:
+            raise ValueError(f"Cannot separate mounts {a} and {b} while preserving beam axes.")
+    beams = {n: (values[0][n], values[1][n]) for n in nodes}
+    return holes, beams

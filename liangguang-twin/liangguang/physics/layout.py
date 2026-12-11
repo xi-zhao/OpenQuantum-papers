@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import math
@@ -14,6 +18,7 @@ from xml.etree import ElementTree as ET
 from pydantic import Field
 
 from liangguang.core.optical_graph import (
+    STOCK,
     LayoutConflict,
     OpticalGraph,
     StrictModel,
@@ -25,8 +30,8 @@ from liangguang.core.optical_graph import (
     resolved_physical_ids,
 )
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType as T, Direction
-from liangguang.physics._mount_layout import bd_beam_heights, footprint, grid_mounts
-from liangguang.physics.engine import QuantumOpticsEngine
+from liangguang.physics._mount_layout import footprint, grid_mounts, rail_mounts
+from liangguang.physics.engine import QuantumOpticsEngine, reflect_dir
 from liangguang.physics.manufacturability import _CLEAR_APERTURE_RADIUS_MM
 from liangguang.physics.optical_path import (
     WAVELENGTH_UM,
@@ -48,8 +53,11 @@ class PlacedPhysicalOptic(StrictModel):
     beam_axes_mm: list[tuple[float, float, float]]
     mount_footprint_mm: tuple[float, float]
     clear_aperture_mm: float
+    transverse_axis: int = 1
+    aperture_center_mm: tuple[float, float] = (0.0, 0.0)
     aperture_center_y_mm: float = 0.0
     transverse_clearance_mm: float | None = None
+    narrow_strip_spec: dict[str, Any] | None = None
     mount_note: str = ""
     setting_summary: str
     fast_axis_ref: str
@@ -61,6 +69,8 @@ class PhysicalLayoutResult(StrictModel):
     family: str
     breadboard_stock: str
     breadboard_mm: tuple[float, float]
+    required_mm: tuple[float, float] | None = None
+    available_boards_mm: list[tuple[float, float]] = Field(default_factory=list)
     bench: BenchState | None = None
     physical_optics: list[PlacedPhysicalOptic] = Field(default_factory=list)
     conflicts: list[LayoutConflict] = Field(default_factory=list)
@@ -76,7 +86,14 @@ def _conflict(result, code, nodes, message, suggestion):
     )
 
 
-def _coordinates(graph):
+class _SpatialConflict(ValueError):
+    def __init__(self, dst, port, edges):
+        edges = sorted(edges)
+        self.nodes = list(dict.fromkeys([*(src for src, _ in edges), dst]))
+        super().__init__(f"Conflicting sources {edges} on {dst}.{port}.")
+
+
+def _coordinates(graph, beam_radius_mm):
     """Solve cardinal-ray difference constraints. Each axis uses integer lower bounds."""
     if graph.family == "reciprocal_loop":
         return {n.node_id: (n.stage_hint, n.rail) for n in graph.nodes}
@@ -90,6 +107,7 @@ def _coordinates(graph):
     anchors = object()
     constraints = [[], []]
     incoming = {}
+    first_source = {}
     for nid in order.static_order():
         n = nodes[nid]
         for axis, val in enumerate((n.stage_hint, n.rail)):
@@ -102,8 +120,9 @@ def _coordinates(graph):
             ray, step = rays[e.src_port]
             dst = e.dst_node
             if dst in incoming and incoming[dst] != ray and nodes[dst].type not in (T.BS, T.PBS):
-                raise ValueError(f"Distinct incidence directions require separate input ports on {dst}.")
+                raise _SpatialConflict(dst, e.dst_port, [first_source[dst], (e.src_node, e.src_port)])
             incoming.setdefault(dst, ray)
+            first_source.setdefault(dst, (e.src_node, e.src_port))
             for axis, (along, offset) in enumerate(zip(ray.delta(), step)):
                 if along >= 0:
                     constraints[axis].append((nid, dst, offset))
@@ -156,18 +175,47 @@ def _coordinates(graph):
     if any(max(xy) > 63 for xy in pos.values()):
         raise ValueError("Grid coordinates exceed the engine extent.")
 
+    incidences, directions = defaultdict(set), {}
+    routed = trace_connections(
+        graph.nodes, pos, open_inputs(graph), incidences=incidences, ray_directions=directions
+    )
+
     def signature(e):
         port = e.dst_port
-        if nodes[e.dst_node].type in (T.BS, T.PBS) and port == "in":
-            port = "in_a" if incoming.get(e.dst_node, Direction.E).delta()[0] else "in_b"
+        direction = directions.get((e.src_node, e.src_port, e.dst_node, e.arm))
+        if nodes[e.dst_node].type in (T.BS, T.PBS) and port == "in" and direction is not None:
+            port = "in_a" if direction.delta()[0] else "in_b"
         return (e.src_node, e.src_port, e.dst_node, port, e.arm)
 
-    actual = {signature(e) for e in trace_connections(graph.nodes, pos, open_inputs(graph))}
+    actual = {signature(e) for e in routed}
     expected = {signature(e) for e in graph.edges}
+    for nid, rays in incidences.items():
+        if len(rays) < 2 or nodes[nid].type not in (T.BS, T.PBS):
+            continue
+        d = next(iter(rays))
+        if rays != {d, reflect_dir(d, nodes[nid].params.get("orientation", "/"))}:
+            sources = sorted((e.src_node, e.src_port, e.dst_port) for e in graph.edges if e.dst_node == nid)
+            raise ValueError(f"Conflicting splitter incidences {sources} on {nid}.")
+    ids = resolved_physical_ids(graph, pos, incidences, beam_radius_mm)
+    inputs, entry_directions = defaultdict(set), defaultdict(set)
+    for src, port, dst, entry, arm in expected:
+        inputs[dst, entry].add((src, port))
+        entry_directions[dst, entry].add(directions.get((src, port, dst, arm)))
+    for (dst, entry), exits in inputs.items():
+        if len(exits) < 2:
+            continue
+        origins = {src for src, _ in exits}
+        if (
+            len(exits) != 2
+            or len(origins) != 2
+            or {port for _, port in exits} != {"o", "e"}
+            or len({ids[n] for n in origins}) != 1
+            or len(entry_directions[dst, entry]) != 1
+            or any(nodes[n].type != T.BD for n in origins)
+        ):
+            raise _SpatialConflict(dst, entry, exits)
     if actual != expected:
-        raise ValueError(
-            f"Port routing mismatch at {sorted(actual ^ expected)[0]}. Adjust rail/station hints."
-        )
+        raise ValueError(f"Port routing mismatch: {sorted(actual ^ expected)}. Adjust rail/station hints.")
     return pos
 
 
@@ -319,128 +367,100 @@ def _balance_mzi(graph, bench, result, travel):
 
 
 def _place(graph, bench, result, beam_radius, anchors=None):
-    width, height = map(int, graph.breadboard_stock.split("x"))
+    pos = {c.id: (c.x, c.y) for c in bench.components}
+    incidences, directions = defaultdict(set), {}
+    effective = [
+        n.model_copy(update={"params": dict(c.params)}) for n, c in zip(graph.nodes, bench.components)
+    ]
+    trace_connections(effective, pos, open_inputs(graph), incidences=incidences, ray_directions=directions)
     groups = defaultdict(list)
     for c in bench.components:
         groups[c.params.get("physical_id", c.id)].append(c)
-    columns = defaultdict(list)
-    for pid, cs in groups.items():
-        columns[cs[0].x].append((pid, cs))
-    bd = graph.family == "bd_array"
     ref = result.opl_summary.get("reference_id")
-    heights = bd_beam_heights(graph, bench, height) if bd else {}
-    anchor = {} if bd else (anchors or grid_mounts(bench, ref))
-    vertical_station = {}
-    extra = 0
-    if bd and columns:
-        first = min(columns)
-        extra = max(
-            0, max(math.ceil((footprint(cs[0], ref)[0] - 25) / 50) - first for _, cs in columns[first])
-        )
-    for x, items in sorted(columns.items()):
-        last_col = x + extra
-        for pid, cs in sorted(items, key=lambda item: (item[1][0].y, item[0])):
-            c = cs[0]
-            col = x + extra
-            ys = [heights[q.id] if bd else anchor[q.id][1] * 25 for q in cs]
-            # Include the extraordinary exit inside the crystal's aperture budget.
-            aperture_ys = list(ys)
-            if bd and c.type == T.BD:
-                aperture_ys.extend(y + 4 * c.params.get("displacement_dir", 1) for y in ys)
-            aperture = float(
-                c.params.get(
-                    "clear_aperture_mm", 16.0 if c.type == T.BD else 2 * _CLEAR_APERTURE_RADIUS_MM[c.type]
-                )
+    axes, sizes = {}, {}
+    for pid, cs in groups.items():
+        rays = {d for c in cs for d in incidences[c.id]}
+        direction = next(iter(rays)) if len(rays) == 1 else Direction.E
+        axis = int(bool(direction.delta()[0]))
+        axes[pid] = axis
+        sizes[pid] = footprint(cs[0], ref)[:: 1 if axis else -1]
+        if len(cs) > 1 and (len(rays) > 1 or len({pos[c.id][1 - axis] for c in cs}) > 1):
+            _conflict(
+                result,
+                "PHYSICAL_STATION_CONFLICT",
+                [c.id for c in cs],
+                "Incompatible stations or incidence directions.",
+                "Use separate mounts.",
             )
-            span = max(aperture_ys) - min(aperture_ys) + 2 * beam_radius
-            if span > aperture or aperture <= 0:
-                _conflict(
-                    result,
-                    "APERTURE_EXCEEDED",
-                    [q.id for q in cs],
-                    f"{span:g} mm required inside {aperture:g} mm aperture.",
-                    "Split the group or select a wider aperture.",
-                )
-            row = round((min(aperture_ys) + max(aperture_ys)) / 50)
-            mount_size = footprint(c, ref)
-
-            def overlaps(column):
-                return any(
-                    abs(column * 25 - o.hole_mm[0]) < (mount_size[0] + o.mount_footprint_mm[0]) / 2
-                    and abs(row * 25 - o.hole_mm[1]) < (mount_size[1] + o.mount_footprint_mm[1]) / 2
-                    for o in result.physical_optics
-                )
-
-            if bd:
-                incoming_col = vertical_station.get(c.id)
-                if incoming_col is None:
-                    while overlaps(col):
-                        col += 1
-                else:
-                    col = incoming_col
-                    if overlaps(col):
-                        _conflict(
-                            result,
-                            "MOUNT_OVERLAP",
-                            [c.id],
-                            "A reflected rail has overlapping mounts.",
-                            "Increase longitudinal spacing on the reflected branch.",
-                        )
-                for e in graph.edges:
-                    if e.src_node in {q.id for q in cs} and bench.get_component(e.dst_node).x == x:
-                        vertical_station[e.dst_node] = col
-            else:
-                col = anchor[c.id][0]
-            if not bd and overlaps(col):
-                _conflict(
-                    result,
-                    "MOUNT_OVERLAP",
-                    [q.id for q in cs],
-                    "Mount footprints intersect.",
-                    "Separate the mount anchors.",
-                )
-            if (
-                col * 25 - mount_size[0] / 2 < -12.5
-                or row * 25 - mount_size[1] / 2 < -12.5
-                or col * 25 + mount_size[0] / 2 > width * 25 - 12.5
-                or row * 25 + mount_size[1] / 2 > height * 25 - 12.5
+    if directions and any(c.type == T.BD for c in bench.components):
+        holes, beams = rail_mounts(groups, directions, axes, sizes)
+    else:
+        # A detached, unrouted collection describes already assigned M6 holes.
+        anchor = pos if not graph.edges else anchors or grid_mounts(bench, ref)
+        beams = {cid: tuple(25 * v for v in xy) for cid, xy in anchor.items()}
+        holes = {
+            pid: tuple(
+                round((min(beams[c.id][k] for c in cs) + max(beams[c.id][k] for c in cs)) / 50)
+                for k in (0, 1)
+            )
+            for pid, cs in groups.items()
+        }
+    for pid, cs in groups.items():
+        c = cs[0]
+        t = axes[pid]
+        ys = [beams[q.id][t] for q in cs]
+        if c.type == T.BD:
+            ys.extend(y + 4 * c.params.get("displacement_dir", 1) for y in list(ys))
+        aperture = float(
+            c.params.get(
+                "clear_aperture_mm", 16.0 if c.type == T.BD else 2 * _CLEAR_APERTURE_RADIUS_MM[c.type]
+            )
+        )
+        span = max(ys) - min(ys) + 2 * beam_radius
+        if span > aperture:
+            _conflict(
+                result,
+                "APERTURE_EXCEEDED",
+                [q.id for q in cs],
+                f"{span:g} mm required inside {aperture:g} mm aperture.",
+                "Split the group or select a wider aperture.",
+            )
+        hole = holes[pid]
+        for previous in result.physical_optics:
+            if all(
+                50 * abs(hole[k] - previous.hole_xy[k]) < sizes[pid][k] + previous.mount_footprint_mm[k]
+                for k in (0, 1)
             ):
                 _conflict(
                     result,
-                    "BOARD_SIZE_EXCEEDED",
-                    [q.id for q in cs],
-                    "Mount station exceeds stock board.",
-                    "Use a larger stock board.",
+                    "MOUNT_OVERLAP",
+                    [pid, previous.physical_id],
+                    "Mount footprints intersect.",
+                    "Separate anchors.",
                 )
-            if len({q.x for q in cs}) > 1:
-                _conflict(
-                    result,
-                    "PHYSICAL_STATION_CONFLICT",
-                    [q.id for q in cs],
-                    "Shared optic spans multiple stations.",
-                    "Use separate physical IDs.",
-                )
-            last_col = max(last_col, col)
-            result.physical_optics.append(
-                PlacedPhysicalOptic(
-                    physical_id=pid,
-                    type=c.type,
-                    label=c.label or c.id,
-                    logical_node_ids=[q.id for q in cs],
-                    hole_xy=(col, row),
-                    hole_mm=(col * 25, row * 25),
-                    beam_axes_mm=[(col * 25, y, 100.0) for y in ys],
-                    mount_footprint_mm=mount_size,
-                    clear_aperture_mm=aperture,
-                    aperture_center_y_mm=(min(aperture_ys) + max(aperture_ys)) / 2,
-                    setting_summary=", ".join(
-                        f"{k}={v}" for k, v in c.params.items() if k not in ("_optical_node", "physical_id")
-                    ),
-                    fast_axis_ref="面向光束入射方向顺时针测量快轴角",
-                    station_index=col,
-                )
+        result.physical_optics.append(
+            PlacedPhysicalOptic(
+                physical_id=pid,
+                type=c.type,
+                label=c.label or c.id,
+                logical_node_ids=[q.id for q in cs],
+                hole_xy=hole,
+                hole_mm=tuple(25 * v for v in hole),
+                beam_axes_mm=[(*beams[q.id], 100.0) for q in cs],
+                transverse_axis=t,
+                mount_footprint_mm=sizes[pid],
+                clear_aperture_mm=aperture,
+                aperture_center_mm=tuple(
+                    (min(ys) + max(ys)) / 2 if k == t else beams[c.id][k] for k in (0, 1)
+                ),
+                aperture_center_y_mm=(min(ys) + max(ys)) / 2 if t == 1 else beams[c.id][1],
+                setting_summary=", ".join(
+                    f"{k}={v}" for k, v in c.params.items() if k not in ("_optical_node", "physical_id")
+                ),
+                fast_axis_ref="面向光束入射方向顺时针测量快轴角",
+                station_index=hole[1 - t],
             )
-        extra = last_col - x
+        )
     for i in sorted({o.station_index for o in result.physical_optics}):
         opts = [o for o in result.physical_optics if o.station_index == i]
         result.stage_checkpoints.append(
@@ -461,20 +481,22 @@ def _clear_parallel_rails(layout, bench, routed, radius):
     """
     points = {nid: pt for o in layout.physical_optics for nid, pt in zip(o.logical_node_ids, o.beam_axes_mm)}
     for optic in layout.physical_optics:
-        x = optic.beam_axes_mm[0][0]
+        across = optic.transverse_axis
+        along = 1 - across
+        x = optic.beam_axes_mm[0][along]
         ids = set(optic.logical_node_ids)
         bypass = set()
         for e in routed:
             if ids.intersection((e.src_node, e.dst_node)):
                 continue
             a, b = points[e.src_node], points[e.dst_node]
-            if min(a[0], b[0]) < x < max(a[0], b[0]):
+            if min(a[along], b[along]) < x < max(a[along], b[along]):
                 # Extraordinary exit has already walked off when it reaches a later station.
-                bypass.add(b[1])
+                bypass.add(b[across])
         if not bypass:
             continue
-        center = optic.aperture_center_y_mm
-        ys = [p[1] for p in optic.beam_axes_mm]
+        center = optic.aperture_center_mm[across]
+        ys = [p[across] for p in optic.beam_axes_mm]
         if optic.type == T.BD:
             direction = bench.get_component(optic.logical_node_ids[0]).params.get("displacement_dir", 1)
             ys += [y + direction * 4 for y in list(ys)]
@@ -508,15 +530,94 @@ def _clear_parallel_rails(layout, bench, routed, radius):
             optic.mount_note = "窄条元件；支架从光轴下方承托"
         minimum = max(high - diameter / 2, left + diameter / 2)
         maximum = min(low + diameter / 2, right - diameter / 2)
-        optic.aperture_center_y_mm = max(minimum, min(center, maximum))
-        nearest = min(abs(y - optic.aperture_center_y_mm) - diameter / 2 - radius for y in bypass)
+        center = max(minimum, min(center, maximum))
+        optic.aperture_center_mm = tuple(
+            center if k == across else v for k, v in enumerate(optic.aperture_center_mm)
+        )
+        optic.aperture_center_y_mm = optic.aperture_center_mm[1]
+        nearest = min(abs(y - center) - diameter / 2 - radius for y in bypass)
         optic.transverse_clearance_mm = round(nearest, 6)
+        offset = center - optic.hole_mm[across]
+        comp = bench.get_component(optic.logical_node_ids[0])
+        available = float(comp.params.get("transverse_travel_mm", 25.0))
+        if optic.mount_note:
+            optic.narrow_strip_spec = dict(
+                clear_width_mm=diameter,
+                edge_support="below_beam",
+                required_offset_mm=offset,
+                travel_mm=available,
+                adjustment_margin_mm=available - abs(offset),
+            )
+        if abs(offset) > available or minimum > maximum or nearest < -1e-9:
+            _conflict(
+                layout,
+                "RAIL_OCCLUSION",
+                ids,
+                "Insufficient transverse adjustment or clearance.",
+                "Use a rail-selective edge mount with sufficient travel.",
+            )
         if not optic.mount_note:
             optic.mount_note = "横向偏置边缘夹持；支架避开旁路光束"
 
 
+def _fit_board(graph, result, board_size_mm):
+    optics = result.physical_optics
+    if not optics:
+        # Empty editable benches can be compiled. The export gate requires placed optics.
+        return
+
+    def extent(o, k, sign):
+        edge = sign * o.hole_mm[k] + o.mount_footprint_mm[k] / 2
+        if k == o.transverse_axis:
+            edge = max(edge, sign * o.aperture_center_mm[k] + o.clear_aperture_mm / 2)
+        return edge
+
+    # Translate the pattern by whole holes, preserving beam axes and clearances.
+    shift = [math.ceil((max(extent(o, k, -1) for o in optics) - 12.5) / 25) for k in (0, 1)]
+    for o in optics:
+        o.hole_xy = tuple(v + d for v, d in zip(o.hole_xy, shift))
+        o.hole_mm = tuple(v * 25 for v in o.hole_xy)
+        o.beam_axes_mm = [(x + 25 * shift[0], y + 25 * shift[1], z) for x, y, z in o.beam_axes_mm]
+        o.aperture_center_mm = tuple(v + 25 * d for v, d in zip(o.aperture_center_mm, shift))
+        o.aperture_center_y_mm = o.aperture_center_mm[1]
+        o.station_index += shift[1 - o.transverse_axis]
+    for checkpoint in result.stage_checkpoints:
+        members = [o for o in optics if o.physical_id in checkpoint["physical_ids"]]
+        checkpoint.update(
+            station_index=members[0].station_index,
+            spot_y_mm=sorted({p[1] for o in members for p in o.beam_axes_mm}),
+        )
+    required = tuple(max(extent(o, k, 1) + 12.5 for o in optics) for k in (0, 1))
+    result.required_mm = required
+    if board_size_mm is not None:
+        if len(board_size_mm) != 2 or not all(math.isfinite(v) and v > 0 for v in board_size_mm):
+            raise ValueError("Board dimensions must be two positive finite lengths in millimetres.")
+        candidates = [("custom", tuple(board_size_mm))]
+    else:
+        auto = graph.protocol.get("auto_board", "breadboard_stock" not in graph.model_fields_set)
+        candidates = [
+            (s, tuple(int(v) * 25 for v in s.split("x")))
+            for s in (STOCK if auto else (graph.breadboard_stock,))
+        ]
+    result.available_boards_mm = [size for _, size in candidates]
+    for stock, size in candidates:
+        if all(r <= v for r, v in zip(required, size)):
+            result.breadboard_stock, result.breadboard_mm = stock, size
+            return
+    stock, size = candidates[-1]
+    result.breadboard_stock, result.breadboard_mm = stock, size
+    outside = [o.physical_id for o in optics if any(extent(o, k, 1) + 12.5 > size[k] for k in (0, 1))]
+    _conflict(
+        result,
+        "BOARD_SIZE_EXCEEDED",
+        outside,
+        f"Required {required} mm. Available {result.available_boards_mm} mm.",
+        "Use a larger board.",
+    )
+
+
 def compile_physical_layout(
-    graph: OpticalGraph, stage_travel_mm=25.0, beam_radius_mm=0.75
+    graph: OpticalGraph, stage_travel_mm=25.0, beam_radius_mm=0.75, *, board_size_mm=None
 ) -> PhysicalLayoutResult:
     graph = OpticalGraph.model_validate(graph)
     width, height = map(int, graph.breadboard_stock.split("x"))
@@ -536,10 +637,10 @@ def compile_physical_layout(
     try:
         if not (0 <= stage_travel_mm <= 25 and 0 < beam_radius_mm < math.inf):
             raise ValueError("Invalid travel or beam radius.")
-        pos = _coordinates(graph)
+        pos = _coordinates(graph, beam_radius_mm)
         comps = []
         node_annotations = {}
-        resolved = resolved_physical_ids(graph)
+        resolved = resolved_physical_ids(graph, pos, beam_radius_mm=beam_radius_mm)
         for n in graph.nodes:
             x, y = pos[n.node_id]
             params = dict(n.params)
@@ -566,8 +667,10 @@ def compile_physical_layout(
             raise ValueError("Invalid bench environment metadata.")
         dimensions = dict(width=width, height=height)
         dimensions.update(environment)
-        if not (0 < dimensions["width"] <= width and 0 < dimensions["height"] <= height):
-            raise ValueError("Executable grid exceeds the selected board.")
+        for axis, attr in (("width", "x"), ("height", "y")):
+            dimensions[axis] = max(dimensions[axis], 1 + max((getattr(c, attr) for c in comps), default=0))
+            if not 0 < dimensions[axis] <= 64:
+                raise ValueError("Invalid executable grid dimensions.")
         if dimensions.get("grid_pitch_mm", 25) != 25 or dimensions.get("beam_height_mm", 100) != 100:
             raise ValueError("The physical stock uses a 25 mm pitch and 100 mm beam axis.")
         if (
@@ -585,11 +688,10 @@ def compile_physical_layout(
                 family=graph.family,
                 breadboard_stock=graph.breadboard_stock,
                 protocol=graph.protocol,
+                detector_arms=graph.protocol.get("detector_arms", {}),
             ),
         )
-        if graph.family == "bd_array" and any(
-            c.type == T.BD and c.params.get("walkoff_mm", 4.0) != 4.0 for c in comps
-        ):
+        if any(c.type == T.BD and c.params.get("walkoff_mm", 4.0) != 4.0 for c in comps):
             raise ValueError("This BD-array stock requires 4.0 mm walkoff crystals.")
         inverted = set()
         if graph.family == "bd_array" and not graph.protocol.get("retain_walkoff"):
@@ -598,14 +700,6 @@ def compile_physical_layout(
                 if any(c.type != T.BD or c.params.get("displacement_dir") != -1 for c in comps if c.x == x):
                     raise ValueError("A reversed BD column must contain a uniform walkoff layer.")
             parallel_walkoff_layout(bench)
-        if bench.height > height or any(c.x >= bench.width or c.y >= bench.height for c in comps):
-            _conflict(
-                result,
-                "BOARD_SIZE_EXCEEDED",
-                [],
-                "Logical grid exceeds stock dimensions.",
-                "Select a larger board.",
-            )
         for c in comps:
             if c.type == T.MIRROR and abs(float(c.params.get("stage_offset_mm", 0))) > stage_travel_mm:
                 _conflict(
@@ -617,13 +711,19 @@ def compile_physical_layout(
                 )
         anchors = _balance_mzi(graph, bench, result, stage_travel_mm) if graph.family == "mzi" else None
         _place(graph, bench, result, beam_radius_mm, anchors)
+        result.metrics["physical_optic_count"] = len(result.physical_optics)
         # Walkoff normalization can swap ordinary and extraordinary channel labels.
         placed_nodes = [n.model_copy(update={"params": dict(c.params)}) for n, c in zip(graph.nodes, comps)]
-        routed = trace_connections(placed_nodes, {c.id: (c.x, c.y) for c in comps}, open_inputs(graph),
-                                   TopologicalSorter() if graph.family=="reciprocal_loop" else None)
+        routed = trace_connections(
+            placed_nodes,
+            {c.id: (c.x, c.y) for c in comps},
+            open_inputs(graph),
+            TopologicalSorter() if graph.family == "reciprocal_loop" else None,
+        )
         result.metrics["routes"] = [e.model_dump() for e in routed]
-        if graph.family == "bd_array":
+        if any(c.type == T.BD for c in comps):
             _clear_parallel_rails(result, bench, routed, beam_radius_mm)
+        if graph.family == "bd_array":
             flipped_ids = {c.id for c in comps if c.x in inverted and c.type == T.BD}
 
             def beam_link(e, flip):
@@ -647,8 +747,21 @@ def compile_physical_layout(
                 same_direction=len({c.params.get("displacement_dir", 1) for c in crystals}) <= 1,
                 crystal_stations=sorted({c.x for c in crystals}),
             )
+        if board_size_mm is None:
+            board_size_mm = graph.protocol.get("board_size_mm")
+        _fit_board(graph, result, board_size_mm)
+        if result.feasible and board_size_mm is not None:
+            bench.graph_metadata["protocol"] = {**graph.protocol, "board_size_mm": result.breadboard_mm}
         if result.feasible:
             result.bench = bench
+    except _SpatialConflict as exc:
+        _conflict(
+            result,
+            "PORT_FAN_IN",
+            exc.nodes,
+            str(exc),
+            "Use a common BD exit axis or separate splitter inputs.",
+        )
     except (ValueError, KeyError, TypeError, OverflowError) as exc:
         _conflict(
             result,
@@ -734,9 +847,22 @@ def render_schematic_svg(graph, layout, sim=None):
                 data_group=optic.physical_id,
             )
     readings = {a.detector_id: a.counts for a in sim.apds} if sim else {}
+    owners = {n: o.physical_id for o in layout.physical_optics for n in o.logical_node_ids}
     for nid, (x, y) in xy.items():
         n = nodes[nid]
-        _element(svg, "rect", x=x - 48, y=y - 14, width=96, height=29, rx=4, fill="#eaf2f6", stroke="#758492")
+        _element(
+            svg,
+            "rect",
+            data_logical_id=nid,
+            data_physical_id=owners.get(nid, ""),
+            x=x - 48,
+            y=y - 14,
+            width=96,
+            height=29,
+            rx=4,
+            fill="#eaf2f6",
+            stroke="#758492",
+        )
         setting = str(n.params.get("angle_deg", ""))
         _label(
             svg,
@@ -796,16 +922,29 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
         )
     board = _element(svg, "g", transform="translate(18 30)")
     _element(board, "rect", x=-12.5, y=-12.5, width=w, height=h, fill="none", stroke="#868e99")
-    for x in range(0, int(w), 25):
-        for y in range(0, int(h), 25):
-            _element(board, "circle", cx=x, cy=y, r=2.5, fill="none", stroke="#8d9aa4", stroke_width=0.4)
+    tile = _element(
+        _element(svg, "defs"),
+        "pattern",
+        id="m6-grid",
+        x=-12.5,
+        y=-12.5,
+        width=25,
+        height=25,
+        patternUnits="userSpaceOnUse",
+        viewBox="0 0 25 25",
+    )
+    _element(tile, "circle", cx=12.5, cy=12.5, r=2.5, fill="none", stroke="#8d9aa4", stroke_width=0.4)
+    _element(board, "rect", x=-12.5, y=-12.5, width=w, height=h, fill="url(#m6-grid)")
     points = {nid: pt for o in opts for nid, pt in zip(o.logical_node_ids, o.beam_axes_mm)}
-    types = {nid: o.type for o in opts for nid in o.logical_node_ids}
+    owners = {nid: o for o in opts for nid in o.logical_node_ids}
     for e in layout.metrics.get("routes", []):
         if e["src_node"] in points and e["dst_node"] in points:
             a, b = points[e["src_node"]], points[e["dst_node"]]
-            if e["src_port"] == "e" and types[e["src_node"]] == T.BD:
-                elbow = (a[0] + min(12, abs(b[0] - a[0]) / 2), b[1])
+            if e["src_port"] == "e" and owners[e["src_node"]].type == T.BD:
+                t = owners[e["src_node"]].transverse_axis
+                k = 1 - t
+                step = math.copysign(min(12, abs(b[k] - a[k]) / 2), b[k] - a[k])
+                elbow = tuple(b[i] if i == t else a[i] + step for i in (0, 1))
                 _line(board, a, elbow, "#b54c5a")
                 a = elbow
             _line(board, a, b, "#18869c")
@@ -822,15 +961,29 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
             stroke="#856e55",
             fill="none",
             stroke_width=0.55,
+            data_mount_id=o.physical_id,
         )
         _label(board, x, y - dy / 2 + 3.5, str(i), 3)
-        if layout.family == "bd_array":
-            mid = o.aperture_center_y_mm
-            _line(
-                board, (x, mid - o.clear_aperture_mm / 2), (x, mid + o.clear_aperture_mm / 2), "#775f9c", 1.2
+        if o.type == T.BD or o.narrow_strip_spec:
+            ends = [
+                tuple(
+                    v + sign * o.clear_aperture_mm / 2 if k == o.transverse_axis else v
+                    for k, v in enumerate(o.aperture_center_mm)
+                )
+                for sign in (-1, 1)
+            ]
+            _line(board, *ends, "#775f9c", 1.2)
+        for node, (a, b, z) in zip(o.logical_node_ids, o.beam_axes_mm):
+            _element(
+                board,
+                "circle",
+                cx=a,
+                cy=b,
+                r=0.8,
+                fill="#d25255",
+                data_logical_id=node,
+                data_owner_id=o.physical_id,
             )
-        for a, b, z in o.beam_axes_mm:
-            _element(board, "circle", cx=a, cy=b, r=0.8, fill="#d25255")
     base = h + 138
     _line(svg, (12, base), (12 + w - 4, base), "#856e55")
     _line(svg, (12, base - 100), (12 + w - 4, base - 100), "#18869c")
@@ -852,36 +1005,172 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
     return ET.tostring(svg, encoding="unicode")
 
 
-def compiled_payload(graph, stage_travel_mm=25.0):
-    layout = compile_physical_layout(graph, stage_travel_mm)
+def compiled_payload(graph, stage_travel_mm=25.0, *, board_size_mm=None):
+    layout = compile_physical_layout(graph, stage_travel_mm, board_size_mm=board_size_mm)
     sim = QuantumOpticsEngine().simulate(layout.bench, deterministic_counts=True) if layout.bench else None
     return {"physical_layout": layout.model_dump(), "simulation": sim.model_dump() if sim else None}
 
 
-def dual_blueprint(bench, sim=None, theme="print"):
-    graph = bench_to_optical_graph(bench)
-    layout = compile_physical_layout(graph)
-    return {
-        "schematic_svg": render_schematic_svg(graph, layout, sim),
-        "physical_mm_svg": render_physical_mm_blueprint_svg(layout, sim, theme),
-        "physical_layout_summary": layout.model_dump(exclude={"bench"}),
-    }
+def _verify_blueprint(rows, schematic, physical, logical_ids):
+    owners = {}
+    parts = set()
+    if not rows:
+        raise ValueError("Physical BOM is empty.")
+    for row in rows:
+        pid = row["physical_id"]
+        if not pid or pid in parts or not row["logical_node_ids"]:
+            raise ValueError(f"Invalid physical BOM entry {pid!r}.")
+        parts.add(pid)
+        for node in row["logical_node_ids"]:
+            if node in owners:
+                raise ValueError(f"Multiple physical owners for {node}.")
+            owners[node] = pid
+    schematic_rows = [
+        (e.get("data-logical-id"), e.get("data-physical-id"))
+        for e in ET.fromstring(schematic).iter()
+        if "data-logical-id" in e.attrib
+    ]
+    drawing = ET.fromstring(physical)
+    labels = [e.get("data-physical-id") for e in drawing.iter() if "data-physical-id" in e.attrib]
+    mounts = [e.get("data-mount-id") for e in drawing.iter() if "data-mount-id" in e.attrib]
+    axes = [
+        (e.get("data-logical-id"), e.get("data-owner-id"))
+        for e in drawing.iter()
+        if "data-logical-id" in e.attrib
+    ]
+    if (
+        sorted(mounts) != sorted(parts)
+        or sorted(axes) != sorted(owners.items())
+        or sorted(labels) != sorted(parts)
+        or sorted(schematic_rows) != sorted(owners.items())
+        or sorted(owners) != sorted(logical_ids)
+    ):
+        raise ValueError("Logical nodes, physical owners and SVG labels disagree.")
 
 
-def write_dual_blueprint(data: dict, root: Path, prefix: str) -> dict[str, str]:
-    from liangguang.trajectories.store import atomic_write
+def dual_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
+    logical_ids = [c.id for c in bench.components]
+    try:
+        graph = bench_to_optical_graph(bench)
+        layout = compile_physical_layout(graph, board_size_mm=board_size_mm)
+    except (ValueError, KeyError, TypeError, OverflowError) as exc:
+        # Invalid imported positions/ports can fail before a graph exists.
+        graph = OpticalGraph(graph_id="invalid-import")
+        layout = PhysicalLayoutResult(
+            feasible=False,
+            family="general",
+            breadboard_stock="unknown",
+            breadboard_mm=(0, 0),
+            metrics={"logical_node_count": len(logical_ids)},
+        )
+        _conflict(layout, "INVALID_IMPORT", logical_ids, str(exc), "Correct the bench parameters.")
+    if not layout.physical_optics and layout.feasible:
+        _conflict(layout, "EMPTY_LAYOUT", logical_ids, "No physical optics.", "Place optics before export.")
+    schematic = render_schematic_svg(graph, layout, sim)
+    data = dict(schematic_svg=schematic, logical_node_ids=logical_ids, required_board_mm=layout.required_mm)
+    if layout.feasible:
+        physical = render_physical_mm_blueprint_svg(layout, sim, theme)
+        try:
+            _verify_blueprint(
+                [o.model_dump() for o in layout.physical_optics], schematic, physical, logical_ids
+            )
+            data["physical_mm_svg"] = physical
+        except ValueError as exc:
+            _conflict(layout, "EXPORT_MAPPING", logical_ids, str(exc), "Correct physical assignments.")
+            data["schematic_svg"] = render_schematic_svg(graph, layout, sim)
+    return dict(
+        **data,
+        physical_layout_summary=layout.model_dump(exclude={"bench"}),
+        export_ok=layout.feasible,
+        errors=[c.model_dump() for c in layout.conflicts],
+    )
 
-    paths = {}
-    for key, suffix, content in [
-        ("schematic_svg", "schematic.svg", data["schematic_svg"]),
-        ("physical_mm_svg", "physical_mm.svg", data["physical_mm_svg"]),
-        (
-            "bom_json",
-            "bom.json",
-            json.dumps(data["physical_layout_summary"]["physical_optics"], ensure_ascii=False, indent=2),
-        ),
-    ]:
-        path = root / f"{prefix}_{suffix}"
-        atomic_write(path, content)
-        paths[key] = str(path.resolve())
-    return paths
+
+@contextmanager
+def _publish_lock(path):
+    import fcntl
+
+    with path.open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+
+
+def write_dual_blueprint(data: dict, root: Path, prefix: str) -> dict:
+    summary = data["physical_layout_summary"]
+    failure = dict(
+        export_ok=False, errors=list(data.get("errors", [])), required_board_mm=summary.get("required_mm")
+    )
+    if not summary["feasible"] or data.get("export_ok") is False or failure["errors"]:
+        if not failure["errors"]:
+            failure["errors"] = summary.get("conflicts") or [
+                dict(code="INFEASIBLE", message="Layout failed validation.")
+            ]
+        return failure
+    if not prefix or Path(prefix).name != prefix or prefix in (".", ".."):
+        raise ValueError("Expected a blueprint name without path components.")
+    root = Path(root)
+    stage = None
+    try:
+        rows = summary["physical_optics"]
+        logical_ids = data["logical_node_ids"]
+        if len(logical_ids) != summary["metrics"]["logical_node_count"]:
+            raise ValueError("Incomplete logical node inventory.")
+        _verify_blueprint(rows, data["schematic_svg"], data["physical_mm_svg"], logical_ids)
+        root.mkdir(parents=True, exist_ok=True)
+        stage = Path(tempfile.mkdtemp(prefix=f".{prefix}-", dir=root))
+        files = {
+            key: stage / name
+            for key, name in (
+                ("schematic_svg", "schematic.svg"),
+                ("physical_mm_svg", "physical_mm.svg"),
+                ("bom_json", "bom.json"),
+            )
+        }
+        for key, path in files.items():
+            value = json.dumps(rows, ensure_ascii=False, indent=2, allow_nan=False) if key == "bom_json" else data[key]
+            path.write_text(value, encoding="utf-8")
+        _verify_blueprint(
+            json.loads(files["bom_json"].read_text()),
+            files["schematic_svg"].read_text(),
+            files["physical_mm_svg"].read_text(),
+            logical_ids,
+        )
+        # Stable filenames all traverse the same atomic generation pointer. Callers
+        # receive immutable paths so a later publish cannot split a multi-file read.
+        published_paths = {key: str(path.resolve()) for key, path in files.items()}
+        current = root / f".{prefix}.current"
+        with _publish_lock(root / f".{prefix}.lock"):
+            aliases = {
+                root / f"{prefix}_{path.name}": Path(current.name) / path.name for path in files.values()
+            }
+            legacy = [p for p in aliases if p.exists() and not p.is_symlink()]
+            if legacy and not current.exists():
+                old = Path(tempfile.mkdtemp(prefix=f".{prefix}-legacy-", dir=root))
+                for alias in legacy:
+                    shutil.copyfile(alias, old / aliases[alias].name)
+                current.symlink_to(old.name)
+            added = []
+            try:
+                for alias, target in aliases.items():
+                    if alias.is_symlink() and alias.readlink() == target:
+                        continue
+                    new_name = not os.path.lexists(alias)
+                    tmp = stage / "alias"
+                    tmp.symlink_to(target)
+                    os.replace(tmp, alias)
+                    if new_name:
+                        added.append(alias)
+                pointer = stage / "current"
+                pointer.symlink_to(stage.name)
+                os.replace(pointer, current)
+            except OSError:
+                for alias in added:
+                    alias.unlink(missing_ok=True)
+                raise
+            stage = None  # The committed generation now belongs to the reader.
+        return published_paths
+    except (OSError, ValueError, KeyError, TypeError, ET.ParseError) as exc:
+        if stage is not None:
+            shutil.rmtree(stage)
+        failure["errors"].append(dict(code="EXPORT_FAILED", message=str(exc)))
+        return failure

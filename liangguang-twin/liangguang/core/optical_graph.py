@@ -105,7 +105,15 @@ def open_inputs(graph):
     return sorted({e.src_node for e in graph.edges} - destinations - sources)
 
 
-def trace_connections(nodes, positions, open_entrances=(), direction_order=None, free_ends=None):
+def trace_connections(
+    nodes,
+    positions,
+    open_entrances=(),
+    direction_order=None,
+    free_ends=None,
+    incidences=None,
+    ray_directions=None,
+):
     """Trace nearest intersections independently of input polarization or intensity."""
     grid = {positions[n.node_id]: n for n in nodes}
     if not grid:
@@ -133,6 +141,10 @@ def trace_connections(nodes, positions, open_entrances=(), direction_order=None,
             while xmin <= x <= xmax and ymin <= y <= ymax:
                 dest = grid.get((x, y))
                 if dest:
+                    if ray_directions is not None:
+                        ray_directions[n.node_id, port, dest.node_id, next_arm] = direction
+                    if incidences is not None:
+                        incidences[dest.node_id].add(direction)
                     if direction_order is not None:
                         # The engine passes returning light through the source substrate.
                         if dest.type == T.PPKTP:
@@ -155,28 +167,43 @@ def trace_connections(nodes, positions, open_entrances=(), direction_order=None,
     return list(links.values())
 
 
-def resolved_physical_ids(graph):
-    """Infer contiguous uniform plates or crystals in BD arrays unless IDs are explicit."""
+def resolved_physical_ids(graph, positions=None, incidences=None, beam_radius_mm=0.75):
+    """Share compatible contiguous crystals on a common local propagation axis."""
     resolved = {n.node_id: n.physical_id or n.node_id for n in graph.nodes}
-    if graph.family != "bd_array":
-        return resolved
+    if positions is None:
+        positions = {n.node_id: (n.stage_hint, n.rail) for n in graph.nodes}
+    if incidences is None:
+        incidences = defaultdict(set)
+        if any(None in xy for xy in positions.values()):
+            return resolved
+        trace_connections(graph.nodes, positions, open_inputs(graph), incidences=incidences)
+    calibration = graph.protocol.get("mount_calibration_groups", {})
     layers = defaultdict(list)
     for n in graph.nodes:
-        if (
-            n.physical_id is None
-            and n.type in (T.HWP, T.QWP, T.BD)
-            and n.rail is not None
-            and n.stage_hint is not None
-        ):
-            layers[n.stage_hint, n.type].append(n)
+        dirs = incidences.get(n.node_id, set())
+        if n.physical_id or n.type != T.BD or n.tunable_params or len(dirs) != 1:
+            continue
+        (direction,) = dirs
+        x, y = positions[n.node_id]
+        station, rail = (x, y) if direction.delta()[0] else (y, x)
+        layers[direction, station].append((rail, n))
     for layer in layers.values():
-        prev = first = None
-        for n in sorted(layer, key=lambda node: node.rail):
-            if prev and n.rail == prev.rail + 1 and n.params == prev.params:
+        start = 0
+        first = prev = None
+        for rail, n in sorted(layer, key=lambda item: item[0]):
+            aperture = n.params.get("clear_aperture_mm", 16.0)
+            if (
+                prev is not None
+                and rail == prev + 1
+                and first.params == n.params
+                and calibration.get(first.node_id) == calibration.get(n.node_id)
+                and isinstance(aperture, (int, float))
+                and (rail - start + 1) * 4 + 2 * beam_radius_mm <= aperture
+            ):
                 resolved[n.node_id] = first.node_id
             else:
-                first = n
-            prev = n
+                first, start = n, rail
+            prev = rail
     return resolved
 
 
@@ -208,7 +235,11 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             )
         )
 
-    resolved = resolved_physical_ids(graph)
+    calibration = graph.protocol.get("mount_calibration_groups", {})
+    if not isinstance(calibration, dict):
+        issue("INVALID_SETTING", [], "Mount calibration groups must map node IDs to group labels.")
+        calibration = {}
+    resolved = {n.node_id: n.physical_id or n.node_id for n in graph.nodes}
     for n in graph.nodes:
         # Routing and transfer settings must have the same types as engine inputs.
         for k, v in n.params.items():
@@ -239,40 +270,17 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
         pid = resolved[n.node_id]
         if pid in physical:
             first = physical[pid]
-            if (first.type, first.params) != (n.type, n.params):
+            if ((first.type,first.params) != (n.type,n.params)
+                    or calibration.get(first.node_id) != calibration.get(n.node_id)):
                 issue(
                     "PHYSICAL_SETTING_CONFLICT",
                     [first.node_id, n.node_id],
                     f"Incompatible settings on {pid}.",
                 )
-            if first.stage_hint != n.stage_hint:
-                issue(
-                    "PHYSICAL_STATION_CONFLICT",
-                    [first.node_id, n.node_id],
-                    "Shared optic spans multiple stations.",
-                )
         physical[pid] = n
     sources = [n.node_id for n in graph.nodes if n.type == T.PPKTP]
     if len(sources) > 1 and not all("fock_photons" in nodes[sid].params for sid in sources):
         issue("MULTIPLE_SOURCES", sources, "Multiple sources require explicit Fock occupations for the multiphoton solver.")
-    # Use a shared optic only when the group fits even before mount packing.
-    by_id = defaultdict(list)
-    for n in graph.nodes:
-        by_id[resolved[n.node_id]].append(n)
-    for group in by_id.values():
-        if len(group) < 2 or any(n.rail is None for n in group):
-            continue
-        node = group[0]
-        aperture = node.params.get("clear_aperture_mm", 16.0 if node.type == T.BD else 22.0)
-        span = (max(n.rail for n in group) - min(n.rail for n in group)) * (
-            4.0 if graph.family == "bd_array" else 25.0
-        )
-        if not isinstance(aperture, (float, int)) or span >= aperture:
-            issue(
-                "APERTURE_EXCEEDED",
-                [n.node_id for n in group],
-                "Beam center span exceeds the shared clear aperture.",
-            )
     if graph.family == "reciprocal_loop":
         # A common-path loop visits the same physical optic from two directions.
         # Only the graph of (optic, incidence, arm) must be acyclic.
@@ -302,7 +310,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             physical_optic_count=len(physical),
             conflicts=conflicts,
         )
-    seen, inputs = {}, defaultdict(list)
+    seen = {}
     order = TopologicalSorter()
     for e in graph.edges:
         if e.src_node not in nodes or e.dst_node not in nodes:
@@ -313,7 +321,15 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
         if key in seen or any(
             a == src.node_id and p == e.src_port and dest != dst.node_id for (a, p, _), dest in seen.items()
         ):
-            issue("PORT_FAN_OUT", [src.node_id], "A spatial exit has multiple destinations.")
+            issue(
+                "PORT_FAN_OUT",
+                [
+                    src.node_id,
+                    dst.node_id,
+                    *[v for (n, p, _), v in seen.items() if (n, p) == (src.node_id, e.src_port)],
+                ],
+                f"Exit {src.node_id}.{e.src_port} has duplicate destinations.",
+            )
         seen[key] = dst.node_id
         ports = {
             T.PPKTP: {"signal", "idler"} if paired_source(src.params) else {"signal"},
@@ -328,14 +344,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             issue("INVALID_PORT", [src.node_id, dst.node_id], "Port unavailable on this device.")
         if dst.type not in (T.BS, T.PBS) and e.dst_port != "in":
             issue("INVALID_INPUT", [dst.node_id], "Use the single spatial input.")
-        inputs[
-            dst.node_id, "in_a" if dst.type in (T.BS, T.PBS) and e.dst_port == "in" else e.dst_port, e.arm
-        ].append(e)
         order.add(dst.node_id, src.node_id)
-    for (nid, port, arm), edges in inputs.items():
-        # Two adjacent BD exits can coherently occupy one spatial mode.
-        if len(edges) > 1 and sum(e.src_port != "e" for e in edges) > 1:
-            issue("PORT_FAN_IN", [nid], f"Conflicting inputs on {port} ({arm}).")
     try:
         tuple(order.static_order())
     except CycleError:
@@ -343,7 +352,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
     return GraphValidation(
         valid=not conflicts,
         logical_node_count=len(graph.nodes),
-        physical_optic_count=len(physical),
+        physical_optic_count=len(physical) if conflicts else len(set(resolved_physical_ids(graph).values())),
         conflicts=conflicts,
     )
 
@@ -380,6 +389,23 @@ def bench_to_optical_graph(bench: BenchState, *, free_ends=None) -> OpticalGraph
         family = "mzi"
     meta = bench.graph_metadata
     protocol = dict(meta.get("protocol", {}))
+    # Preserve physical compatibility through a public graph round trip without
+    # serializing private offsets or source-state settings.
+    calibrated = [
+        c for c in bench.components if c.hidden_params and (c.type == T.BD or c.params.get("physical_id"))
+    ]
+    if calibrated:
+        classes = []
+        labels = {}
+        for c in calibrated:
+            if c.hidden_params not in classes:
+                classes.append(c.hidden_params)
+            labels[c.id] = classes.index(c.hidden_params)
+        protocol["mount_calibration_groups"] = labels
+    if "breadboard_stock" not in meta:
+        protocol["auto_board"] = True
+    if "detector_arms" in meta:
+        protocol["detector_arms"] = dict(meta["detector_arms"])
     protocol["bench_environment"] = bench.model_dump(
         include={
             "width",

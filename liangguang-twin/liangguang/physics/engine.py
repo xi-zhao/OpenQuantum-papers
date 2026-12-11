@@ -102,6 +102,7 @@ class _WavePacket:
     recombiner_input: Direction | None = None
     mirrors_visited: tuple = ()
     segments: tuple = ()
+    stations: tuple = ()
     pump_rate_hz: float = 0.0
     coherence: float = 0.72  # Broadband SPDC coherence before narrowband IF
     mode_quality: float = 1.0  # Gaussian transverse mode overlap quality
@@ -191,7 +192,9 @@ class QuantumOpticsEngine:
         deterministic_counts: bool = False,
         path_trace: dict | None = None,
         blocked_incidence: tuple[str, Direction] | None = None,
-        *, full_precision: bool = False,
+        *,
+        full_precision: bool = False,
+        preserve_paths: bool = False,
     ) -> SimulationResult:
         rng = np.random.default_rng(seed)
         int_time = float(integration_time_s if integration_time_s is not None else bench.integration_time_s)
@@ -312,6 +315,8 @@ class QuantumOpticsEngine:
         air_step_um = bench.grid_pitch_mm * _N_AIR_810 * 1000
         for packet in initial_packets:
             packet.geom_opl_um = air_step_um
+            if preserve_paths:
+                packet.stations = ((src.id, packet.direction),)
         # Trace initial segments leaving PPKTP
         beam_map: dict[tuple[float, float, float, float, str], dict] = {}
         self._record_beam(
@@ -354,6 +359,8 @@ class QuantumOpticsEngine:
         terminals = {}
         analyzer_ports = {}
         processed = 0
+        discarded_weak_path = False
+
         def terminate(reason, pkt, port=None):
             key = (reason, pkt.arm, pkt.x, pkt.y, pkt.direction, port)
             terminals.setdefault(key, []).append(pkt)
@@ -370,9 +377,10 @@ class QuantumOpticsEngine:
                     terminate("escaped_edge", pkt)
                     continue
                 norm_sq = float(np.real(np.trace(pkt.transfer.conj().T @ pkt.transfer))) * 0.5
-                if norm_sq == 0:
+                if norm_sq == 0 and not np.any(pkt.transfer):
                     continue
                 if norm_sq < self.intensity_cutoff or processed >= self.max_rays:
+                    discarded_weak_path |= norm_sq < self.intensity_cutoff
                     terminate("truncated", pkt)
                     continue
                 processed += 1
@@ -399,6 +407,9 @@ class QuantumOpticsEngine:
                 sub_buckets: dict[tuple, _WavePacket] = {}
                 for p in group:
                     skey = (p.has_dm, p.has_if, p.has_lens, p.coherence, p.mode_quality, p.waist_error, p.environment, p.analyzer, p.recombiner_input, p.coherence_length_um, p.splitter_count, p.mirrors_visited, round(p.geom_opl_um + p.group_material_um, 6))
+                    if preserve_paths:
+                        # A delay audit needs each history before destructive interference.
+                        skey = (len(sub_buckets),)
                     if skey not in sub_buckets:
                         sub_buckets[skey] = copy.copy(p)
                         sub_buckets[skey].transfer = p.transfer.copy()
@@ -433,6 +444,8 @@ class QuantumOpticsEngine:
                     for branch, op in enumerate(out_packets):
                         op.geom_opl_um += air_step_um
                         if comp:
+                            if preserve_paths:
+                                op.stations += ((comp.id, op.direction),)
                             phase_mm, group_mm = material_paths_mm(comp, comp.type == ComponentType.BD and branch == 1)
                             op.material_opl_um += 1000 * phase_mm
                             op.group_material_um += 1000 * group_mm
@@ -478,9 +491,41 @@ class QuantumOpticsEngine:
         for pkt in frontier:
             outside = not (0 <= pkt.x < bench.width and 0 <= pkt.y < bench.height)
             terminate("escaped_edge" if outside else "truncated", pkt)
+        truncated = any(key[0] == "truncated" for key in terminals)
+        if spdc_mode == "entangled" and any(not acc.packets for acc in detectors.values()):
+            if discarded_weak_path and processed < self.max_rays:
+                # Resolve weak ports before assigning zero detector effects.
+                exact = QuantumOpticsEngine(self.max_hops, 0.0, self.max_rays)
+                return exact.simulate(
+                    bench,
+                    seed=seed,
+                    integration_time_s=integration_time_s,
+                    deterministic_counts=deterministic_counts,
+                    path_trace=path_trace,
+                    blocked_incidence=blocked_incidence,
+                    full_precision=full_precision,
+                    preserve_paths=preserve_paths,
+                )
+            from liangguang.core.optical_graph import bench_to_optical_graph
+
+            inferred = {}
+            for edge in bench_to_optical_graph(bench).edges:
+                inferred.setdefault(edge.dst_node, set()).add(edge.arm)
+            declared = bench.graph_metadata.get("detector_arms", {})
+            for key, acc in detectors.items():
+                if acc.arm == "auto":
+                    arms = inferred.get(key, set())
+                    acc.arm = declared.get(key, next(iter(arms)) if len(arms) == 1 else "auto")
+            if truncated:
+                missing = ", ".join(key for key, acc in detectors.items() if not acc.packets)
+                warnings.append(f"追迹截断，以下探测端的符合项未知：{missing}")
         if path_trace is not None:
-            path_trace.update(arrivals={k: a.packets for k, a in detectors.items() if a.packets},
-                              truncated=any(key[0] == "truncated" for key in terminals))
+            path_trace.update(
+                arrivals={k: a.packets for k, a in detectors.items() if a.packets},
+                truncated=truncated,
+                rho_arms=rho_arms,
+                rho_pair=rho_in_two if spdc_mode == "entangled" else None,
+            )
 
         # Evaluate each APD readout
         apd_readouts: list[APDReadout] = []
@@ -506,6 +551,8 @@ class QuantumOpticsEngine:
             active_arms = {p.arm for p in acc.packets}
             if active_arms:
                 acc.arm = next(iter(active_arms)) if len(active_arms) == 1 else "both"
+            elif not truncated and acc.arm in rho_arms:
+                detector_effects[comp.id, acc.arm] = np.zeros((2, 2), complex)
             weighted_local_visibility = 0.0
             for arm in sorted(active_arms):
                 packets = [p for p in acc.packets if p.arm == arm]
@@ -618,9 +665,9 @@ class QuantumOpticsEngine:
                         CoincidenceEntry(
                             apd_a=ra.detector_id,
                             apd_b=rb.detector_id,
-                            exact_prob=round(c_prob, 8),
-                            true_rate_hz=round(true_c_rate, 3),
-                            accidental_rate_hz=round(acc_rate, 3),
+                            exact_prob=c_prob if full_precision else round(c_prob, 8),
+                            true_rate_hz=true_c_rate if full_precision else round(true_c_rate, 3),
+                            accidental_rate_hz=acc_rate,
                             counts=c_counts,
                         )
                     )
@@ -829,10 +876,9 @@ class QuantumOpticsEngine:
             return [nxt]
 
         if ctype == ComponentType.HWP:
-            angle = (
-                float(_get_param(comp, "angle_deg", 0.0))
-                + float(_get_param(comp, "zero_offset_deg", 0.0))
-                + float(comp.hidden_params.get("zero_offset_deg", 0.0))
+            angle = float(_get_param(comp, "angle_deg", 0.0))
+            offset = float(_get_param(comp, "zero_offset_deg", 0.0)) + float(
+                comp.hidden_params.get("zero_offset_deg", 0.0)
             )
             tilt_deg = float(_get_param(comp, "tilt_deg", 0.0)) + float(comp.hidden_params.get("tilt_deg", 0.0))
             ret_err = (
@@ -841,7 +887,7 @@ class QuantumOpticsEngine:
                 + 0.015 * (tilt_deg**2)
             )
             trans = float(_get_param(comp, "transmission", 0.992))
-            j = math.sqrt(max(0.0, min(1.0, trans))) * hwp_matrix(angle, ret_err)
+            j = math.sqrt(max(0.0, min(1.0, trans))) * hwp_matrix(angle, ret_err, zero_offset_deg=offset)
             dx, dy = pkt.direction.delta()
             nxt = copy.copy(pkt)
             nxt.transfer = j @ pkt.transfer

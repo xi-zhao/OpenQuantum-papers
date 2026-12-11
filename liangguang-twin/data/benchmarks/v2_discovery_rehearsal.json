@@ -14868,7 +14868,7 @@
               "same_topology": false
             },
             "tetrahedron": {
-              "ideal_distance": 0.5128870088688731,
+              "ideal_distance": 0.512887008868873,
               "response_distance": 2444.028525163297,
               "same_topology": false
             }
@@ -15309,7 +15309,7 @@
             "same_topology": false
           },
           "tetrahedron": {
-            "ideal_distance": 0.5128870088688731,
+            "ideal_distance": 0.512887008868873,
             "response_distance": 2444.028525163297,
             "same_topology": false
           }

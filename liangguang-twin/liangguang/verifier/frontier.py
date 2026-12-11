@@ -554,6 +554,9 @@ def evaluate_frontier(task, bench, engine):
         and m["opl_matched"]
         and not any(c["severity"] == "error" for c in layout["conflicts"])
     )
+    if not drawings["export_ok"]:
+        m.update(dual_svg_valid=0.0, build_ready=0.0)
+        return m
     roots = [ET.fromstring(drawings[key]) for key in ("schematic_svg", "physical_mm_svg")]
     valid = all(r.tag.endswith("}svg") and len(r) > 0 for r in roots) and roots[1].get("width", "").endswith(
         "mm"

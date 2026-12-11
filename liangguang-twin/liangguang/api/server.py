@@ -438,17 +438,37 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         }
 
     @app.post("/api/optical-graph/compile")
-    def compile_graph(graph: OpticalGraph) -> dict[str, Any]:
+    def compile_graph(graph: OpticalGraph, board_size_mm: list[float] | None = Query(None)) -> dict[str, Any]:
         forbid_blind_access()
         try:
-            return compiled_payload(graph)
+            return compiled_payload(graph, board_size_mm=board_size_mm)
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/sessions/{session_id}/dual-blueprint")
-    def get_dual_blueprint(session_id: str, theme: str = Query("print", pattern="^(print|dark)$")) -> dict[str, Any]:
+    def get_dual_blueprint(
+        session_id: str,
+        theme: str = Query("print", pattern="^(print|dark)$"),
+        board_size_mm: list[float] | None = Query(None),
+    ) -> dict[str, Any]:
         env = get_env(session_id)
-        return dual_blueprint(env.observe().bench, env.last_sim if env._is_sandbox() else None, theme)
+        data = dual_blueprint(
+            env.observe().bench,
+            env.last_sim if env._is_sandbox() else None,
+            theme,
+            board_size_mm=board_size_mm,
+        )
+        if not data["export_ok"]:
+            # Older Studio clients always open both panes. Show the same
+            # annotated, non-scale logic preview in the second pane.
+            from xml.etree import ElementTree as ET
+
+            preview = ET.fromstring(data["schematic_svg"])
+            for dimension in ("width", "height"):
+                preview.set(dimension, f"{float(preview.get(dimension)) * 25.4 / 96:g}mm")
+            preview.set("data-kind", "schematic-preview")
+            data["physical_mm_svg"] = ET.tostring(preview, encoding="unicode")
+        return data
 
     @app.get("/api/catalog")
     def get_catalog() -> list[dict[str, Any]]:

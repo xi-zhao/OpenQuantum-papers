@@ -10,7 +10,7 @@ offline_assumed_inventory_synthetic_drift_rehearsal
 
 按 Huang 等的混态参数 p = 0.15、0.75 重算理想正交相位读出的全事件 CFI，分别为 0.49、0.25，纯态极限为 1。[Huang 等，式 2 和式 14](https://arxiv.org/html/2607.23978v1)
 
-JSON SHA-256 `6e9735c6ba57d2db1471590f336e59b42ca1ae59fcc269fc3cfab07233be8d82`
+JSON SHA-256 `06243e8fb5970c5e4b4f6185c378ceff14bbe2b83b29bf56ffffab5584290091`
 
 ## track1_drift_4port_polarimetry · seed 42
 
