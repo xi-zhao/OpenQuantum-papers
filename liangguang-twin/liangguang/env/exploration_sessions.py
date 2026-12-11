@@ -17,6 +17,7 @@ from liangguang.env.exploration import (
     ScientificExplorationEnv,
     demo_action,
 )
+from liangguang.env.exploration_guidance import brief
 from liangguang.paths import frozen_dirs
 
 
@@ -33,15 +34,33 @@ class Session:
     lab: ScientificExplorationEnv
     updated: float
     public: dict
+    compact_observation: dict
+    compact_default: bool = False
     busy: bool = False
     lock: Lock = field(default_factory=Lock)
 
     def advance(self, action):
         result = self.lab.step(action)
         with self.lock:
+            self.compact_observation = result["compact_observation"]
             self.public.update(observation=result["observation"], done=self.lab.done)
             self.public["history"].append(result["record"])
         return result
+
+    def view(self, sid, compact):
+        with self.lock:
+            if compact is None:
+                compact = self.compact_default
+            if compact:
+                return deepcopy(
+                    dict(
+                        session_id=sid,
+                        done=self.public["done"],
+                        observation=self.compact_observation,
+                        history=[brief(r) for r in self.public["history"][-5:]],
+                    )
+                )
+            return deepcopy(dict(session_id=sid, **self.public))
 
 
 class ExplorationSessions:
@@ -62,10 +81,11 @@ class ExplorationSessions:
         seed=42,
         max_steps=DEFAULT_STEPS,
         photon_budget=DEFAULT_BUDGET,
+        compact=False,
     ):
         lab = ScientificExplorationEnv(arena_id, seed, max_steps, photon_budget)
         sid = uuid4().hex
-        session = Session(lab, self.clock(), lab.state())
+        session = Session(lab, self.clock(), lab.state(), lab.observe(True), compact)
         with self._lock:
             self._expire()
             if len(self._items) >= self.limit:
@@ -74,7 +94,7 @@ class ExplorationSessions:
                     raise Busy("All exploration sessions are active")
                 del self._items[oldest]
             self._items[sid] = session
-        return dict(session_id=sid, **deepcopy(session.public))
+        return session.view(sid, compact)
 
     def _lookup(self, sid):
         self._expire()
@@ -98,11 +118,10 @@ class ExplorationSessions:
             with self._lock:
                 s.updated, s.busy = self.clock(), False
 
-    def get(self, sid):
+    def get(self, sid, compact=None):
         with self._lock:
             s = self._lookup(sid)
-        with s.lock:
-            return deepcopy(dict(session_id=sid, **s.public))
+        return s.view(sid, compact)
 
     def delete(self, sid):
         with self._lock:
@@ -111,9 +130,18 @@ class ExplorationSessions:
             del self._items[sid]
         return dict(deleted=True)
 
-    def step(self, sid, action):
+    def step(self, sid, action, compact=False):
         with self._writer(sid) as s:
-            return deepcopy(s.advance(action))
+            result = s.advance(action)
+            if compact:
+                result["observation"] = result.pop("compact_observation")
+                row = result["record"]
+                result["record"] = brief(row)
+                if row["verdict_card"]:
+                    result["verdict_card"] = {
+                        k: v for k, v in row["verdict_card"].items() if k != "manifest"
+                    }
+            return deepcopy(result)
 
     def demo(self, sid):
         with self._writer(sid) as s:

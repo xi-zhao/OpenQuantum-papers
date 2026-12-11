@@ -337,16 +337,16 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         return list_arenas()
 
     @app.post("/api/exploration/sessions")
-    def exploration_start(config: ExplorationConfig):
-        return explore(exploration.create, **config.model_dump())
+    def exploration_start(config: ExplorationConfig, compact: bool = False):
+        return explore(exploration.create, compact=compact, **config.model_dump())
 
     @app.get("/api/exploration/sessions/{sid}")
-    def exploration_get(sid: str):
-        return explore(exploration.get, sid)
+    def exploration_get(sid: str, compact: bool | None = None):
+        return explore(exploration.get, sid, compact)
 
     @app.post("/api/exploration/sessions/{sid}/step")
-    def exploration_step(sid: str, action: dict):
-        return explore(exploration.step, sid, action)
+    def exploration_step(sid: str, action: dict, compact: bool = False):
+        return explore(exploration.step, sid, action, compact)
 
     @app.post("/api/exploration/sessions/{sid}/run-demo")
     def exploration_demo(sid: str):

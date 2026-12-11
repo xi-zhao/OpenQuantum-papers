@@ -105,7 +105,7 @@ def open_inputs(graph):
     return sorted({e.src_node for e in graph.edges} - destinations - sources)
 
 
-def trace_connections(nodes, positions, open_entrances=(), direction_order=None):
+def trace_connections(nodes, positions, open_entrances=(), direction_order=None, free_ends=None):
     """Trace nearest intersections independently of input polarization or intensity."""
     grid = {positions[n.node_id]: n for n in nodes}
     if not grid:
@@ -127,6 +127,7 @@ def trace_connections(nodes, positions, open_entrances=(), direction_order=None)
         for port, direction, (dx, dy) in output_rays(n, d, reverse):
             x, y = positions[n.node_id]
             x, y = x + dx, y + dy
+            first_step = (x, y, direction.value)
             sx, sy = direction.delta()
             next_arm = port if n.type == T.PPKTP else arm
             while xmin <= x <= xmax and ymin <= y <= ymax:
@@ -148,6 +149,9 @@ def trace_connections(nodes, positions, open_entrances=(), direction_order=None)
                     queue.append((dest, direction, next_arm))
                     break
                 x, y = x + sx, y + sy
+            else:
+                if free_ends is not None:
+                    free_ends.setdefault((first_step, n.node_id, port), None)
     return list(links.values())
 
 
@@ -344,7 +348,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
     )
 
 
-def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
+def bench_to_optical_graph(bench: BenchState, *, free_ends=None) -> OpticalGraph:
     """Import visible component settings and trace their actual spatial connectivity."""
     stock = next(
         (s for s in STOCK if all(a <= int(b) for a, b in zip((bench.width, bench.height), s.split("x")))),
@@ -400,6 +404,7 @@ def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
         {n.node_id: (n.stage_hint, n.rail) for n in nodes},
         meta.get("open_inputs", ()),
         TopologicalSorter() if graph.family == "reciprocal_loop" else None,
+        free_ends=free_ends,
     )
     if "family" not in meta and graph.family == "mzi":
         # Cascaded power taps form a tree. Only a cube with two illuminated

@@ -25,11 +25,11 @@ from liangguang.env.exploration_physics import (
     acquire,
     contrast,
     controls,
-    modified,
     nominal,
     snapshot,
 )
 from liangguang.env import exploration_sandbox as sandbox
+from liangguang.env import exploration_guidance as guide
 from liangguang.phase2.adjudicate import CONFIRMED, INSTRUMENT, NULL, VIOLATION
 from liangguang.phase2.seal import commitment
 from liangguang.physics.continuous_ray import ContinuousBench
@@ -43,7 +43,10 @@ ARENAS = {
         "相关漂移单次相位传感",
         ["lossless_readout", "neutral_attenuation", "complete_collection"],
     ),
-    SANDBOX: ("开放多物理光学台", ["balanced_mzi", "direct_collection", "hom", "oam", "continuous"]),
+    SANDBOX: (
+        "开放多物理光学台",
+        ["balanced_mzi", "direct_collection", "hom", "oam", "continuous"],
+    ),
 }
 ACTIONS = {
     "propose_bench": "bench: BenchState | continuous_bench | template | operation + params (append_optic/branch_splitter: socket [x,y,E|S|W|N], kind; rewire_port: cid,orientation; share_physical_element: first,second; tune_knobs: cid,angle)",
@@ -212,6 +215,9 @@ class ScientificExplorationEnv:
             }
         )
         self._bench = self.generator.start()
+        if self.arena_id == PHASE:
+            self._bench.graph_metadata["read_all_ports"] = True
+        self._guide_cache = None
         self._auditor = NoveltyAuditor()
         self._book = dict(
             leaderboard=[],
@@ -221,6 +227,7 @@ class ScientificExplorationEnv:
             baseline_comparisons=[],
         )
         self._metric = {}
+        self._piloted = set()
         self._history = []
         self.remaining = self.photon_budget
         self.terminated = False
@@ -269,21 +276,43 @@ class ScientificExplorationEnv:
             available.pop("record_hypothesis")
         return available
 
-    def observe(self) -> ExplorationObservation:
-        return deepcopy(
-            dict(
-                arena_id=self.arena_id,
-                data_origin=ORIGIN,
-                step_index=len(self._history),
-                budget_remaining=self._budget(),
+    def _summary(self):
+        if self._guide_cache is None or self._guide_cache[0] is not self._bench:
+            summary = guide.describe(self, ARENAS[self.arena_id][1])
+            self._guide_cache = self._bench, summary
+        return self._guide_cache[1]
+
+    def observe(self, compact=False):
+        """Read the public state; compact available_actions map names to executable params."""
+        summary = self._summary()
+        obs = dict(
+            arena_id=self.arena_id,
+            data_origin=ORIGIN,
+            step_index=len(self._history),
+            budget_remaining=self._budget(),
+            current_bench_summary=summary,
+        )
+        if compact:
+            obs.update(
+                lab_notebook=[guide.brief(r) for r in self._history[-5:]],
+                metrics=self._metric,
+                available_actions=guide.examples(self, summary),
+                atomic_operations={
+                    "append_optic": ["socket", "kind"],
+                    "branch_splitter": ["socket", "kind"],
+                    "tune_knobs": ["cid", "param", "value"],
+                    "rewire_port": ["cid", "orientation"],
+                    "share_physical_element": ["first", "second"],
+                },
+            )
+        else:
+            obs.update(
                 inventory_summary=self.inventory.model_dump(mode="json")["items"],
-                current_bench_summary=dict(
-                    candidate_id=self.candidate_id, bench=snapshot(self._bench)
-                ),
+                current_bench_summary=dict(summary, bench=snapshot(self._bench)),
                 lab_notebook=self._book,
                 available_actions=self._available(),
             )
-        )
+        return deepcopy(obs)
 
     def state(self):
         return dict(
@@ -292,7 +321,9 @@ class ScientificExplorationEnv:
 
     def _validate(self, b):
         if not 1 <= b.width <= 64 or not 1 <= b.height <= 64 or len(b.components) > 64:
-            raise ValueError("Bench exceeds 64 cells per axis or 64 components")
+            raise guide.ActionError(
+                "LAYOUT_CONFLICT", "Bench exceeds 64 cells per axis or 64 components"
+            )
         if (
             len({(c.x, c.y) for c in b.components}) != len(b.components)
             or any(
@@ -304,8 +335,9 @@ class ScientificExplorationEnv:
             )
             or sum(c.type == T.PPKTP for c in b.components) != 1
         ):
-            raise ValueError(
-                "Require a single source and unique in-bounds positions with public settings"
+            raise guide.ActionError(
+                "LAYOUT_CONFLICT",
+                "Require a single source and unique in-bounds positions with public settings",
             )
         # Fixed reference planes, acquisition electronics and environment belong to the arena.
         for key in (
@@ -334,8 +366,9 @@ class ScientificExplorationEnv:
         else:
             graph = validate_optical_graph(bench_to_optical_graph(b))
             if not graph.valid:
-                raise ValueError(
-                    "Optical layout: " + "; ".join(c.message for c in graph.conflicts)
+                raise guide.ActionError(
+                    "LAYOUT_CONFLICT",
+                    "Optical layout: " + "; ".join(c.message for c in graph.conflicts),
                 )
         if len(b.graph_metadata.get("exposure_schedule", [])) > 4:
             raise ValueError("At most four fixed waveplate settings")
@@ -354,16 +387,25 @@ class ScientificExplorationEnv:
         for v in settings(b):
             audit = audit_bench_against_inventory(v, self.inventory)
             if not audit["passed"]:
-                raise ValueError("Inventory: " + "; ".join(audit["violations"]))
+                code = (
+                    "INVENTORY_EXCEEDED"
+                    if any("quantity exceeded" in v for v in audit["violations"])
+                    else "INVALID_PARAM"
+                )
+                raise guide.ActionError(
+                    code, "Inventory: " + "; ".join(audit["violations"])
+                )
         if sum(c.type == T.APD for c in b.components) > (
             3 if self.arena_id == PHASE else 4
         ):
-            raise ValueError("Detector budget exceeded")
+            raise guide.ActionError("INVENTORY_EXCEEDED", "Detector budget exceeded")
         return b
 
     def _book_cost(self, cost):
         if cost > self.remaining:
-            raise ValueError(f"Need {cost} photon trials; {self.remaining} remain")
+            raise guide.ActionError(
+                "BUDGET_EXCEEDED", f"Need {cost} photon trials; {self.remaining} remain"
+            )
 
     def _draw(self):
         return int(self._pilot.integers(2**63))
@@ -375,35 +417,91 @@ class ScientificExplorationEnv:
             self.arena_id, bench, n, rebuild, shot, intervention=intervention, band=band
         )
 
-    def _propose(self, p):
+    def _proposed_bench(self, p):
         if len(p.keys() & {"bench", "continuous_bench", "template", "operation"}) != 1:
-            raise ValueError(
-                "Select one bench, template, continuous_bench or operation"
+            raise guide.ActionError(
+                "MISSING_PARAM" if not p else "INVALID_PARAM",
+                "Select one bench, template, continuous_bench or operation",
             )
         if "operation" in p:
             check_fields(p, ["operation", "params"])
             b = self._bench.model_copy(deep=True)
             op = p["operation"]
-            args = dict(p.get("params", {}))
-            if op not in (
-                "append_optic",
-                "branch_splitter",
-                "rewire_port",
-                "share_physical_element",
-                "tune_knobs",
-            ):
+            args = p.get("params", {})
+            fields = {
+                "append_optic": ("socket", "kind"),
+                "branch_splitter": ("socket", "kind"),
+                "rewire_port": ("cid", "orientation"),
+                "share_physical_element": ("first", "second"),
+                "tune_knobs": ("cid",),
+            }
+            if op not in fields:
                 raise ValueError("Unknown atomic operation")
+            guide.require(args, *fields[op])
+            args = args.copy()
+            for key in ("cid", "first", "second"):
+                if key in args and b.get_component(args[key]) is None:
+                    raise ValueError(f"Unknown component ID for {key}")
             if op in ("append_optic", "branch_splitter"):
-                x, y, d = args["socket"]
+                socket = args["socket"]
+                if (
+                    not isinstance(socket, (list, tuple))
+                    or len(socket) != 3
+                    or any(type(v) is not int for v in socket[:2])
+                ):
+                    raise ValueError("socket must be [integer x, integer y, direction]")
+                x, y, d = socket
+                if not (0 <= x < b.width and 0 <= y < b.height) or any(
+                    (c.x, c.y) == (x, y) for c in b.components
+                ):
+                    raise guide.ActionError(
+                        "LAYOUT_CONFLICT", "Socket is occupied or outside the bench"
+                    )
                 args.update(socket=(x, y, Direction(d)), kind=T(args["kind"]))
-            getattr(self.generator, op)(b, **args)
+            if op == "tune_knobs":
+                key = "angle" if "angle" in args else "value"
+                guide.require(args, key)
+                check_fields(args, ["cid", key, "param"])
+                param = args.get("param", "angle_deg")
+                knob = next(
+                    (
+                        k
+                        for k in self._summary()["tunable_components"]
+                        if k["component_id"] == args["cid"] and k["param"] == param
+                    ),
+                    None,
+                )
+                val = numeric(args[key], param)
+                if knob is None or not knob["bounds"][0] <= val <= knob["bounds"][1]:
+                    raise ValueError(
+                        "Choose a listed tunable component, parameter and in-range value"
+                    )
+                node = b.get_component(args["cid"])
+                pid = node.params.get("physical_id", node.id)
+                for c in b.components:
+                    if c.params.get("physical_id", c.id) == pid:
+                        c.params[param] = val
+            else:
+                getattr(self.generator, op)(b, **args)
         elif "template" in p:
             check_fields(p, ["template"])
             name = p["template"]
             if self.arena_id == SANDBOX and name in ("hom", "oam", "continuous"):
                 b = sandbox.reference(name)
             else:
-                b = controls(self.arena_id)[name]
+                pool = controls(self.arena_id)
+                if self.arena_id == PHASE and name == "complete_collection":
+                    current = (
+                        self._bench
+                        if any(c.type == T.APD for c in self._bench.components)
+                        else pool["lossless_readout"]
+                    )
+                    b = current.model_copy(deep=True)
+                    b.graph_metadata["read_all_ports"] = True
+                elif name in pool:
+                    b = pool[name]
+                else:
+                    raise ValueError("Choose a template listed in valid_templates")
         elif "continuous_bench" in p:
             check_fields(p, ["continuous_bench"])
             b = sandbox.grid_carrier(
@@ -431,6 +529,10 @@ class ScientificExplorationEnv:
             nominal(b.model_dump_json())
         elif any(c.type == T.APD for c in b.components):
             sandbox.distribution(b)
+        return b
+
+    def _propose(self, p):
+        b = self._proposed_bench(p)
         self._bench = b
         self._metric = {}
         return {}, f"已装入 {len(b.components)} 个器件并核对实物库存。"
@@ -461,11 +563,14 @@ class ScientificExplorationEnv:
         row = self._sample(self._bench, n, self._draw(), self._draw(), band=band)
         self.remaining -= n
         self._remember(row)
+        self._piloted.add(self.candidate_id)
         return row, f"使用 {n} 次入射试次取得绝对计数，全部曝光进入记录。"
 
     def _measurement_args(self, p, default):
         if not any(c.type == T.APD for c in self._bench.components):
-            raise ValueError("Add an illuminated APD before acquisition")
+            raise guide.ActionError(
+                "NO_DETECTOR", "Add an illuminated APD before acquisition"
+            )
         band = p.get("correlation_band", "middle")
         if band not in BANDS:
             raise ValueError("correlation_band must be low, middle or high")
@@ -493,6 +598,24 @@ class ScientificExplorationEnv:
                 self._metric["best_baseline_mse"] - entry["mse"]
             )
 
+    def _intervention_spec(self, p):
+        spec = intervention_params(p)
+        name = spec["intervention_type"]
+        targets = self._summary()["intervenable_components"]
+        if name in targets and spec["component_id"] not in targets[name]:
+            raise ValueError(
+                "Choose a component listed for this intervention on a measured arm"
+            )
+        if name == "read_discarded_port":
+            if self.arena_id != PHASE or self._bench.graph_metadata.get(
+                "read_all_ports"
+            ):
+                raise ValueError("Choose a phase instrument with a discarded port")
+            from liangguang.discovery.tracks import read_ports
+
+            read_ports(self._bench, False)
+        return spec
+
     def _intervene(self, p):
         check_fields(
             p,
@@ -504,7 +627,7 @@ class ScientificExplorationEnv:
                 "correlation_band",
             ],
         )
-        spec = intervention_params(p)
+        spec = self._intervention_spec(p)
         n, band = self._measurement_args(p, 600)
         self._book_cost(2 * n)
         batch = self._draw()
@@ -571,9 +694,7 @@ class ScientificExplorationEnv:
                 "value",
             ),
         )
-        spec = intervention_params(p)
-        if sandbox.family(self._bench) == "single_photon":
-            modified(self._bench, spec)
+        self._intervention_spec(p)
         sign = p.get("expected_sign")
         value = numeric(p.get("predicted_signed_delta"), "prediction")
         lo, hi = p["predicted_interval"]
@@ -626,9 +747,17 @@ class ScientificExplorationEnv:
                 ),
             )
         )
+        balance = self.remaining
+        pilot_state = self._pilot.bit_generator.state
         try:
+            if isinstance(action, dict) and not (
+                "action_type" in action or "action" in action
+            ):
+                raise guide.ActionError("MISSING_PARAM", "Supply an action_type")
             if not isinstance(name, str) or name not in handlers:
-                raise ValueError("Unknown action. Choose " + ", ".join(ACTIONS))
+                raise guide.ActionError(
+                    "UNKNOWN_ACTION", "Unknown action. Choose " + ", ".join(ACTIONS)
+                )
             check_fields(action, ["action_type", "action", "params"])
             payload = action.get("params", {})
             if isinstance(payload, dict) and isinstance(
@@ -643,7 +772,29 @@ class ScientificExplorationEnv:
             if len(json.dumps(action, allow_nan=False)) > 64000:
                 raise ValueError("Action exceeds 64 kB")
             p = action.get("params", {})
+            guide.require(p)
+            if name in ("run_intervention", "record_hypothesis"):
+                guide.require(p, "intervention_type")
+                if p["intervention_type"] in INTERVENTIONS[1:3] + (
+                    "misalign_coupler_um",
+                ):
+                    guide.require(p, "component_id")
+                if p["intervention_type"] in (
+                    "shift_path_delay_mm",
+                    "misalign_coupler_um",
+                ):
+                    guide.require(p, "value")
+            if name == "record_hypothesis":
+                guide.require(
+                    p,
+                    "statement",
+                    "mechanism_tag",
+                    "expected_sign",
+                    "predicted_signed_delta",
+                    "predicted_interval",
+                )
             result, summary = handlers[name](p)
+            result = {"ok": True, **result}
         except (
             ValueError,
             KeyError,
@@ -653,9 +804,43 @@ class ScientificExplorationEnv:
             StopIteration,
             OverflowError,
         ) as exc:
-            message = str(exc) or "Incomplete physical apparatus"
+            self.remaining = balance
+            self._pilot.bit_generator.state = pilot_state
+            message = (
+                f"Unknown component, parameter or port {exc}"
+                if isinstance(exc, KeyError)
+                else str(exc) or "Incomplete physical apparatus"
+            )
+            code = getattr(
+                exc,
+                "code",
+                "PROTOCOL_VIOLATION"
+                if name == "seal_and_submit_claim"
+                else "INVALID_PARAM",
+            )
+            layout = self._summary()
+            example = guide.repair(self, layout, name, action)
+            hint = f"Use the supplied {example['action_type']} example with its listed params."
+            if (
+                name == "seal_and_submit_claim"
+                or len(self._history) + 1 == self.max_steps
+            ):
+                hint = "Start a fresh session in this arena and use the supplied opening action."
+                example = dict(
+                    action_type="propose_bench",
+                    params=dict(template=layout["valid_templates"][0]),
+                )
             # Failed requests are never echoed into replay snapshots.
-            result = dict(error=message[:400], available_actions=self._available())
+            result = dict(
+                ok=False,
+                error=message[:400],
+                error_code=code,
+                recovery_hint=hint,
+                valid_example=example,
+                open_sockets=layout["open_sockets"],
+                inventory_remaining=layout["inventory_remaining"],
+                available_actions=self._available(),
+            )
             summary = f"动作未通过预检。{message[:180]}"
             if name == "seal_and_submit_claim":
                 result.update(
@@ -704,6 +889,20 @@ class ScientificExplorationEnv:
         self._history.append(record)
         return dict(
             observation=self.observe(),
+            compact_observation=self.observe(compact=True),
+            **{
+                k: deepcopy(result[k])
+                for k in (
+                    "ok",
+                    "error",
+                    "error_code",
+                    "recovery_hint",
+                    "valid_example",
+                    "open_sockets",
+                    "inventory_remaining",
+                )
+                if k in result
+            },
             record=deepcopy(record),
             reward=reward,
             terminated=self.terminated,
@@ -787,9 +986,12 @@ def demo_action(obs, *, choose=None):
     if n < len(sequence):
         name, p = sequence[n]
     elif n == len(sequence):
-        delta = (
-            book["interventions"][-1]["signed_delta"] if book["interventions"] else 0.0
+        interventions = (
+            book["interventions"]
+            if isinstance(book, dict)
+            else [r for r in book if "signed_delta" in r]
         )
+        delta = interventions[-1]["signed_delta"] if interventions else 0.0
         delta = delta or 0.001
         radius = max(0.001, abs(delta) * 0.5)
         name = "record_hypothesis"
@@ -830,6 +1032,15 @@ def frozen_trace_bytes():
         data_origin=ORIGIN,
         traces=[run_reference_exploration_demo(k, 42) for k in ARENAS],
     )
+    for trace in payload["traces"]:
+        summary = trace["observation"]["current_bench_summary"]
+        trace["observation"]["current_bench_summary"] = {
+            k: summary[k] for k in ("candidate_id", "bench")
+        }
+        for record in trace["history"]:
+            record["result"].pop("ok", None)
+            if record["intervention_diff"]:
+                record["intervention_diff"].pop("ok", None)
     return (
         json.dumps(
             payload,
@@ -843,9 +1054,38 @@ def frozen_trace_bytes():
 
 
 class GymnasiumExplorationEnv(gym.Env):
-    """Discrete action templates with a compact budget observation; full JSON in info."""
+    """Masked optical design macros. action_names maps policy indices to operations."""
 
     metadata = {"render_modes": []}
+    optics = ("HWP", "QWP", "PBS", "BD", "BS", "APD", "MIRROR", "FC")
+    angles = (-22.5, -15, 15, 22.5)
+    templates = tuple(dict.fromkeys(t for _, names in ARENAS.values() for t in names))
+    state_features = (
+        "polar",
+        "phase",
+        "sandbox",
+        "steps_remaining",
+        "trials_remaining",
+        "components",
+        "detectors",
+        "has_detector",
+        "measured",
+        "intervened",
+        "hypothesized",
+        "candidate_mse",
+        "baseline_mse",
+        "improvement",
+        "delta_sign",
+        "delta_magnitude",
+        "novelty_level",
+        "remaining_BD",
+        "remaining_HWP",
+        "remaining_QWP",
+        "remaining_PBS",
+        "remaining_BS",
+        "remaining_APD",
+        "has_comparison",
+    )
 
     def __init__(
         self, arena_id=POLAR, max_steps=DEFAULT_STEPS, photon_budget=DEFAULT_BUDGET
@@ -853,20 +1093,141 @@ class GymnasiumExplorationEnv(gym.Env):
         self.lab = ScientificExplorationEnv(
             arena_id, max_steps=max_steps, photon_budget=photon_budget
         )
-        self.action_space = gym.spaces.Discrete(len(ACTIONS))
-        self.observation_space = gym.spaces.MultiDiscrete(
-            [len(ARENAS), max_steps + 1, photon_budget + 1, 65]
+        self.action_names = (
+            *("append_" + t for t in self.optics),
+            *(f"angle_{x:+g}" for x in self.angles),
+            *("template_" + t for t in self.templates),
+            "prune_and_simplify",
+            "measure_pilot",
+            *INTERVENTIONS,
+            "check_novelty_and_baselines",
+            "record_hypothesis",
+            "seal_and_submit_claim",
         )
+        self.action_space = gym.spaces.Discrete(len(self.action_names))
+        self.observation_space = gym.spaces.Dict(
+            dict(
+                state_vec=gym.spaces.Box(-10.0, 10.0, shape=(24,), dtype=np.float32),
+                action_mask=gym.spaces.MultiBinary(len(self.action_names)),
+            )
+        )
+        self._choices = {}
+        self._layout_choices = None
 
-    def _compact(self, obs):
-        return np.array(
-            [
-                list(ARENAS).index(obs["arena_id"]),
-                obs["budget_remaining"]["steps"],
-                obs["budget_remaining"]["photon_trials"],
-                len(obs["current_bench_summary"]["bench"]["components"]),
-            ],
-            dtype=np.int64,
+    def _layout_macros(self, s):
+        if (
+            self._layout_choices is not None
+            and self._layout_choices[0] is self.lab._bench
+        ):
+            return self._layout_choices[1]
+        choices = {}
+        proposals = {"template_" + t: dict(template=t) for t in s["valid_templates"]}
+        if s["open_sockets"]:
+            socket = s["open_sockets"][0]["socket"]
+            for kind in self.optics:
+                proposals["append_" + kind] = guide.atomic(
+                    "append_optic", kind=kind, socket=socket
+                )
+        knobs = [
+            k
+            for k in s["tunable_components"]
+            if k["type"] in ("HWP", "QWP") and k["param"] == "angle_deg"
+        ]
+        if knobs:
+            k = knobs[0]
+            for delta in self.angles:
+                angle = k["current"] + delta
+                if k["bounds"][0] <= angle <= k["bounds"][1]:
+                    proposals[f"angle_{delta:+g}"] = guide.atomic(
+                        "tune_knobs", cid=k["component_id"], angle=angle
+                    )
+        # Layout geometry and lot assignment are validated by the same compiler as step().
+        for name, p in proposals.items():
+            try:
+                self.lab._proposed_bench(p)
+            except (ValueError, KeyError, IndexError, StopIteration):
+                continue
+            choices[name] = dict(action_type="propose_bench", params=p)
+        self._layout_choices = self.lab._bench, choices
+        return choices
+
+    def _macros(self, obs):
+        actions = obs["available_actions"]
+        if not actions:
+            return {}
+        s = obs["current_bench_summary"]
+        choices = {
+            k: dict(action_type=k, params=p)
+            for k, p in actions.items()
+            if k in self.action_names
+        }
+        choices.update(self._layout_macros(s))
+        if "run_intervention" in actions:
+            for name in INTERVENTIONS:
+                p = dict(actions["run_intervention"], intervention_type=name)
+                if name in s["intervenable_components"]:
+                    ids = s["intervenable_components"][name]
+                    if not ids:
+                        continue
+                    p["component_id"] = ids[0]
+                    if name != "block_arm":
+                        p["value"] = 0.04 if name == "shift_path_delay_mm" else 12.0
+                if name == "read_discarded_port" and (
+                    self.lab.arena_id != PHASE
+                    or self.lab._bench.graph_metadata.get("read_all_ports")
+                ):
+                    continue
+                choices[name] = dict(action_type="run_intervention", params=p)
+        return choices
+
+    def _encode(self, obs):
+        lab = self.lab
+        s = obs["current_bench_summary"]
+        cid = s["candidate_id"]
+        diff = guide.last_for(lab._book["interventions"], cid)
+        delta = diff.get("signed_delta", 0)
+        detectors = sum(c.type == T.APD for c in lab._bench.components)
+        m = obs["metrics"]
+        classification = lab._book["novelty"].get(cid, {}).get("classification")
+        novelty = {
+            None: 0,
+            "known_topology_retune": 1,
+            "new_realization_same_ideal_povm": 2,
+        }.get(classification, 3)
+        inventory = s["inventory_remaining"]
+        # Bounds of squared distance between Bloch vectors, phase estimate/truth,
+        # or the sandbox routing score, respectively.
+        mse_scale = {POLAR: 4.0, PHASE: 1.1**2, SANDBOX: 1.0}[lab.arena_id]
+        vec = [
+            *(a == lab.arena_id for a in ARENAS),
+            obs["budget_remaining"]["steps"] / lab.max_steps,
+            lab.remaining / lab.photon_budget,
+            len(lab._bench.components) / 64,
+            detectors / (3 if lab.arena_id == PHASE else 4),
+            bool(detectors),
+            cid in lab._piloted,
+            bool(diff),
+            bool(guide.last_for(lab._book["hypotheses"], cid)),
+            m.get("candidate_mse", 0) / mse_scale,
+            m.get("best_baseline_mse", 0) / mse_scale,
+            m.get("baseline_minus_candidate_mse", 0) / mse_scale,
+            np.sign(delta),
+            abs(delta),
+            novelty,
+            *(
+                inventory[t]["remaining"]
+                / max(1, inventory[t]["remaining"] + inventory[t]["used"])
+                for t in ("BD", "HWP", "QWP", "PBS", "BS", "APD")
+            ),
+            "best_baseline" in m,
+        ]
+        self._choices = self._macros(obs)
+        mask = np.array(
+            [name in self._choices for name in self.action_names], dtype=np.int8
+        )
+        return dict(
+            state_vec=np.clip(np.asarray(vec, dtype=np.float32), -10, 10),
+            action_mask=mask,
         )
 
     def reset(self, *, seed=None, options=None):
@@ -874,18 +1235,27 @@ class GymnasiumExplorationEnv(gym.Env):
         obs = self.lab.reset(
             seed if seed is not None else int(self.np_random.integers(2**63)), options
         )
-        return self._compact(obs), {"observation": obs}
+        compact = self.lab.observe(True)
+        encoded = self._encode(compact)
+        return encoded, dict(
+            observation=obs,
+            compact_observation=compact,
+            action_mask=encoded["action_mask"].copy(),
+        )
 
     def step(self, action):
         if not isinstance(action, dict):
             if not self.action_space.contains(action):
                 raise ValueError("Invalid discrete action")
-            name = list(ACTIONS)[int(action)]
-            obs = self.lab.observe()
-            action = demo_action(obs, choose=name)
+            name = self.action_names[int(action)]
+            action = self._choices.get(
+                name, dict(action_type=f"Unavailable macro {name}", params={})
+            )
         result = self.lab.step(action)
+        encoded = self._encode(result["compact_observation"])
+        result["action_mask"] = encoded["action_mask"].copy()
         return (
-            self._compact(result["observation"]),
+            encoded,
             result["reward"],
             result["terminated"],
             result["truncated"],

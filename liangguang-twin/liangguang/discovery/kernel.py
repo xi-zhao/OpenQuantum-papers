@@ -7,7 +7,7 @@ from typing import Callable
 import numpy as np
 
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType as T, Direction
-from liangguang.core.optical_graph import output_rays
+from liangguang.core.optical_graph import bench_to_optical_graph, output_rays
 from liangguang.discovery.inventory import InventorySpec, audit_bench_against_inventory
 from liangguang.discovery.novelty import (
     NoveltyAuditor,
@@ -75,6 +75,16 @@ class AtomicOpticalGenerator:
             width=32, height=32, components=[ComponentSpec(id="source", type=T.PPKTP, x=1, y=16)]
         )
 
+    def open_sockets(self, bench):
+        """Nearest in-bounds grid cell on each illuminated, unconnected exit."""
+        ends = {}
+        bench_to_optical_graph(bench, free_ends=ends)
+        return [
+            dict(socket=list(socket), from_id=cid, port=port)
+            for socket, cid, port in ends
+            if 0 <= socket[0] < bench.width and 0 <= socket[1] < bench.height
+        ]
+
     def _place(self, bench, kind, x, y, **params):
         if not (0 <= x < bench.width and 0 <= y < bench.height) or any(
             (c.x, c.y) == (x, y) for c in bench.components
@@ -83,8 +93,11 @@ class AtomicOpticalGenerator:
         if kind not in self.stock:
             raise ValueError("Unavailable optic")
         lot = self.stock[kind]
+        index = len(bench.components)
+        while bench.get_component(f"n{index}"):
+            index += 1
         c = ComponentSpec(
-            id=f"n{len(bench.components)}",
+            id=f"n{index}",
             type=kind,
             x=x,
             y=y,

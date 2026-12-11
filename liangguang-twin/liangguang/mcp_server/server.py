@@ -886,37 +886,53 @@ def list_exploration_arenas() -> str:
 
 @mcp.tool()
 def start_exploration_session(
-    arena_id: str, seed: int = 42, max_steps: int = 32, photon_budget: int = 100000
+    arena_id: str, seed: int = 42, max_steps: int = 32, photon_budget: int = 100000, compact: bool = True
 ) -> str:
     """Open a blind synthetic laboratory and return the public bench and notebook."""
     config = dict(
         arena_id=arena_id, seed=seed, max_steps=max_steps, photon_budget=photon_budget
     )
     return _studio_exploration(
-        "POST", "sessions", lambda: DEFAULT_SERVICE.create(**config), config
+        "POST", f"sessions?compact={str(compact).lower()}", lambda: DEFAULT_SERVICE.create(compact=compact, **config), config
     )
 
 
 @mcp.tool()
-def exploration_step(session_id: str, action: dict[str, Any]) -> str:
-    """Execute one {action_type, params} action. Sealing closes the session."""
+def exploration_step(session_id: str, action_type: str | None = None,
+                     params: dict[str, Any] | None = None, action: dict[str, Any] | None = None,
+                     compact: bool = True) -> str:
+    """Execute one action using the observation's available_actions parameter examples.
+    propose_bench: template, bench, or operation with params (socket/kind or cid/angle).
+    prune_and_simplify: empty params. measure_pilot: trials and optional correlation_band.
+    run_intervention: intervention_type, optional component_id/value and per-arm trials.
+    check_novelty_and_baselines: trials per instrument. record_hypothesis: statement,
+    mechanism_tag, intervention parameters, expected_sign, predicted_signed_delta and predicted_interval.
+    seal_and_submit_claim: hypothesis_id and baseline_id; this closes the session.
+    Pass compact=False for full evidence. Legacy action={action_type, params} is supported.
+    """
+    if isinstance(action_type, dict) and params is None and action is None:
+        action, action_type = action_type, None
+    if action is None:
+        action = dict(action_type=action_type, params=params if params is not None else {})
+    elif action_type is not None or params is not None:
+        raise ValueError("Supply action or action_type and params")
     if len(session_id) != 32 or not all(c in "0123456789abcdef" for c in session_id):
         raise ValueError("Invalid exploration session ID")
     return _studio_exploration(
         "POST",
-        f"sessions/{session_id}/step",
-        lambda: DEFAULT_SERVICE.step(session_id, action),
+        f"sessions/{session_id}/step?compact={str(compact).lower()}",
+        lambda: DEFAULT_SERVICE.step(session_id, action, compact),
         action,
     )
 
 
 @mcp.tool()
-def get_exploration_notebook(session_id: str) -> str:
+def get_exploration_notebook(session_id: str, compact: bool = True) -> str:
     """Read the public notebook, remaining budget and replayable step history."""
     if len(session_id) != 32 or not all(c in "0123456789abcdef" for c in session_id):
         raise ValueError("Invalid exploration session ID")
     return _studio_exploration(
-        "GET", f"sessions/{session_id}", lambda: DEFAULT_SERVICE.get(session_id)
+        "GET", f"sessions/{session_id}?compact={str(compact).lower()}", lambda: DEFAULT_SERVICE.get(session_id, compact)
     )
 
 

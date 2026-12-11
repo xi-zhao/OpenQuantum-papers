@@ -9,6 +9,7 @@ from liangguang.discovery.tracks import (
     verify,
 )
 from liangguang.env import exploration_sandbox as sandbox
+from liangguang.env.exploration_guidance import ActionError, require
 from liangguang.env.exploration import (
     CONFIRM_TRIALS,
     GATES,
@@ -158,8 +159,9 @@ def adjudicate(env, p):
     ):
         raise ValueError("Only per-incident full-event FI can support a claim")
     if not any(c.type.value == "APD" for c in bench.components):
-        raise ValueError(
-            "Empty submission needs a source, analyzer and illuminated detector"
+        raise ActionError(
+            "NO_DETECTOR",
+            "Empty submission needs a source, analyzer and illuminated detector",
         )
     if kind == "single_photon":
         initial = judge.audit(bench, contract=contract, claim=judge_claim)
@@ -183,13 +185,30 @@ def adjudicate(env, p):
             "器件、计数、独立求解、单次编码或新颖性核查发现违反主张的证据。",
             gates,
         )
+    require(p, "hypothesis_id")
     if not hypothesis or not winner or winner != manifest["baseline_id"]:
         raise ValueError(
             "Compare baselines and register a hypothesis for this candidate before sealing"
         )
     cost = REBUILDS * CONFIRM_TRIALS * (len(pool) + 2)
     if env.remaining < cost:
-        return finish(NULL, f"预注册确认需要 {cost} 个入射试次，剩余预算不足。", gates)
+        result, reason = finish(
+            NULL, f"预注册确认需要 {cost} 个入射试次，剩余预算不足。", gates
+        )
+        summary = env._summary()
+        result.update(
+            ok=False,
+            error=reason,
+            error_code="BUDGET_EXCEEDED",
+            recovery_hint=f"Start a new session and reserve {cost} trials for sealing.",
+            valid_example=dict(
+                action_type="propose_bench",
+                params=dict(template=summary["valid_templates"][0]),
+            ),
+            open_sockets=summary["open_sockets"],
+            inventory_remaining=summary["inventory_remaining"],
+        )
+        return result, reason
     pred = dict(
         batch="pilot",
         predicted_sign=hypothesis["expected_sign"],

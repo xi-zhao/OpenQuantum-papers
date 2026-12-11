@@ -108,6 +108,23 @@ liangguang discover --track track2a_correlated_drift_phase_sensing --seeds 42 --
 
 Python 入口为 `liangguang.env.exploration.ScientificExplorationEnv` 和 `GymnasiumExplorationEnv`。MCP 的 `list_exploration_arenas`、`start_exploration_session`、`exploration_step`、`get_exploration_notebook` 使用同一协议。若 stdio MCP 与 Studio 分属两个进程，在 MCP 进程中设置 `LIANGGUANG_EXPLORATION_API_URL=http://127.0.0.1:8000`（按实际服务端口调整），二者即可围观同一个会话。
 
+Agent 可在创建、读取会话和执行步骤时加 `?compact=true`。MCP 默认启用紧凑视图，调用 `get_exploration_notebook(session_id, compact=False)` 可取完整库存、采样计数及历史。紧凑观测的 `available_actions` 将动作名映射到当前可直接提交的参数。下面的客户端从光源接上一只探测器并完成首次采样。
+
+```python
+from liangguang.env.exploration import ScientificExplorationEnv
+
+lab = ScientificExplorationEnv()
+obs = lab.observe(compact=True)
+socket = obs["current_bench_summary"]["open_sockets"][0]["socket"]
+step = lab.step({"action_type": "propose_bench", "params": {
+    "operation": "append_optic", "params": {"socket": socket, "kind": "APD"}
+}})
+params = step["compact_observation"]["available_actions"]["measure_pilot"]
+reading = lab.step({"action_type": "measure_pilot", "params": params})
+```
+
+在 MCP 中，相同步骤可写成 `exploration_step(session_id, action_type="measure_pilot", params=params)`。参数校验失败会返回错误码、修复说明和可提交的 `valid_example`。封存会结束本轮实验。Gym 策略通过 `env.action_names` 查看离散动作编号，通过 `env.state_features` 查看 24 维向量各项含义。使用 `env.action_space.sample(mask=obs["action_mask"])` 可从当前合法动作中采样。
+
 所有结果均标记为 `synthetic_hidden_bench`。在线种子固定先导随机流，每次重置另取私有确认随机流。封存后，裁判对每条强基线计算配对单侧 95% Student-t 下限，要求各项都超过预注册的 2% 优势门槛，并检验带符号机理与零模型。冻结示范使用独立的公开回放随机流。运行 `python -m liangguang.env.exploration` 可将三条轨迹重新生成到标准输出，`GET /api/exploration/traces/latest` 可读取封存版本。
 
 ## 安装与启动
