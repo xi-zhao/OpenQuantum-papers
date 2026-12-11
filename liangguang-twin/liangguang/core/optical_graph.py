@@ -80,6 +80,9 @@ class GraphValidation(StrictModel):
 
 def paired_source(params):
     counts = params.get("fock_photons")
+    kind = params.get("source_kind")
+    if kind in ("wcs", "tmsv", "fock"):
+        return kind == "tmsv"
     return params.get("spdc_mode") == "entangled" or isinstance(counts, list) and len(counts) == 2
 
 
@@ -303,7 +306,11 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
                 )
         physical[pid] = n
     sources = [n.node_id for n in graph.nodes if n.type in (T.PPKTP, T.SQUEEZER)]
-    if len(sources) > 1 and not all("fock_photons" in nodes[sid].params for sid in sources):
+    gaussian = any(n.type in (T.SQUEEZER, T.HOMODYNE) for n in graph.nodes) and all(
+        nodes[s].type == T.SQUEEZER or nodes[s].params.get("source_kind") in ("wcs", "tmsv")
+        for s in sources
+    )
+    if len(sources) > 1 and not gaussian and not all("fock_photons" in nodes[sid].params for sid in sources):
         issue("MULTIPLE_SOURCES", sources, "Multiple sources require explicit Fock occupations for the multiphoton solver.")
     if graph.family == "reciprocal_loop":
         # A common-path loop visits the same physical optic from two directions.

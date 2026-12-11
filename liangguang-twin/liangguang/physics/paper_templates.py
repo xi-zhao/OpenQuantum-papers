@@ -25,7 +25,7 @@ from liangguang.physics.paper_benches import (
     build_p04, build_p05, build_p06, build_p16, build_p17, build_p19, build_p20, build_p22, floquet_coin,
 )
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
-from liangguang.physics.presets import preset_bell_chsh
+from liangguang.physics.presets import MULTIDOF_PRESETS, preset_bell_chsh
 
 
 @dataclass(frozen=True)
@@ -44,6 +44,8 @@ class PaperTemplateSpec:
 
     @property
     def implementation_note(self) -> str:
+        if self.paper_id in MULTIDOF_PRESETS:
+            return "多自由度光学元件的功能等效实现，采用理想制备与可编辑分析器。"
         historical = {
             "P01": "原实验采用 3 mm 走离。",
             "P02": "原实验采用 BBO、801.6 nm 光子和 2.7 mm 走离。",
@@ -788,6 +790,14 @@ PAPER_TEMPLATES["he2026_hardy_kcbs"] = PaperTemplateSpec(
     "xue_csrc_bd",
     build_he2026,
 )
+
+
+for _id, _row in MULTIDOF_PRESETS.items():
+    PAPER_TEMPLATES[_id] = PaperTemplateSpec(
+        _id, 2026, "多自由度实验模板", _row["name"], _row["name"], "多自由度",
+        sorted({c.type.value for c in _row["builder"]().components}),
+        _row["name_en"], _row["description"], "full_dof", _row["builder"],
+    )
 
 
 def list_paper_templates() -> list[dict[str, Any]]:

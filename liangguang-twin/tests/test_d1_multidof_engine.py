@@ -502,7 +502,7 @@ def test_chromatic_waveplate_uses_bin_wavelength():
     assert a.v_prob == pytest.approx(np.sin(np.pi * 810 / 820 / 2) ** 2, abs=1e-12)
 
 
-def test_metadata_only_gaussian_layout(tmp_path):
+def test_gaussian_layout_with_simulated_homodynes(tmp_path):
     cs = [optic("SQUEEZER", 2, 2), optic("HOMODYNE", 4, 2, id="a"), optic("HOMODYNE", 2, 4, id="b")]
     bench = BenchState(components=cs)
     out = export_experiment_run_sheet(bench, tmp_path)
@@ -510,7 +510,7 @@ def test_metadata_only_gaussian_layout(tmp_path):
     import json
 
     sheet = json.loads((tmp_path / "run_sheet.json").read_text())
-    assert sheet["settings"][0]["multidof"]["simulation_available"] is False
+    assert set(sheet["settings"][0]["multidof"]["cv"]["detectors"]) == {"a", "b"}
     assert {c["type"] for c in sheet["hardware"]} == {"SQUEEZER", "HOMODYNE"}
 
 

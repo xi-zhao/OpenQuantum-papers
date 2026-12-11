@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from liangguang.physics.optical_path import balance_reference
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
+from .multidof_presets import MULTIDOF_PRESETS
 
 
 def preset_quantum_walk_3step() -> BenchState:
@@ -158,6 +159,7 @@ def preset_blank() -> BenchState:
 
 
 PRESETS = {
+    **MULTIDOF_PRESETS,
     "quantum_walk_3step": {
         "id": "quantum_walk_3step",
         "name": "预设 1：3 步 BD 光子量子行走干涉网络",

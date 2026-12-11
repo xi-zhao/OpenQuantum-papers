@@ -130,6 +130,9 @@ export function InspectorPanel({
     [...obs.apds].sort((a, b) => b.counts - a.counts)[0] ||
     null;
 
+  const cv = simMeta?.multidof?.cv;
+  const photonStats = simMeta?.multidof?.photon_number;
+  const photonReadout = activeApd && photonStats?.pnrd_vs_threshold[activeApd.detector_id];
   const isNoisyL3 = obs.tier === 'L3' || obs.task_id === 'l4_faulty_bench_to_qst';
   const isQstTask = obs.task_id === 'l3_single_qubit_qst' || obs.task_id === 'l4_faulty_bench_to_qst';
   const isPhaseTask = obs.task_id === 'l3_adaptive_phase_estimation';
@@ -213,7 +216,13 @@ export function InspectorPanel({
         {/* TAB 1: DETECTION, STOKES, COINCIDENCE, WAVEPLATE SCAN, L3 ACTIVE MEASUREMENT */}
         {activeTab === 'detect' && (
           <>
-            <div className="section-block">
+            {cv ? <div className="section-block">
+              <div className="section-title">平衡零拍读数</div>
+              {Object.entries(cv.detectors).map(([id, d]) => (
+                <p key={id}><strong>{id}</strong> · 均值 {d.mean.toFixed(3)} · 方差 {d.variance.toFixed(3)} SNU ({d.variance_db.toFixed(2)} dB)</p>
+              ))}
+              {cv.epr && <p>Duan–Simon {cv.epr.duan_simon_normalized.toFixed(3)} / 2 · Reid {cv.epr.reid_product.toFixed(3)} / 1 · 对数负性 {cv.epr.log_negativity.toFixed(3)}</p>}
+            </div> : <div className="section-block">
               <div className="section-title">
                 <span>APD 单光子计数 ({obs.apds.length})</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -273,7 +282,16 @@ export function InspectorPanel({
                   );
                 })
               )}
-            </div>
+            </div>}
+            {photonReadout && <div className="section-block">
+              <div className="section-title">{activeApd?.label} · 每脉冲光子数</div>
+              <p>阈值点击概率 {photonReadout.threshold_click.toPrecision(4)} · 截断尾概率 {photonReadout.tail_probability.toPrecision(3)}</p>
+              <table><thead><tr><th>光子数</th><th>概率</th></tr></thead>
+                <tbody>{Object.entries(photonReadout.photon_number_probs).map(([k,p]) => (
+                  <tr key={k}><td>{k}</td><td>{p.toPrecision(4)}</td></tr>
+                ))}</tbody>
+              </table>
+            </div>}
 
             {/* Two-Photon Coincidence & Bell CHSH Block */}
             {isEntangled && (

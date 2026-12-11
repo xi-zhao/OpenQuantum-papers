@@ -1,0 +1,457 @@
+"""Independent tensor-space and Fock-space checks for the editable landmark circuits."""
+
+from math import sqrt
+
+import numpy as np
+import qutip as qt
+
+from liangguang.core.types import BenchState
+from liangguang.physics import multidof_presets as circuits
+from liangguang.physics.engine import QuantumOpticsEngine
+from liangguang.physics.multiphoton_bench import ghz_pbs_fusion, multidof_hom
+from liangguang.physics.optical_path import material_paths_mm
+from liangguang.physics.photon_number import (
+    pnrd_povm,
+    source_statistics,
+    spdc_visibility,
+)
+
+
+def simulate(cs):
+    return QuantumOpticsEngine().simulate(
+        BenchState(width=48, height=32, components=cs),
+        full_precision=True,
+        deterministic_counts=True,
+    )
+
+
+def row(letter, name, reference, passed, threshold, **metrics):
+    return dict(
+        id="L1-" + letter,
+        name=name,
+        reference=reference,
+        passed=bool(passed),
+        threshold=threshold,
+        metrics=metrics,
+    )
+
+
+def spatial():
+    n = 3
+    cs = circuits.spatial_walk(n - 1)
+    psi = qt.tensor(qt.basis(2, 0), qt.basis(n, 0), qt.basis(n, 0))
+    inc = qt.Qobj(np.roll(np.eye(n), 1, axis=0))
+    ident = qt.qeye(n)
+    had = (qt.sigmax() + qt.sigmaz()) / sqrt(2)
+    for col in (2, 4, 6, 8):
+        bd = next(c for c in cs if c.x == col and c.type.value == "BD")
+        phases = [
+            np.exp(2j * np.pi * (material_paths_mm(bd, i)[0] / 0.000810 % 1))
+            for i in (False, True)
+        ]
+        axes = [inc, ident] if bd.params["walkoff_axis"] == "H" else [ident, inc]
+        shift = phases[0] * qt.tensor(qt.basis(2, 0).proj(), ident, ident) + phases[
+            1
+        ] * qt.tensor(qt.basis(2, 1).proj(), *axes)
+        psi = shift * qt.tensor(had, ident, ident) * psi
+    ref = (abs(psi.full().reshape(2, n, n)) ** 2).sum(0)
+    err = max(abs(d.exact_prob - ref[d.y, d.z]) for d in simulate(cs).apds)
+    return row(
+        "N",
+        "二维空间量子行走",
+        "QuTiP spin × y × z",
+        err < 1e-10,
+        "误差 < 1e-10",
+        max_prob_err=err,
+    )
+
+
+def oam():
+    import LightPipes as lp
+
+    field = lp.Begin(8 * lp.mm, 810 * lp.nm, 65)
+    beams = [
+        lp.GaussLaguerre(field, 0.7 * lp.mm, p=0, l=ell, A=1, ecs=0).field
+        for ell in (1, -1)
+    ]
+    overlap = abs(np.vdot(beams[0][::-1], beams[1])) ** 2 / np.prod(
+        [np.linalg.norm(v) ** 2 for v in beams]
+    )
+    diffraction_error = abs(overlap - 1)
+    for ell in (0, 1):
+        apd = next(
+            d
+            for d in simulate(circuits.parity_sorter(ell)).apds
+            if d.detector_id == ("even" if ell % 2 else "odd")
+        )
+        diffraction_error = max(diffraction_error, abs(1 - apd.exact_prob))
+        # Full q-plate conversion of linear input splits the two circular components equally.
+        diffraction_error = max(
+            diffraction_error,
+            *(abs(apd.oam_probs.get(k, 0) - 0.5) for k in (-ell - 1, 1 - ell)),
+        )
+    table = np.zeros((2, 2, 3, 3))
+    ket = sum(qt.tensor(qt.basis(3, j), qt.basis(3, j)) for j in range(3)).unit()
+    err = 0.0
+    for a, b, k, m in np.ndindex(table.shape):
+        cs = circuits.cglmp(a, b, k, m)
+        table[a, b, k, m] = simulate(cs).coincidences[0].exact_prob
+        u, v = [
+            qt.Qobj(np.exp(2j * np.pi * np.arange(3) * phase / 3)).unit()
+            for phase in (k + a / 2, -m + (1 - 2 * b) / 4)
+        ]
+        err = max(err, abs(table[a, b, k, m] - abs(qt.tensor(u, v).overlap(ket)) ** 2))
+
+    def diff(a, b, k):
+        return sum(table[a, b, (i + k) % 3, i] for i in range(3))
+
+    i3 = sum(diff(*t) for t in ((0, 0, 0), (1, 0, -1), (1, 1, 0), (0, 1, 0))) - sum(
+        diff(*t) for t in ((0, 0, -1), (1, 0, 0), (1, 1, -1), (0, 1, 1))
+    )
+    return row(
+        "O",
+        "轨道角动量分选与三维 Bell 检验",
+        "LightPipes LG reflection, QuTiP qutrit projections",
+        max(err, diffraction_error) < 1e-10 and i3 > 2.85,
+        "误差 < 1e-10, I₃ > 2.85",
+        cglmp=i3,
+        projector_error=err,
+        parity_error=diffraction_error,
+    )
+
+
+def time_bins():
+    hist = simulate(circuits.franson()).multidof["delta_t_probs"]
+    err = max(abs(hist.get(i, 0) - v) for i, v in zip((-1, 0, 1), (0.25, 0.5, 0.25)))
+    correlations = []
+    for a, b in ((0, -45), (0, 45), (90, -45), (90, 45)):
+        pairs = simulate(circuits.franson(a, b, 1)).coincidences
+        correlations.append(
+            sum((1 if c.apd_a[-1] == c.apd_b[-1] else -1) * c.exact_prob for c in pairs)
+            / sum(c.exact_prob for c in pairs)
+        )
+    chsh = sum(correlations[:3]) - correlations[3]
+    n = 7
+    shift = qt.tensor(qt.basis(2, 0).proj(), qt.qeye(n)) + qt.tensor(
+        qt.basis(2, 1).proj(), qt.Qobj(np.roll(np.eye(n), 1, axis=0))
+    )
+    psi = (
+        shift * qt.tensor((qt.sigmax() + qt.sigmaz()) / sqrt(2), qt.qeye(n))
+    ) ** 6 * qt.tensor(qt.basis(2, 0), qt.basis(n, 0))
+    obs = simulate(circuits.time_walk()).apds[0].time_bin_probs
+    walk = max(abs(x - obs.get(i, 0)) for i, x in enumerate(psi.ptrace(1).diag()))
+    return row(
+        "P",
+        "Franson 门控与时间复用行走",
+        "Bell correlators and QuTiP cyclic conditional shifts",
+        max(err, walk, abs(chsh - sqrt(8))) < 1e-10,
+        "误差 < 1e-10",
+        chsh=chsh,
+        hist_error=err,
+        walk_error=walk,
+    )
+
+
+def frequency():
+    gate = simulate(circuits.qfp_bench()).multidof["qfp"]
+    shift = qt.Qobj(np.diag(np.ones(50), -1))
+    mod = (0.8288 * (shift.dag() - shift) / 2).expm()
+    shaper = qt.Qobj(np.diag(np.where(np.arange(51) > 25, -1.0, 1.0)))
+    u = (mod.dag() * shaper * mod).full()[25:27, 25:27]
+    success = np.linalg.norm(u) ** 2 / 2
+    fid = abs(np.vdot((qt.sigmax() + qt.sigmaz()).full() / sqrt(2), u)) ** 2 / (
+        4 * success
+    )
+    pair = simulate(circuits.qfp_bench(True)).coincidences
+    corr = {k: v for c in pair for k, v in c.freq_corr.items()}
+    ref = u @ qt.sigmax().full() @ u.T / sqrt(2)
+    err = max(
+        abs(corr.get(f"{i},{j}", 0) - abs(ref[i, j]) ** 2) for i, j in np.ndindex(2, 2)
+    )
+    err = max(
+        err,
+        abs(fid - gate["gate_fidelity"]),
+        abs(success - gate["success_probability"]),
+    )
+    return row(
+        "Q",
+        "频率箱 Hadamard 与双光子干涉",
+        "QuTiP 51-bin modulator exponentials",
+        err < 1e-10 and fid > 0.9999 and abs(success - 0.976) < 0.002,
+        "误差 < 1e-10, F > .9999",
+        gate_fidelity=fid,
+        success_probability=success,
+        max_error=err,
+    )
+
+
+def bell_analyzer():
+    signatures = []
+    for state in ("phi_plus", "phi_minus", "psi_plus", "psi_minus"):
+        pairs = simulate(circuits.hyper_bsm(state)).coincidences
+        signatures.append({(c.apd_a, c.apd_b) for c in pairs if c.exact_prob > 1e-12})
+    resolved = sum(
+        len(s) == 4 and all(s.isdisjoint(t) for t in signatures if t is not s)
+        for s in signatures
+    )
+    correlations = np.zeros((2, 2, 2))
+    for a, b in np.ndindex(2, 2):
+        for pa, pb, oa, ob in np.ndindex(2, 2, 2, 2):
+            cs = [
+                circuits.source(
+                    4,
+                    4,
+                    spdc_mode="entangled",
+                    entangled_state="phi_plus",
+                    oam_entangled_d=2,
+                )
+            ]
+            for arm, theta, spin, orb in (
+                (0, a * np.pi / 4, pa, oa),
+                (1, (1 - 2 * b) * np.pi / 8, pb, ob),
+            ):
+
+                def pos(k):
+                    return 4 + (1 - arm) * k, 4 + arm * k
+
+                phi = theta + orb * np.pi / 2
+                cs.extend(
+                    [
+                        circuits.hologram(
+                            *pos(1),
+                            [1, -1] if arm else [-1, 1],
+                            [np.cos(phi), np.sin(phi)],
+                        ),
+                        circuits.optic("SMF", *pos(2), transmission=1),
+                        circuits.optic(
+                            "HWP",
+                            *pos(3),
+                            angle_deg=np.rad2deg(theta + spin * np.pi / 2) / 2,
+                            transmission=1,
+                        ),
+                        circuits.pbs(*pos(4)),
+                        circuits.optic("APD", *pos(5)),
+                    ]
+                )
+            correlations[a, b] += simulate(cs).coincidences[0].exact_prob * np.array(
+                [(-1) ** (pa + pb), (-1) ** (oa + ob)]
+            )
+    s = np.tensordot([[1, 1], [1, -1]], correlations, axes=2)
+    return row(
+        "R",
+        "超纠缠 Bell 分析与双自由度 CHSH",
+        "Orthogonal click signatures and Tsirelson bound",
+        resolved == 4 and max(abs(s - sqrt(8))) < 1e-10,
+        "四组正交读数, S = √8",
+        resolved_states=resolved,
+        spin_chsh=s[0],
+        oam_chsh=s[1],
+    )
+
+
+def number_statistics():
+    n = np.arange(120)
+    err = 0.0
+    for p in (0.001, 0.1, 0.55):
+        a, b = 0.6, 0.82
+        weights = (1 - p) * p**n
+        left, right = [1 - (1 - eta) ** n for eta in (a, b)]
+        good = weights @ (left * right)
+        bad = (weights @ left) * (weights @ right)
+        err = max(
+            err,
+            abs((good - bad) / (good + bad) - spdc_visibility(p, a, b)["visibility"]),
+        )
+        cond = weights * right
+        cond /= sum(cond)
+        g = (cond @ (n * (n - 1))) / (cond @ n) ** 2
+        err = max(
+            err,
+            abs(
+                g
+                - source_statistics(dict(source_kind="tmsv", p=p, eta_i=b))[
+                    "g2_heralded"
+                ]
+            ),
+        )
+    coherent = qt.coherent(24, 0.7)
+    op = qt.destroy(24)
+    g = (
+        qt.expect(op.dag() ** 2 * op**2, coherent)
+        / qt.expect(op.dag() * op, coherent) ** 2
+    )
+    err = max(
+        err,
+        abs(g - source_statistics(dict(source_kind="wcs", mu=0.49))["g2_zero"]),
+        np.max(abs(pnrd_povm(30, 0.41).sum(axis=0) - 1)),
+    )
+    ghz = ghz_pbs_fusion()
+    hom = multidof_hom(delay_fs=150, pol_angle_deg=28, detuning_ghz=70)
+    err = max(
+        err, abs(hom["coincidence_probability"] - (1 - hom["indistinguishability"]) / 2)
+    )
+    return row(
+        "S",
+        "光子数分布、多对发射与 GHZ 融合",
+        "QuTiP coherent state, Fock sums, Perceval SLOS",
+        max(err, abs(ghz["fourfold_probability"] - 0.5), abs(ghz["ghz_fidelity"] - 1))
+        < 1e-12,
+        "Fock 概率与矩误差 < 1e-12",
+        max_error=err,
+        **ghz,
+    )
+
+
+def gaussian():
+    op = qt.destroy(26)
+    r = 0.40
+    state = qt.displace(26, 0.44 + 0.16j) * qt.squeeze(26, r) * qt.basis(26, 0)
+    eta = 0.74
+    err = 0.0
+    for angle in (0, 37, 90):
+        quad = op * np.exp(-1j * np.deg2rad(angle))
+        quad += quad.dag()
+        cv = simulate(
+            [
+                circuits.optic(
+                    "SQUEEZER",
+                    1,
+                    squeeze_mode="single",
+                    squeezing_db=20 * r / np.log(10),
+                    displacement_re=0.44,
+                    displacement_im=0.16,
+                ),
+                circuits.optic(
+                    "HOMODYNE",
+                    3,
+                    id="h",
+                    lo_phase_deg=angle,
+                    quantum_efficiency=eta,
+                    electronic_noise_db=None,
+                    n_samples=0,
+                ),
+            ]
+        ).multidof["cv"]
+        d = cv["detectors"]["h"]
+        err = max(
+            err,
+            abs(d["mean"] - sqrt(eta) * qt.expect(quad, state)),
+            abs(d["variance"] - (eta * qt.variance(quad, state) + 1 - eta)),
+        )
+    # Pure differential-phase generator at the two inputs of a balanced MZI.
+    jy = (qt.tensor(op.dag(), op) - qt.tensor(op, op.dag())) / (2j)
+    psi = qt.tensor(qt.coherent(26, 0.44), qt.squeeze(26, r) * qt.basis(26, 0))
+    from liangguang.physics.cv_gaussian import squeezed_mzi_qfi
+
+    mzi = squeezed_mzi_qfi(0.44, r)
+    mixer = simulate(
+        [
+            circuits.optic(
+                "SQUEEZER",
+                1,
+                4,
+                squeeze_mode="single",
+                squeezing_db=0,
+                displacement_im=0.44,
+            ),
+            circuits.optic(
+                "SQUEEZER",
+                3,
+                6,
+                squeeze_mode="single",
+                emit_dir="N",
+                squeezing_db=20 * r / np.log(10),
+            ),
+            circuits.optic("BS", 3, 4, id="mix", reflectivity=0.5, transmission_loss=0),
+        ]
+    ).multidof["cv"]["differential_phase_qfi"]["mix"]
+    err = max(
+        err,
+        abs(4 * qt.variance(jy, psi) - mixer["qfi"]),
+        abs(mixer["qfi"] - mzi["qfi"]),
+        abs(mixer["sql"] - mzi["sql"]),
+    )
+    cs = circuits.epr_bench()
+    cs[0].params["squeezing_db"] = 20 * r / np.log(10)
+    epr = simulate(cs).multidof["cv"]["epr"]
+    coeff = np.tanh(r) ** np.arange(26)
+    ket = sum(
+        v * qt.tensor(qt.basis(26, i), qt.basis(26, i)) for i, v in enumerate(coeff)
+    ).unit()
+    x, p = op + op.dag(), -1j * (op - op.dag())
+    raw = sum(
+        qt.variance(qt.tensor(o, qt.qeye(26)) + s * qt.tensor(qt.qeye(26), o), ket)
+        for o, s in ((x, -1), (p, 1))
+    )
+    logneg = 2 * np.log2(
+        sum(np.linalg.svd(ket.full().reshape(26, 26), compute_uv=False))
+    )
+    err = max(
+        err,
+        abs(epr["duan_simon_raw"] - raw),
+        abs(epr["duan_simon_normalized"] - raw / 2),
+        abs(epr["log_negativity"] - logneg),
+        abs(epr["reid_product"] - 1 / np.cosh(2 * r) ** 2),
+    )
+    return row(
+        "T",
+        "连续变量零拍、EPR 与干涉测量",
+        "QuTiP N=26 Fock quadratures, Schmidt spectrum and 4 Var(Jy)",
+        err < 1e-4 and mzi["qfi"] > mzi["sql"],
+        "误差 < 1e-4 且 QFI > SQL",
+        max_error=err,
+        **epr,
+        **mzi,
+    )
+
+
+def stress():
+    rng = np.random.default_rng(42)
+    residual = 0.0
+    eigen = 1.0
+    trials = 0
+    for entry in circuits.MULTIDOF_PRESETS.values():
+        for lossy in (False, True):
+            bench = entry["builder"]()
+            if lossy:
+                for c in bench.components:
+                    for key in ("transmission", "quantum_efficiency", "reflectivity"):
+                        if key in c.params:
+                            c.params[key] = rng.uniform(0.52, 0.98)
+            obs = QuantumOpticsEngine().simulate(bench)
+            if "cv" in obs.multidof:
+                from liangguang.physics.cv_gaussian import omega
+
+                cov = np.asarray(obs.multidof["cv"]["covariance"])
+                eigen = min(
+                    eigen, np.linalg.eigvalsh(cov + 1j * omega(len(cov) // 2))[0]
+                )
+            else:
+                residual = max(residual, obs.multidof["completeness_residual"])
+            trials += 1
+    return row(
+        "U",
+        "八种台面的损耗与物理性审计",
+        "Arm transfer completeness and covariance uncertainty",
+        residual < 1e-10 and eigen >= -1e-10,
+        "完备性误差 < 1e-10, 最小本征值 ≥ -1e-10",
+        trials=trials,
+        max_residual=residual,
+        min_eigenvalue=eigen,
+    )
+
+
+def run_multidof_checks():
+    return [
+        check()
+        for check in (
+            spatial,
+            oam,
+            time_bins,
+            frequency,
+            bell_analyzer,
+            number_statistics,
+            gaussian,
+            stress,
+        )
+    ]

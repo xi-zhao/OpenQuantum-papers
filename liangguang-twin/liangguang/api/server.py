@@ -564,7 +564,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
                 "name": p["name"],
                 "name_en": p["name_en"],
                 "description": p["description"],
-                "group": "core",
+                "group": "multi_dof" if p["id"].startswith("dof_") else "core",
             }
             for p in PRESETS.values()
         ]

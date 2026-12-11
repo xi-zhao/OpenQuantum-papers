@@ -379,7 +379,7 @@ def calibrate_published() -> None:
 def validate(
     out_dir: Path = typer.Option(lambda: data_dir() / "validation", help="Output directory for JSON + Markdown validation reports"),
 ) -> None:
-    """Run 55 checks: Level 1 (13 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
+    """Run 63 checks: Level 1 (21 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
     report = run_full_validation(output_dir=out_dir)
     l1 = report["level1"]
     l2 = report["level2"]

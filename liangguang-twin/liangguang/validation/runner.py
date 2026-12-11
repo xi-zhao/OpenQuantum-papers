@@ -31,7 +31,7 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
         "# 量光孪生 (LiangGuang Twin) · 物理正确性验证报告 (Level 1 + Level 2 + Level 3)",
         "",
         f"- **生成时间**：`{report['generated_at']}`",
-        f"- **独立交叉求解器**：`QuTiP {l1['qutip_version']}` + 解析闭式公式 + 蒙特卡洛统计检验 + 真实光学台硬件容差包络",
+        f"- **独立交叉求解器**：`QuTiP {l1['qutip_version']}`、Perceval SLOS、LightPipes，以及解析公式与统计检验",
         f"- **总体结论**：**{'全部通过 (ALL PASSED)' if report['all_passed'] else '存在未通过项'}** "
         f"（Level 1: `{l1['passed_count']}/{l1['total_count']}` · "
         f"Level 2: `{l2['passed_count']}/{l2['total_count']}` (近五年 2022–2026: `{l2.get('recent_passed', 0)}/{l2.get('recent_count', 0)}`) · "

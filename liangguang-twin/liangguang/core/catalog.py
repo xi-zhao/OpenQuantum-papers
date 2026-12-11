@@ -862,8 +862,8 @@ _DEVICE_PHYSICS = {
     "EOM": "按时隙编程相位或偏振。射频相位调制通过贝塞尔边带振幅耦合离散频率模。",
     "PULSE_SHAPER": "对每个频率槽独立施加相位和以 dB 指定的衰减。",
     "WDM": "选择的频率槽沿直通端输出，其余频率槽从侧端输出。",
-    "SQUEEZER": "登记压缩量、压缩角及光臂出口，供高斯光路布局与装配使用。",
-    "HOMODYNE": "登记本振相位、探测效率和电子噪声，供平衡零拍接收机布局使用。",
+    "SQUEEZER": "制备单模压缩态或双模 EPR 态，以真空方差为 1 的协方差矩阵传播。",
+    "HOMODYNE": "按本振相位测量正交分量，计入探测效率与电子噪声并生成联合采样。",
 }
 
 _OPTIONS = dict(
@@ -882,6 +882,7 @@ _OPTIONS = dict(
     time_bin_state=["single", "early_late_plus", "early_late_minus", "franson_pair"],
     freq_bin_state=["single", "bell_psi_plus", "bell_phi_plus", "comb"],
     detector_mode=["threshold", "pnrd"],
+    source_kind=["spdc", "wcs", "tmsv", "fock"],
     squeeze_mode=["single", "two_mode"],
     arm=["auto", "signal", "idler"],
     emit_dir=list("ESWN"),
@@ -927,7 +928,7 @@ for _name, (_zh, _en, _tags, _defaults) in _DEVICES.items():
 for _type, _defaults in {
     ComponentType.BD: dict(walkoff_axis="H"),
     ComponentType.MIRROR: dict(z_shift=0, flip_oam_on_reflect=True),
-    ComponentType.PPKTP: SOURCE_MODE_DEFAULTS,
+    ComponentType.PPKTP: SOURCE_MODE_DEFAULTS | dict(source_kind="spdc", mu=0.1, r=0.3, n_max=12),
     ComponentType.APD: dict(detector_mode="threshold", time_gate_bin=None, time_jitter_ps=350.0),
 }.items():
     _add_parameters(COMPONENT_CATALOG[_type], _defaults)

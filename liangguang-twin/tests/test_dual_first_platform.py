@@ -29,7 +29,7 @@ ALLOWED_13_DEVICES = {t for t in ComponentType}
 
 
 def test_all_23_peng_xue_paper_templates_strictly_13_devices_and_unitary() -> None:
-    templates = list_paper_templates()
+    templates = [t for t in list_paper_templates() if t["category"] != "多自由度"]
     assert len(templates) == 24
     years = {t["year"] for t in templates}
     assert years == set(range(2015, 2027))  # Zero year gaps across 2015–2026
@@ -164,7 +164,7 @@ def test_mcp_dual_first_tools_and_shared_workspace(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(mcp_srv, "_WORKSPACES", SharedWorkspaceStore(tmp_path / "ws"))
 
     papers = json.loads(mcp_srv.list_paper_templates())
-    assert len(papers) == 24
+    assert len(papers) == 32
 
     ep = json.loads(mcp_srv.reset_episode(paper_id="P31-Zhu2023-ICOBattery", compact=True))
     sid = ep["session_id"]
@@ -193,7 +193,7 @@ def test_rest_api_dual_first_endpoints(tmp_path: Path) -> None:
 
     r_papers = client.get("/api/paper-templates")
     assert r_papers.status_code == 200
-    assert len(r_papers.json()) == 24
+    assert len(r_papers.json()) == 32
 
     r_sess = client.post("/api/sessions", json={"preset_id": "P18-Gao2024-YangLee", "seed": 42})
     assert r_sess.status_code == 200

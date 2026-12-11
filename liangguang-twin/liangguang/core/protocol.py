@@ -31,6 +31,8 @@ class Setting(Record):
     id: str = Field(min_length=1)
     label: str
     overrides: dict[str, dict[Literal["angle_deg"], FiniteFloat]]
+    # Programmable analyzer/source controls are independent of mechanical mount angles.
+    device_params: dict[str, dict[str, FiniteFloat | StrictInt | str | None | dict[str, list[FiniteFloat]]]] = Field(default_factory=dict)
     notes: str = ""
 
 
@@ -119,6 +121,33 @@ def validate_protocol(graph):
     _unique((s.id for s in protocol.settings), "setting ID")
     resolved = {}
     for s in protocol.settings:
+        for nid, controls in s.device_params.items():
+            allowed = {
+                "HOMODYNE": {"lo_phase_deg"},
+                "DELAY_LINE": {"phase_deg"},
+                "APD": {"time_gate_bin"},
+                "SLM": {"superposition_weights"},
+                "PPKTP": {"entangled_state"},
+            }
+            if nid not in nodes or set(controls) - allowed.get(nodes[nid].type.value, set()):
+                raise ValueError(f"Unknown programmable control on {nid} in {s.id}.")
+            for key, value in controls.items():
+                if key in ("lo_phase_deg", "phase_deg") and type(value) not in (float, int):
+                    raise ValueError(f"Expected a numeric phase on {nid}")
+                if key == "time_gate_bin" and value is not None and type(value) is not int:
+                    raise ValueError(f"Expected an integer time gate on {nid}")
+                if key == "entangled_state" and value not in (
+                    "psi_plus",
+                    "psi_minus",
+                    "phi_plus",
+                    "phi_minus",
+                    "separable",
+                ):
+                    raise ValueError(f"Unknown pair preparation on {nid}")
+                if key == "superposition_weights" and (
+                    not isinstance(value, dict) or not value or any(len(z) != 2 for z in value.values())
+                ):
+                    raise ValueError(f"Expected complex hologram coefficients on {nid}")
         angles = {}
         for key, override in s.overrides.items():
             pid = owner(key)

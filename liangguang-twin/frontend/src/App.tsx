@@ -441,6 +441,7 @@ export default function App() {
   };
 
   const loadablePaperIdSet = useMemo(() => new Set(paperTemplates.map((p) => p.paper_id)), [paperTemplates]);
+  const paperOnly = paperTemplates.filter(p => !presets.some(preset => preset.id === p.paper_id));
 
   const activeStageHighlightIds = useMemo(() => {
     if (activeStageId === null || !manufacturability) return null;
@@ -553,16 +554,16 @@ export default function App() {
                   value={presetId}
                   onChange={(e) => void handleSelectPresetOrWorkspace(e.target.value)}
                 >
-                  <optgroup label={`核心实验预设 (${presets.length})`}>
-                    {presets.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {paperTemplates.length > 0 && (
-                    <optgroup label={`2015–2026 论文光路 (${paperTemplates.length})`}>
-                      {paperTemplates.map((pt) => (
+                  {['core', 'multi_dof'].map(group => (
+                    <optgroup key={group} label={group === 'core' ? '核心实验预设' : '多自由度实验'}>
+                      {presets.filter(p => (p.group ?? 'core') === group).map(p => (
+                        <option key={p.id} value={p.id}>{p.name}</option>
+                      ))}
+                    </optgroup>
+                  ))}
+                  {paperOnly.length > 0 && (
+                    <optgroup label={`2015–2026 论文光路 (${paperOnly.length})`}>
+                      {paperOnly.map((pt) => (
                         <option key={pt.paper_id} value={pt.paper_id}>
                           {pt.name}
                         </option>

@@ -95,6 +95,8 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
     net = BenchNetwork(bench)
     wires, group, bandwidth, ops, det = {}, {}, {}, [], {}
     origin = {}
+    # Source attributes of unmodelled internal modes. H/V already scatter explicitly.
+    orbital, carrier_ghz, emission_fs = {}, {}, {}
     n = 0
     occupied = []
     explicit_modes = None
@@ -134,6 +136,9 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
         for port, count in zip(ports, counts):
             mode = allocate()
             wires[sid, port] = mode
+            orbital[mode] = integer(p.get(port + "_l", p.get("initial_l", 0)), -100000, 100000)
+            carrier_ghz[mode] = number(p.get(port + "_frequency_ghz", 0))
+            emission_fs[mode] = number(p.get(port+"_delay_fs", 0))
             group[mode], bandwidth[mode], origin[mode] = 0.0, None, mode
             occupied.extend([mode] * integer(count, 0, 4))
             pol = p.get(port + "_pol", p.get("initial_pol", "H"))
@@ -171,7 +176,13 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
                 and origin.get(b) in selected
             ):
                 candidate = (group[a] - group[b]) * 1000 / C_UM_PER_FS
-                candidate_overlap = _temporal_overlap(candidate, bandwidth.get(a), bandwidth.get(b))
+                ia, ib = origin[a], origin[b]
+                candidate += emission_fs[ia] - emission_fs[ib]
+                wa, wb = bandwidth.get(a), bandwidth.get(b)
+                sigmas = [_fwhm_nm_to_sigma_rad_per_fs(w or 3.0) for w in (wa, wb)]
+                detuning = 2 * math.pi * 1e-6 * (carrier_ghz[ia] - carrier_ghz[ib])
+                spectral = math.exp(-(detuning**2) / sum(s * s for s in sigmas))
+                candidate_overlap = _temporal_overlap(candidate, wa, wb)*spectral*(orbital[ia]==orbital[ib])
                 if delta is not None and abs(overlap - candidate_overlap) > 1e-9:
                     raise ValueError(
                         "Distinct pair overlaps at parallel recombiners require temporal modes"
@@ -280,3 +291,47 @@ def simulate_multiphoton_bench(bench: BenchState, n_photons: int | None = None):
             total_probability=sum(outcomes.values()),
         ),
     )
+
+
+def multidof_hom(delay_fs=0.0, pol_angle_deg=0.0, signal_l=0, idler_l=0, detuning_ghz=0.0, bandwidth_nm=3.0):
+    """Balanced HOM with independent pure internal modes and Gaussian spectra.
+
+    Both spectra have the same intensity FWHM. Detuning is an ordinary
+    frequency in GHz and delay is a relative arrival time in femtoseconds.
+    """
+    width = _fwhm_nm_to_sigma_rad_per_fs(number(bandwidth_nm, 1e-12))
+    dw = 2 * math.pi * number(detuning_ghz) * 1e-6
+    factors = dict(
+        pol=math.cos(math.radians(number(pol_angle_deg))) ** 2,
+        oam=float(integer(signal_l, -100000, 100000) == integer(idler_l, -100000, 100000)),
+        time=math.exp(-0.5 * (number(delay_fs) * width) ** 2),
+        freq=math.exp(-0.5 * (dw / width) ** 2),
+    )
+    overlap = math.prod(factors.values())
+    model = _processor(pcvl.Circuit(2).add(0, pcvl.BS.H()), pcvl.BasicState([1, 1]), overlap, None)
+    result = model.probs()["results"]
+    return dict(
+        factors=factors,
+        indistinguishability=overlap,
+        coincidence_probability=float(result.get(pcvl.BasicState([1, 1]), 0)),
+    )
+
+
+def ghz_pbs_fusion():
+    """PBS swaps the V rails of photons 2 and 3. Keep one photon in each spatial port."""
+    from itertools import product
+
+    def basis(spins):
+        return pcvl.BasicState([int(j == s) for s in spins for j in (0, 1)])
+
+    backend = pcvl.BackendFactory.get_backend("SLOS")
+    backend.set_circuit(pcvl.Circuit(8).add(0, pcvl.PERM([0, 1, 2, 5, 4, 3, 6, 7])))
+    amplitudes = defaultdict(complex)
+    for a, b in product((0, 1), repeat=2):
+        backend.set_input_state(basis((a, a, b, b)))
+        for s, amp in backend.evolve():
+            if all(s[i] + s[i + 1] == 1 for i in range(0, 8, 2)):
+                amplitudes[tuple(s[i] for i in range(1, 8, 2))] += complex(amp) / 2
+    prob = sum(abs(v) ** 2 for v in amplitudes.values())
+    fidelity = abs(amplitudes[(0,) * 4] + amplitudes[(1,) * 4]) ** 2 / (2 * prob)
+    return dict(backend="Perceval SLOS", fourfold_probability=prob, ghz_fidelity=fidelity)

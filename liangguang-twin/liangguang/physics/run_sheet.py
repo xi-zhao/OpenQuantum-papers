@@ -22,6 +22,23 @@ def _baseline(bench):
     protocol = base.graph_metadata.get("protocol", {})
     saved = protocol.pop("setting_baseline", {})
     active = protocol.pop("active_setting", None)
+    device_saved = protocol.pop("device_setting_baseline", {})
+    if device_saved or active is not None:
+        active_spec = next((s for s in protocol.get("settings", []) if s["id"] == active), {})
+        expected = active_spec.get("device_params", {})
+        if not isinstance(device_saved, dict) or set(device_saved) != set(expected):
+            raise ValueError("Invalid device setting baseline")
+        for nid, values in device_saved.items():
+            comp = base.get_component(nid)
+            if comp is None or not isinstance(values, dict) or set(values) != set(expected[nid]):
+                raise ValueError(f"Invalid device setting baseline on {nid}")
+            for key, original in values.items():
+                if not isinstance(original, list) or len(original) > 1:
+                    raise ValueError(f"Invalid saved {key} on {nid}")
+                if original:
+                    comp.params[key] = original[0]
+                else:
+                    comp.params.pop(key, None)
     if saved or active is not None:
         _, owners, _, settings = validate_protocol(bench_to_optical_graph(base))
         if not isinstance(active, str):
@@ -40,8 +57,10 @@ def _baseline(bench):
     return base
 
 
-def _expand(base, owners, changes):
+def _expand(base, owners, changes, device_params):
     trial = base.model_copy(deep=True)
+    for nid, values in device_params.items():
+        trial.get_component(nid).params.update(values)
     for pid, angle in changes.items():
         for n in owners[pid]:
             trial.get_component(n.node_id).params["angle_deg"] = angle
@@ -50,11 +69,18 @@ def _expand(base, owners, changes):
 
 def select_setting(bench, setting_id):
     base = _baseline(bench)
-    _, owners, _, settings = validate_protocol(bench_to_optical_graph(base))
+    protocol, owners, _, settings = validate_protocol(bench_to_optical_graph(base))
     if setting_id not in settings:
         raise ValueError(f"Unknown protocol setting {setting_id}.")
     changes = settings[setting_id]
-    trial = _expand(base, owners, changes)
+    devices = next(s.device_params for s in protocol.settings if s.id == setting_id)
+    trial = _expand(base, owners, changes, devices)
+    if devices:
+        saved = {}
+        for nid, values in devices.items():
+            original = base.get_component(nid).params
+            saved[nid] = {key: [original[key]] if key in original else [] for key in values}
+        trial.graph_metadata["protocol"]["device_setting_baseline"] = saved
     trial.graph_metadata["protocol"].update(
         active_setting=setting_id,
         setting_baseline={
@@ -122,7 +148,8 @@ def _compile(bench, board_size_mm, engine):
     previous = {o["physical_id"]: o["angle_deg"] for o in hardware if o["angle_deg"] is not None}
     schedule = [(s.id, s.label, s.notes) for s in protocol.settings] or [("snapshot", "当前快照", "")]
     for sid, label, notes in schedule:
-        trial = _expand(execution, owners, changes.get(sid, {}))
+        devices = next((s.device_params for s in protocol.settings if s.id == sid), {})
+        trial = _expand(execution, owners, changes.get(sid, {}), devices)
         trace = {}
         sim = engine.simulate(trial, full_precision=True, deterministic_counts=True, path_trace=trace)
         if sim.multidof:
@@ -193,6 +220,7 @@ def _compile(bench, board_size_mm, engine):
                 label=label,
                 notes=notes,
                 angles_deg=angles,
+                **({"device_params":devices} if devices else {}),
                 delta_deg=delta,
                 fixed_unchanged=fixed_ok,
                 integration_time_s=integration,
@@ -306,6 +334,18 @@ def render_run_sheet(sheet, fmt):
             f"积分 {s['integration_time_s']:g} s · ΔOPL {s['delta_opl_um']:g} μm · "
             f"固定件{'已核对' if s['fixed_unchanged'] else '冲突'} · {s['notes']}"
         )
+        if s.get("device_params"):
+            table(
+                ["器件", "参数", "设定"],
+                [
+                    (nid, key, val)
+                    for nid, params in s["device_params"].items()
+                    for key, val in params.items()
+                ],
+            )
+        detectors = s.get("multidof", {}).get("cv", {}).get("detectors", {})
+        if detectors:
+            table(["零拍探测器","均值","方差 (SNU)","实测"],[(nid,d["mean"],d["variance"],"") for nid,d in detectors.items()])
         angles = [(k, v, s["delta_deg"][k]) for k, v in s["angles_deg"].items()]
         half = (len(angles) + 1) // 2
         table(

@@ -7,6 +7,7 @@ and the *shared* exterior frequency bins of each modulator.
 
 from collections import defaultdict
 from functools import lru_cache
+from itertools import combinations
 from math import sqrt
 from typing import NamedTuple
 
@@ -25,6 +26,10 @@ from liangguang.core.types import (
 )
 from liangguang.physics._discrete_devices import EYE, Mode, integer, scatter
 from liangguang.physics._discrete_source import prepare_input
+from liangguang.physics.bench_network import number
+from liangguang.physics.photon_number import (
+    collected_tmsv, detector_statistics, pnrd_povm, source_statistics, tmsv_coincidence,
+)
 from liangguang.physics.engine import _dead_time_rate, calibrated_apd_qe
 from liangguang.physics.jones import (
     concurrence_two_qubit,
@@ -46,9 +51,9 @@ def requires_multidof(bench):
             or c.type == T.MIRROR
             and p.get("z_shift")
             or c.type == T.APD
-            and p.get("time_gate_bin") is not None
+            and (p.get("time_gate_bin") is not None or p.get("detector_mode") == "pnrd")
             or c.type == T.PPKTP
-            and ("input_terms" in p or "input_ensemble" in p)
+            and ("input_terms" in p or "input_ensemble" in p or p.get("source_kind") in ("wcs","tmsv","fock"))
             or c.type == T.PPKTP
             and any(p[k] != v for k, v in SOURCE_MODE_DEFAULTS.items() if k in p)
         ):
@@ -294,9 +299,9 @@ def simulate_multidof_bench(
     sources = [c for c in bench.components if c.type == T.PPKTP]
     result = SimulationResult(active_dofs=_active(bench, []))
     if any(c.type in (T.SQUEEZER, T.HOMODYNE) for c in bench.components):
-        result.warnings.append("Gaussian source and homodyne readout require the symplectic engine.")
-        result.multidof["simulation_available"] = False
-        return result
+        from .cv_gaussian import compile_and_simulate_cv_bench
+
+        return compile_and_simulate_cv_bench(bench, seed)
     if not sources:
         result.warnings.append("No PPKTP source on the bench.")
         return result
@@ -308,12 +313,26 @@ def simulate_multidof_bench(
     if len(params) != len(bench.components):
         raise ValueError("Duplicate component ID")
     p = params[src.id]
+    kind = p.get("source_kind")
+    stats = source_statistics(p) if kind in ("wcs", "tmsv", "fock") else None
+    if kind == "tmsv":
+        p.update(spdc_mode="entangled", entangled_state="separable")
+        src = src.model_copy(update={"params": p})
+    elif stats:
+        p["spdc_mode"] = "heralded"
     paired = p["spdc_mode"] == "entangled"
     result.spdc_mode = p["spdc_mode"]
     basis, ensemble, source_metrics = prepare_input(engine, src, p, paired)
+    if kind == "tmsv" and (len(ensemble) != 1 or np.linalg.matrix_rank(ensemble[0][1]) != 1):
+        raise ValueError("A single TMSV requires one signal and one idler mode")
     result.multidof.update(source_metrics)
     result.active_dofs = _active(bench, basis[0] + (basis[1] if paired else []))
     rate = p["pair_rate_hz"] * p["pump_power_mw"] / 10
+    if stats or any(c.params.get("detector_mode") == "pnrd" for c in bench.components):
+        result.active_dofs.append("photon_number")
+    if stats:
+        rate = number(p.get("pulse_rate_hz", rate), 0)
+        result.multidof["photon_number"] = stats
     int_time = max(1e-4, bench.integration_time_s if integration_time_s is None else integration_time_s)
     rng = np.random.default_rng(seed)
 
@@ -325,6 +344,10 @@ def simulate_multidof_bench(
     polarizations = defaultdict(lambda: np.zeros((2, 2), complex))
     hist = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
     arm_names = defaultdict(set)
+    collected = defaultdict(lambda: defaultdict(lambda: np.zeros((2, 2), complex)))
+    if kind == "tmsv":
+        left, _, right = np.linalg.svd(ensemble[0][1], full_matrices=False)
+        source_vectors = (left[:,0],right[0])
     gated = defaultdict(float)
     detected_signal = 0.0
     residuals = {}
@@ -356,6 +379,8 @@ def simulate_multidof_bench(
             gate = params[name]["time_gate_bin"]
             if gate is not None and gate != m.t:
                 continue
+            if kind == "tmsv":
+                collected[name][ray][:,idx] = a @ source_vectors[idx]
             grouped[arm].append((name, m, a))
             gated[name] += prob
             polarizations[name] += local
@@ -366,6 +391,22 @@ def simulate_multidof_bench(
                 signal_pol += local
             for field, key in (("oam_probs", m.ell), ("radial_p_probs", m.p), ("freq_bin_probs", m.f)):
                 hist[name][field][key] += prob
+    if kind == "tmsv":
+        # Use the actual collected and detected arm efficiencies unless the source
+        # specifies a separate herald or polarization-analyzer calibration.
+        effects = {
+            n: sum((t.conj().T @ t for t in collected[n].values()), np.zeros((2, 2), complex))
+            * calibrated_apd_qe(dets[n])
+            for n in dets
+        }
+        effective = {}
+        for idx, key in enumerate(("eta_a", "eta_b")):
+            effective[key] = min(1.0, float(sum(v[idx, idx].real for v in effects.values())))
+        diagnostics = source_statistics({"eta_i": effective["eta_b"], **effective, **p})
+        stats.update(
+            {k: diagnostics[k] for k in ("g2_heralded", "multipair_chsh_factor", "polarization_spdc")}
+        )
+        stats["arm_efficiencies"] = effective
     result.port_accounting["completeness_residual"] = max(residuals.values())
     result.energy_conserved = max(residuals.values()) < 1e-10
     result.total_detected_prob = detected_signal
@@ -404,7 +445,8 @@ def simulate_multidof_bench(
     duplicate_clicks = defaultdict(lambda: defaultdict(float))
     middle = defaultdict(float)
     output_pol = np.zeros((4, 4), complex)
-    if paired:
+    merged_tmsv = kind == "tmsv" and any(len(arms) > 1 for arms in arm_names.values())
+    if paired and not merged_tmsv:
         entries = {}
         time_pairs = defaultdict(lambda: defaultdict(float))
         for aid, ma, a in grouped["signal"]:
@@ -435,6 +477,14 @@ def simulate_multidof_bench(
         for (aid, bid), e in entries.items():
             scale = rate * calibrated_apd_qe(dets[aid]) * calibrated_apd_qe(dets[bid])
             e.true_rate_hz = e.exact_prob * scale
+            if kind == "tmsv":
+                a = min(1.0, gated[aid] * calibrated_apd_qe(dets[aid]))
+                b = min(1.0, gated[bid] * calibrated_apd_qe(dets[bid]))
+                click_pair = tmsv_coincidence(stats["strength"], a, b)
+                # A coincidence is a pair of detector triggers, even for PNRDs.
+                e.true_rate_hz = rate * click_pair
+                scale = e.true_rate_hz / e.exact_prob if e.exact_prob else 0.0
+                stats.setdefault("joint_threshold_probs", {})[f"{aid},{bid}"] = click_pair
             records = []
             for (ta, tb), mass in time_pairs[aid, bid].items():
                 n = counts(mass * scale * int_time)
@@ -493,6 +543,21 @@ def simulate_multidof_bench(
             photon[2] = two
         dark = params[name]["dark_count_hz"]
         signal = rate * (prob * qe - (two * qe**2 if params[name]["detector_mode"] == "threshold" else 0))
+        if stats:
+            if kind == "tmsv" and len(arm_names[name]) > 1:
+                measured = collected_tmsv(stats["strength"], effects[name], p["n_max"])
+            else:
+                measured = detector_statistics(kind, stats["strength"], min(1.0, prob * qe), p["n_max"])
+            stats["pnrd_vs_threshold"][name] = measured
+            photon = measured["photon_number_probs"]
+            signal = (
+                rate
+                * measured[
+                    "threshold_click" if params[name]["detector_mode"] == "threshold" else "mean_photons"
+                ]
+            )
+        elif params[name]["detector_mode"] == "pnrd":
+            photon = dict(enumerate(pnrd_povm(len(photon)-1, qe) @ list(photon.values())))
         total = _dead_time_rate(signal + dark, params[name]["dead_time_ns"])
         gate = params[name]["time_gate_bin"]
         live = total / (signal + dark) if signal + dark else 1.0
@@ -502,6 +567,8 @@ def simulate_multidof_bench(
                 clicks = v * qe
                 if params[name]["detector_mode"] == "threshold":
                     clicks -= duplicate_clicks[name][t] * qe**2
+                if stats:
+                    clicks = signal/rate * v/prob if prob and rate else 0.
                 time_counts[t] = counts(clicks * rate * int_time * live)
         observed_counts = sum(time_counts.values()) + counts(dark * int_time * live)
         result.apds.append(
@@ -529,4 +596,25 @@ def simulate_multidof_bench(
                 **hist[name],
             )
         )
+    if merged_tmsv:
+        # Once arms recombine, the trigger cannot label which photon arrived.
+        # For distinct APDs use inclusion-exclusion on the joint vacuum effect.
+        joint = stats["joint_threshold_probs"] = {}
+        for a, b in combinations(dets, 2):
+            union = collected_tmsv(stats["strength"], effects[a] + effects[b], 0)
+            click = max(
+                0.0,
+                sum(stats["pnrd_vs_threshold"][n]["threshold_click"] for n in (a, b))
+                - union["threshold_click"],
+            )
+            joint[f"{a},{b}"] = click
+            result.coincidences.append(
+                CoincidenceEntry(
+                    apd_a=a,
+                    apd_b=b,
+                    exact_prob=click,
+                    true_rate_hz=rate * click,
+                    counts=counts(rate * click * int_time),
+                )
+            )
     return result

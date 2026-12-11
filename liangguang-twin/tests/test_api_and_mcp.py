@@ -18,7 +18,7 @@ def test_fastapi_full_lifecycle(tmp_path: Path):
     assert client.get("/api/health").json()["core_equipment_count"] == 13
     assert client.get("/api/health").json()["equipment_count"] == 23
     assert len(client.get("/api/catalog").json()) == 23
-    assert len(client.get("/api/presets").json()) == 4
+    assert len(client.get("/api/presets").json()) == 12
     assert len(client.get("/api/tasks").json()) == 15
 
     # 1) Create challenge session & auto-solve with Physics Expert

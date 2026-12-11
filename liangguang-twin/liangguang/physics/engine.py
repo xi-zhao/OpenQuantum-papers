@@ -197,6 +197,11 @@ class QuantumOpticsEngine:
         preserve_paths: bool = False,
     ) -> SimulationResult:
         from liangguang.physics.multidof import requires_multidof, simulate_multidof_bench
+
+        if any(c.type in (ComponentType.SQUEEZER, ComponentType.HOMODYNE) for c in bench.components):
+            from .cv_gaussian import compile_and_simulate_cv_bench
+
+            return compile_and_simulate_cv_bench(bench, seed)
         if requires_multidof(bench):
             return simulate_multidof_bench(bench, seed, integration_time_s, deterministic_counts,
                 engine=self, blocked_incidence=blocked_incidence, path_trace=path_trace)

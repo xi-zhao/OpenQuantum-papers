@@ -938,7 +938,8 @@ def _bench_1m_continuous_ray():
 
 
 def run_level1_validation() -> dict[str, Any]:
-    """Execute all 13 Level 1 Independent Cross-Solver benchmarks."""
+    """Execute the independent Level 1 benchmarks."""
+    from .multidof_cross_solver import run_multidof_checks
     t0 = time.perf_counter()
     engine = QuantumOpticsEngine()
     checks = [
@@ -955,6 +956,7 @@ def run_level1_validation() -> dict[str, Any]:
         _bench_1k_quantum_switch_and_contextuality(engine),
         _bench_1l_unified_compilers(),
         _bench_1m_continuous_ray(),
+        *run_multidof_checks(),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
     return {

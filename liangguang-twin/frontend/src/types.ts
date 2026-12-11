@@ -205,6 +205,17 @@ export interface Observation {
 }
 
 export interface SimulationMeta {
+  multidof?: {
+    cv?: {
+      detectors: Record<string, { mean: number; variance: number; variance_db: number }>;
+      epr?: { duan_simon_normalized: number; reid_product: number; log_negativity: number };
+    };
+    photon_number?: {
+      g2_zero: number | null;
+      g2_heralded: number | null;
+      pnrd_vs_threshold: Record<string, { photon_number_probs: Record<string, number>; threshold_click: number; tail_probability: number }>;
+    };
+  };
   spdc_mode: string;
   total_detected_prob: number;
   energy_conserved: boolean;

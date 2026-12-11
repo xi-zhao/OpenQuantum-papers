@@ -211,10 +211,16 @@ def _coordinates(graph, beam_radius_mm):
         origins = {src for src, _ in exits}
         if (
             len(exits) != 2
-            or len(origins) != 2
+            or (
+                len(origins) == 1
+                and not all(
+                    nodes[n].params.get("span_z") and nodes[n].params.get("walkoff_axis") == "V"
+                    for n in origins
+                )
+            )
             or {port for _, port in exits} != {"o", "e"}
             or len({ids[n] for n in origins}) != 1
-            or len(entry_directions[dst, entry,dst_z]) != 1
+            or len(entry_directions[dst, entry, dst_z]) != 1
             or any(nodes[n].type != T.BD for n in origins)
         ):
             raise _SpatialConflict(dst, entry, exits)
