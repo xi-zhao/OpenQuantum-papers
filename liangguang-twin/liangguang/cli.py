@@ -21,7 +21,7 @@ from liangguang.trajectories.exporter import (
     export_raw_jsonl,
     export_sft_jsonl,
 )
-from liangguang.trajectories.store import TrajectoryStore, append_history
+from liangguang.trajectories.store import TrajectoryStore, append_history, atomic_write
 from liangguang.validation.runner import reference_value, run_full_validation
 
 app = typer.Typer(name="liangguang", help="量光孪生 (LiangGuang Twin) — Quantum Optics Digital Twin & RLVR CLI")
@@ -174,6 +174,44 @@ def paper_bench(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(directory / "paper_generalization_report.json")
+
+
+@app.command()
+def explore(
+    list_worlds: bool = typer.Option(False, "--list"),
+    arena: str = "arena_drift_polarimetry",
+    seed: int = typer.Option(42, min=0),
+    out: Path | None = None,
+):
+    """列出开放世界，或运行合成隐藏实验台的参考探索。"""
+    from liangguang.env.exploration import ARENAS, TITLES, list_arenas, run_reference_exploration_demo
+
+    if list_worlds:
+        for world in list_arenas():
+            typer.echo(f"{world['title']} ({world['arena_id']}) · {world['max_steps']} 步 · "
+                       f"{world['photon_budget']} 光子试次 · 强基线 {', '.join(world['strong_baselines'])}")
+        for action, title in TITLES.items():
+            typer.echo(f"{title}  {action}")
+        return
+    if arena not in ARENAS:
+        raise typer.BadParameter("未知世界，请用 --list 查看")
+    if out:
+        out = out.resolve()
+        if out.is_dir():
+            raise typer.BadParameter("--out 需要 JSON 文件路径")
+        try:
+            check_output(out.parent)
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+    trace = run_reference_exploration_demo(arena, seed)
+    typer.echo(f"{ARENAS[arena][0]} · 合成隐藏实验台 · 参考演练")
+    for row in trace["history"]:
+        typer.echo(f"{row['step_index']:2d} {row['human_title']}  {row['human_summary']} "
+                   f"剩余 {row['budget_remaining']['photon_trials']} 试次 · 奖励 {row['reward']:+g}")
+    last = trace["history"][-1]
+    typer.echo(f"最终裁决 {last['verdict_card']['verdict']} · 奖励 {last['reward']:+g}")
+    if out:
+        atomic_write(out, json.dumps(trace, ensure_ascii=False, indent=2))
 
 
 @app.command()

@@ -1,16 +1,10 @@
 import hashlib
 import json
-import os
-import re
-import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
-from time import monotonic, sleep
-from zipfile import ZipFile
 
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
@@ -194,72 +188,3 @@ async def test_discovery_tools_over_stdio(tmp_path):
             denied = await session.call_tool(name, inputs)
             assert denied.model_dump(by_alias=True)["isError"]
             assert "active blind episode" in denied.content[0].text
-
-
-def test_release_wheel_over_loopback(tmp_path):
-    build = tmp_path / "dist"
-    subprocess.run(["uv", "build", "--wheel", "--out-dir", str(build)], cwd=ROOT, check=True)
-    package = tmp_path / "wheel"
-    cwd = tmp_path / "empty"
-    cwd.mkdir()
-    with ZipFile(build / "liangguang_twin-2.0.0-py3-none-any.whl") as archive:
-        archive.extractall(package)
-        for ext in ("json", "md"):
-            name = f"{STEM}.{ext}"
-            assert archive.read(f"liangguang/_bundled/benchmarks/{name}") == (FROZEN / name).read_bytes()
-    # Have the child bind port zero, then publish its own port without a reservation race.
-    script = """
-import socket, sys
-from pathlib import Path
-sys.path.insert(0, sys.argv[1])
-from liangguang.api import server
-import uvicorn
-assert Path(server.__file__).resolve().is_relative_to(Path(sys.argv[1]))
-with socket.socket() as sock:
-    sock.bind(('127.0.0.1', 0))
-    Path(sys.argv[2]).write_text(str(sock.getsockname()[1]))
-    uvicorn.Server(uvicorn.Config(server.app, log_level='warning')).run(sockets=[sock])
-"""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("LIANGGUANG_")}
-    env["LIANGGUANG_DATA_DIR"] = str(tmp_path / "data")
-    portfile = tmp_path / "port"
-    proc = subprocess.Popen(
-        [sys.executable, "-I", "-c", script, str(package), str(portfile)], cwd=cwd, env=env
-    )
-    try:
-        limit = monotonic() + 60
-        with httpx.Client(trust_env=False) as client:
-            while True:
-                assert proc.poll() is None and monotonic() < limit, "Wheel server failed to start"
-                if portfile.exists() and (port := portfile.read_text()):
-                    url = f"http://127.0.0.1:{port}"
-                    try:
-                        root = client.get(url)
-                        break
-                    except httpx.ConnectError:
-                        pass
-                sleep(0.05)
-            assert root.status_code == 200
-            js = re.search(r'src="(/assets/[^"]+\.js)"', root.text)[1]
-            for path in (
-                js,
-                "/api/health",
-                "/api/discovery/tracks",
-                "/api/discovery/rehearsal",
-                "/api/benchmarks/paper-generalization",
-                "/api/rl/learning-proof",
-                "/api/frontier/benchmark/latest",
-                "/api/calibration/published-source-data",
-            ):
-                response = client.get(url + path)
-                assert response.status_code == 200, path
-                if path == js:
-                    assert "javascript" in response.headers["content-type"]
-                if path == "/api/health":
-                    assert response.json()["version"] == "2.0.0"
-                if path == "/api/discovery/rehearsal":
-                    assert response.json() == json.loads((FROZEN / f"{STEM}.json").read_bytes())
-    finally:
-        proc.terminate()
-        proc.wait(timeout=10)
-    assert not list(cwd.iterdir())

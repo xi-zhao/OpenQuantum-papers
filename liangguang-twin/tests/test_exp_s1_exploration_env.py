@@ -440,7 +440,7 @@ def test_wheel_reference_from_empty_directory(tmp_path):
     target = tmp_path / "package"
     with ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
         assert (
-            wheel.read("liangguang/_bundled/exploration/v2_exploration_traces.json")
+            wheel.read("liangguang/_bundled/benchmarks/v2_exploration_traces.json")
             == FROZEN.read_bytes()
         )
         wheel.extractall(target)

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { AdvancedOpticsView, type AdvancedSubTab } from './components/AdvancedOpticsView';
 import type { DesignKey, CustomDesignSpec } from './types';
+import { ExplorationView } from './components/ExplorationView';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CurriculumView } from './components/CurriculumView';
 import { InspectorPanel, type InspectorTabId } from './components/InspectorPanel';
@@ -9,6 +10,7 @@ import {
   ComponentGlyph,
   IconBench,
   IconBenchmark,
+  IconExplore,
   IconCurriculum,
   IconOptics,
   IconTrajectory,
@@ -34,7 +36,7 @@ import type {
   VerificationReport,
 } from './types';
 
-type PageId = 'bench' | 'advanced' | 'curriculum' | 'trajectories' | 'benchmarks' | 'validation';
+type PageId = 'bench' | 'exploration' | 'advanced' | 'curriculum' | 'trajectories' | 'benchmarks' | 'validation';
 
 const CATEGORY_ORDER = [
   { key: 'source_filter', title: '光源与滤波' },
@@ -377,11 +379,14 @@ export default function App() {
 
   const handleLoadDesign = async (key: DesignKey) => {
     const { bench } = await api.getFrontierDesign(key);
-    const sandbox = await api.createSession({ preset_id: 'blank', seed: key.seed, actor_type: 'human' });
-    const res = await api.importBench(sandbox.session_id, bench);
-    setSessionId(sandbox.session_id);
+    await openBench(bench, key.seed);
+  };
+
+  const openBench = async (bench: BenchState, sourceSeed = 42) => {
+    const res = await api.fromBench(bench, sourceSeed);
+    setSessionId(res.session_id);
     setMode('sandbox');
-    setSeed(key.seed);
+    setSeed(sourceSeed);
     setPresetId('blank');
     setObs(res.observation);
     setVerification(res.verification);
@@ -457,6 +462,9 @@ export default function App() {
         <nav className="nav-tabs" aria-label="主工作区切换">
           <button className={`nav-tab ${page === 'bench' ? 'active' : ''}`} onClick={() => setPage('bench')}>
             <IconBench /> 实验台
+          </button>
+          <button className={`nav-tab ${page === 'exploration' ? 'active' : ''}`} onClick={() => setPage('exploration')}>
+            <IconExplore /> Agent 探索
           </button>
           <button className={`nav-tab ${page === 'advanced' ? 'active' : ''}`} onClick={() => setPage('advanced')}>
             <IconOptics /> 前沿光学与标定
@@ -944,6 +952,8 @@ export default function App() {
           }}
         />
       )}
+
+      {page === 'exploration' && <ExplorationView onOpen={openBench} />}
 
       {page === 'trajectories' && (
         <TrajectoriesView onOpenTrajectoryOnBench={(epId, stepIdx) => void handleOpenTrajectoryOnBench(epId, stepIdx)} />

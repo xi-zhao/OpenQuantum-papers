@@ -1,4 +1,5 @@
 import type {
+  ExplorationArena, ExplorationSessionSummary, ExplorationTrace,
   ContinuousRayResult, RayPreset,
   AlignmentGuide, DualBlueprint, FrontierReport, DesignKey, LearningProof, PaperReport, DiscoverySummary,
   BenchState,
@@ -52,6 +53,20 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  explorationArenas: () => request<ExplorationArena[]>('/api/exploration/arenas'),
+  explorationTraces: () => request<{ traces: ExplorationTrace[] }>('/api/exploration/traces/latest'),
+  explorationSessions: (signal: AbortSignal) =>
+    request<ExplorationSessionSummary[]>('/api/exploration/sessions', { signal }),
+  explorationSession: (id: string, signal: AbortSignal) =>
+    request<ExplorationTrace>(`/api/exploration/sessions/${id}?compact=false`, { signal }),
+  startExploration: (arena_id: string) =>
+    request<{ session_id: string }>('/api/exploration/sessions', { method: 'POST', body: JSON.stringify({ arena_id }) }),
+  runExploration: (id: string) =>
+    request<ExplorationTrace>(`/api/exploration/sessions/${id}/run-demo`, { method: 'POST' }),
+  explorationTopology: (bench: BenchState, signal: AbortSignal) =>
+    request<{ source: string; target: string }[]>('/api/exploration/topology', { method: 'POST', body: JSON.stringify({ bench }), signal }),
+  fromBench: (bench: BenchState, seed = 42) =>
+    request<SessionResponse>(`/api/sessions/from-bench?seed=${seed}`, { method: 'POST', body: JSON.stringify({ bench }) }),
   continuousRay: (preset: RayPreset, params: Record<string, number>, signal: AbortSignal) =>
     request<ContinuousRayResult>('/api/physics/continuous-ray', {
       method: 'POST', body: JSON.stringify({ preset, params }), signal,

@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 import json
 from threading import BoundedSemaphore, Lock
@@ -36,6 +37,7 @@ class Session:
     public: dict
     compact_observation: dict
     compact_default: bool = False
+    created_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
     busy: bool = False
     lock: Lock = field(default_factory=Lock)
 
@@ -95,6 +97,23 @@ class ExplorationSessions:
                 del self._items[oldest]
             self._items[sid] = session
         return session.view(sid, compact)
+
+    def summaries(self):
+        with self._lock:
+            self._expire()
+            rows = []
+            for sid, session in self._items.items():
+                with session.lock:
+                    obs = session.public["observation"]
+                    history = session.public["history"]
+                    card = history[-1]["verdict_card"] if history else None
+                    rows.append(dict(
+                        session_id=sid, arena_id=obs["arena_id"], step_index=obs["step_index"],
+                        done=session.public["done"], budget_remaining=obs["budget_remaining"].copy(),
+                        photon_budget=session.lab.photon_budget, verdict=card["verdict"] if card else None,
+                        created_at=session.created_at,
+                    ))
+            return sorted(rows, key=lambda row: row["created_at"], reverse=True)
 
     def _lookup(self, sid):
         self._expire()
@@ -161,8 +180,7 @@ DEFAULT_SERVICE = ExplorationSessions()
 
 
 def latest_traces():
-    override, bundled, source = frozen_dirs()
-    for directory in (override, bundled.parent / "exploration", source):
+    for directory in frozen_dirs():
         path = directory / TRACE_NAME
         if path.is_file():
             return json.loads(path.read_bytes())

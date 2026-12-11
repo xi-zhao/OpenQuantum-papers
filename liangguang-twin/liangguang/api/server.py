@@ -24,6 +24,7 @@ from liangguang.paths import data_dir
 from liangguang.agents.baselines import create_agent
 from liangguang.agents.benchmark import run_benchmark
 from liangguang.core.optical_graph import OpticalGraph
+from liangguang.discovery.novelty import edges as optical_edges
 from liangguang.physics.layout import compiled_payload, dual_blueprint
 from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import Action, ActionType, BenchState, ComponentType
@@ -335,6 +336,10 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     @app.get("/api/exploration/arenas")
     def exploration_arenas():
         return list_arenas()
+
+    @app.get("/api/exploration/sessions")
+    def exploration_sessions():
+        return exploration.summaries()
 
     @app.post("/api/exploration/sessions")
     def exploration_start(config: ExplorationConfig, compact: bool = False):
@@ -1003,21 +1008,34 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             raise HTTPException(status_code=400, detail=f"Trajectory '{episode_id}' has no recorded steps.")
         idx = (len(traj.steps) - 1) if step_idx is None else max(0, min(step_idx, len(traj.steps) - 1))
         bench = traj.steps[idx].bench_snapshot.model_copy(deep=True)
-        env = LiangGuangEnv()
-        env.reset(preset_id="blank", seed=traj.seed, actor_type="human", model_name=f"from-{traj.model_name}")
-        env.bench = bench
-        env.last_sim = env.engine.simulate(env.bench, seed=traj.seed)
-        with session_lock:
-            forbid_blind_access()
-            register(env)
-        obs = env.observe()
         return {
-            "session_id": env.episode_id,
+            **sandbox_from_bench(bench, traj.seed, f"from-{traj.model_name}"),
             "source_episode_id": episode_id,
             "source_task_id": traj.task_id,
             "source_model_name": traj.model_name,
+        }
+
+    @app.post("/api/exploration/topology")
+    def exploration_topology(req: ImportBenchRequest):
+        edges = explore(optical_edges, req.bench)
+        return [dict(source=edge.src_node, target=edge.dst_node) for edge in edges]
+
+    @app.post("/api/sessions/from-bench")
+    def session_from_bench(req: ImportBenchRequest, seed: int = Query(42, ge=0)):
+        forbid_blind_access()
+        return explore(sandbox_from_bench, req.bench, seed, "exploration-replay")
+
+    def sandbox_from_bench(bench, seed, model_name):
+        env = LiangGuangEnv()
+        obs = env.reset(sandbox_bench=bench, seed=seed, actor_type="human", model_name=model_name)
+        verification = env.verify()
+        with session_lock:
+            forbid_blind_access()
+            register(env)
+        return {
+            "session_id": env.episode_id,
             "observation": obs.model_dump(),
-            "verification": env.verify().model_dump(),
+            "verification": verification.model_dump(),
             "simulation_meta": {} if env.task.spec.hide_exact_probs else {
                 "spdc_mode": env.last_sim.spdc_mode,
                 "total_detected_prob": env.last_sim.total_detected_prob,

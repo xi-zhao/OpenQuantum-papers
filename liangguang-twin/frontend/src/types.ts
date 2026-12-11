@@ -52,6 +52,7 @@ export interface ComponentSpec {
 }
 
 export interface BenchState {
+  graph_metadata?: Record<string, unknown>;
   width: number;
   height: number;
   grid_pitch_mm: number;
@@ -1113,4 +1114,43 @@ export interface DiscoverySummary {
   evidence_status: string;
   scope: string;
   campaigns: DiscoveryCampaign[];
+}
+
+export interface ExplorationArena {
+  arena_id: string;
+  title: string;
+  photon_budget: number;
+}
+export interface ExplorationSessionSummary {
+  session_id: string;
+  arena_id: string;
+  step_index: number;
+  done: boolean;
+  budget_remaining: { photon_trials: number; steps: number };
+  photon_budget: number;
+  verdict: string | null;
+  created_at: string;
+}
+export interface ExplorationStep {
+  step_index: number;
+  human_title: string;
+  human_summary: string;
+  action: { action_type: string };
+  budget_remaining: ExplorationSessionSummary['budget_remaining'];
+  reward: number;
+  bench_snapshot: BenchState;
+  metric_snapshot: { candidate_mse: number | null; best_baseline_mse: number | null; best_baseline?: string };
+  intervention_diff: null | {
+    intervention_type: string; metric: string; signed_delta: number;
+    baseline_reading: Record<string, unknown>; intervened_reading: Record<string, unknown>;
+  };
+  result: { error_code?: string; hypothesis_id?: number; statement?: string; predicted_interval?: number[]; expected_sign?: number };
+  falsification_gates: Record<string, { passed: boolean; status?: string; reason: string }>;
+  verdict_card: null | { verdict: string; reason: string; seal_sha256?: string;
+    paired_stats?: Record<string, { relative_improvement_mean: number; lcb_95: number }> };
+}
+export interface ExplorationTrace {
+  observation: { arena_id: string; budget_remaining: ExplorationStep['budget_remaining']; current_bench_summary: { bench: BenchState } };
+  history: ExplorationStep[];
+  done: boolean;
 }

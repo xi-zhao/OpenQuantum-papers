@@ -44,6 +44,7 @@ def check_unpacked_wheel():
     assert js.status_code == 200 and "javascript" in js.headers["content-type"]
     health = client.get("/api/health")
     assert health.status_code == 200 and health.json()["total_tasks_count"] == 21
+    assert health.json()["version"] == "2.1.0"
     report = client.get("/api/frontier/benchmark/latest")
     assert report.status_code == 200
     rows = report.json()["rows"]
@@ -65,7 +66,7 @@ def test_isolated_wheel(tmp_path):
     with ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
         wheel.extractall(unpacked)
         resources = {p.split("/")[-1] for p in wheel.namelist() if "/_bundled/benchmarks/" in p}
-        assert resources == {f"{name}.{ext}" for name in ("rl_learning_proof", "l5_ablation_report", "paper_generalization_report", "v2_discovery_rehearsal") for ext in ("md", "json")}
+        assert resources == {f"{name}.{ext}" for name in ("rl_learning_proof", "l5_ablation_report", "paper_generalization_report", "v2_discovery_rehearsal") for ext in ("md", "json")} | {"v2_exploration_traces.json"}
     cwd = tmp_path / "empty"
     cwd.mkdir()
     data = tmp_path / "volume"

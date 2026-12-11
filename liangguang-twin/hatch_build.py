@@ -11,6 +11,10 @@ class StudioBuildHook(BuildHookInterface):
             build_data.setdefault("force_include", {})[str(Path(self.root) / "data/published_source_data")] = (
                 "liangguang/_bundled/published_source_data"
             )
+            name = "v2_exploration_traces.json"
+            build_data["force_include"][str(Path(self.root) / "data/benchmarks" / name)] = (
+                f"liangguang/_bundled/benchmarks/{name}"
+            )
             for stem in ("rl_learning_proof", "paper_generalization_report", "v2_discovery_rehearsal"):
                 for extension in ("json", "md"):
                     name = f"{stem}.{extension}"

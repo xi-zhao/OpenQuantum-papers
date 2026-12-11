@@ -176,8 +176,12 @@ class LiangGuangEnv:
         model_name: str = "unknown",
         bench_size: tuple[int, int] | None = None,
         custom_spec: CustomDesignSpec | dict | None = None,
+        *,
+        sandbox_bench: BenchState | None = None,
     ) -> Observation:
         """Reset environment to either a parameterized RLVR task or a free-build sandbox preset."""
+        if sandbox_bench is not None and any(v is not None for v in (custom_spec, task_id, preset_id, bench_size)):
+            raise ValueError("Choose a sandbox snapshot or a reset preset/task")
         if custom_spec is not None and (task_id or preset_id or bench_size):
             raise ValueError("Choose one custom design, curriculum task, or sandbox preset")
         if bench_size is not None and (task_id or tuple(bench_size) not in {(16, 9), (24, 9), (28, 9), (32, 12), (36, 14)}):
@@ -205,8 +209,8 @@ class LiangGuangEnv:
             self.task = custom_task or build_task_instance(task_id, seed=self.seed)
             self.bench = self.task.initial_bench.model_copy(deep=True)
         else:
-            pid = preset_id or "quantum_walk_3step"
-            bench = build_preset(pid)
+            pid = preset_id or ("snapshot" if sandbox_bench is not None else "quantum_walk_3step")
+            bench = sandbox_bench.model_copy(deep=True) if sandbox_bench is not None else build_preset(pid)
             if bench_size is not None:
                 width, height = bench_size
                 if any(c.x >= width or c.y >= height for c in bench.components):

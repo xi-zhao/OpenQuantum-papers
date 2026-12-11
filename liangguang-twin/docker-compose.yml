@@ -3,7 +3,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: liangguang-twin:2.0.0
+    image: liangguang-twin:2.1.0
     ports:
       - "127.0.0.1:8000:8000"
     volumes:

@@ -182,3 +182,9 @@ export function IconOptics({ size = 15 }: { size?: number }) {
     </svg>
   );
 }
+
+export function IconExplore() {
+  return <svg width="15" height="15" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+    <path d="M2 10h6l6-6m-6 6 6 6" /><circle cx="15.5" cy="3.5" r="2" /><circle cx="15.5" cy="16.5" r="2" />
+  </svg>;
+}
