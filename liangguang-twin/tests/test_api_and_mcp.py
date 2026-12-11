@@ -15,8 +15,9 @@ def test_fastapi_full_lifecycle(tmp_path: Path):
     app = create_app(trajectory_dir=tmp_path / "trajs")
     client = TestClient(app)
 
-    assert client.get("/api/health").json()["equipment_count"] == 13
-    assert len(client.get("/api/catalog").json()) == 13
+    assert client.get("/api/health").json()["core_equipment_count"] == 13
+    assert client.get("/api/health").json()["equipment_count"] == 23
+    assert len(client.get("/api/catalog").json()) == 23
     assert len(client.get("/api/presets").json()) == 4
     assert len(client.get("/api/tasks").json()) == 15
 
@@ -68,7 +69,7 @@ def test_mcp_server_tools_end_to_end(tmp_path: Path, monkeypatch):
     tasks = json.loads(mcp_srv.list_tasks())
     assert len(tasks) == 15
     equip = json.loads(mcp_srv.list_equipment())
-    assert len(equip) == 13
+    assert len(equip) == 23
 
     started = json.loads(mcp_srv.reset_episode(task_id="l2_state_prep_from_scratch", seed=42, model_name="mcp-test"))
     sid = started["session_id"]

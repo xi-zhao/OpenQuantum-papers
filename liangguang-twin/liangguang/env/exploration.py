@@ -766,7 +766,7 @@ class ScientificExplorationEnv:
                 action = dict(
                     action,
                     params=dict(
-                        payload, bench=payload["bench"].model_dump(mode="json")
+                        payload, bench=payload["bench"].evidence_snapshot(mode="json")
                     ),
                 )
             if len(json.dumps(action, allow_nan=False)) > 64000:

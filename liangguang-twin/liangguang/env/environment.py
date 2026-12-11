@@ -54,7 +54,7 @@ def _utc_now() -> str:
 
 
 def _bench_hash(bench: BenchState) -> str:
-    raw = json.dumps(bench.sanitized().model_dump(), sort_keys=True, separators=(",", ":"))
+    raw = json.dumps(bench.sanitized().evidence_snapshot(), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -400,7 +400,8 @@ class LiangGuangEnv:
 
         editing = at in {ActionType.PLACE_COMPONENT, ActionType.SET_PARAM, ActionType.BATCH_EDIT}
         guarded = spec.tier == TaskTier.L5 and editing
-        previous = self.bench.model_copy(deep=True) if guarded else None
+        modifies_bench = editing or at in (ActionType.MOVE_COMPONENT, ActionType.REMOVE_COMPONENT, ActionType.ROTATE_COMPONENT)
+        previous = self.bench.model_copy(deep=True) if modifies_bench else None
         layout_conflicts = []
         try:
             if rejection:
@@ -482,9 +483,10 @@ class LiangGuangEnv:
                 ctype = ComponentType(str(p["type"]))
                 x = int(p["x"])
                 y = int(p["y"])
+                z = int(p.get("z", 0))
                 if not (0 <= x < self.bench.width and 0 <= y < self.bench.height):
                     raise ValueError(f"Position ({x}, {y}) out of breadboard bounds.")
-                if any(c.x == x and c.y == y for c in self.bench.components):
+                if any((c.x, c.y, c.z) == (x, y, z) for c in self.bench.components):
                     raise ValueError(f"Cell ({x}, {y}) is already occupied.")
                 if not self._is_sandbox():
                     rem = self._remaining_component_budget()
@@ -501,7 +503,7 @@ class LiangGuangEnv:
                     type=ctype,
                     label=str(p.get("label") or f"{ctype.value} ({x},{y})"),
                     x=x,
-                    y=y,
+                    y=y, z=z,
                     params=merged_params,
                 )
                 self.bench.components.append(comp)
@@ -527,9 +529,12 @@ class LiangGuangEnv:
                     raise ValueError(f"Component '{cid}' is locked and cannot be moved.")
                 if not (0 <= nx < self.bench.width and 0 <= ny < self.bench.height):
                     raise ValueError(f"Target ({nx}, {ny}) out of bounds.")
-                if any(c.x == nx and c.y == ny and c.id != cid for c in self.bench.components):
+                nz = int(p.get("z", comp.z))
+                if not -8 <= nz <= 8:
+                    raise ValueError("Height outside [-8, 8]")
+                if any((c.x, c.y, c.z) == (nx, ny, nz) and c.id != cid for c in self.bench.components):
                     raise ValueError(f"Target ({nx}, {ny}) already occupied.")
-                comp.x, comp.y = nx, ny
+                comp.x, comp.y, comp.z = nx, ny, nz
                 msg = f"Moved '{cid}' to ({nx}, {ny})."
 
             elif at == ActionType.SET_PARAM:
@@ -595,9 +600,10 @@ class LiangGuangEnv:
                         if kind in ("place", "place_component"):
                             ctype = ComponentType(str(op["type"]))
                             x, y = int(op["x"]), int(op["y"])
+                            z = int(op.get("z", 0))
                             if not (0 <= x < self.bench.width and 0 <= y < self.bench.height):
                                 raise ValueError(f"op[{idx}] place ({x},{y}) out of breadboard bounds.")
-                            if any(c.x == x and c.y == y for c in self.bench.components):
+                            if any((c.x, c.y, c.z) == (x, y, z) for c in self.bench.components):
                                 raise ValueError(f"op[{idx}] cell ({x},{y}) already occupied.")
                             if not self._is_sandbox():
                                 rem = self._remaining_component_budget()
@@ -615,7 +621,7 @@ class LiangGuangEnv:
                                     type=ctype,
                                     label=str(op.get("label") or f"{ctype.value} ({x},{y})"),
                                     x=x,
-                                    y=y,
+                                    y=y, z=z,
                                     params=merged,
                                 )
                             )
@@ -643,9 +649,12 @@ class LiangGuangEnv:
                                 raise ValueError(f"op[{idx}] component '{cid}' is locked.")
                             if not (0 <= nx < self.bench.width and 0 <= ny < self.bench.height):
                                 raise ValueError(f"op[{idx}] target ({nx},{ny}) out of bounds.")
-                            if any(c.x == nx and c.y == ny and c.id != cid for c in self.bench.components):
+                            nz = int(op.get("z", comp.z))
+                            if not -8 <= nz <= 8:
+                                raise ValueError("Height outside [-8, 8]")
+                            if any((c.x, c.y, c.z) == (nx, ny, nz) and c.id != cid for c in self.bench.components):
                                 raise ValueError(f"op[{idx}] target ({nx},{ny}) already occupied.")
-                            comp.x, comp.y = nx, ny
+                            comp.x, comp.y, comp.z = nx, ny, nz
                         elif kind in ("remove", "remove_component"):
                             cid = str(op["component_id"])
                             comp = self.bench.get_component(cid)
@@ -812,7 +821,14 @@ class LiangGuangEnv:
             self._counts_available = False
             # In hide_exact_probs tasks, only update beam geometry on manipulation actions without giving free high-count readouts
             sim_t = 0.005 if (spec.hide_exact_probs and at not in (ActionType.MEASURE_COUNTS, ActionType.MEASURE_COINCIDENCE)) else self.bench.integration_time_s
-            self.last_sim = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=sim_t)
+            try:
+                self.last_sim = self.engine.simulate(self.bench, seed=step_seed, integration_time_s=sim_t)
+            except (ValueError, KeyError, TypeError, OverflowError) as exc:
+                if previous is None:
+                    raise
+                self.bench = previous
+                action_ok = False
+                msg = str(exc)
 
         self.last_action_result = {"ok": action_ok, "action_type": at.value, "message": msg}
 

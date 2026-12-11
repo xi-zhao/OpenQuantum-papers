@@ -274,11 +274,11 @@ def run_discovery_campaign(contract, inventory, *, seeds=(42, 101), max_evals=No
             fits.append(score(b, "selection"))
         idx = min(range(len(fits)), key=lambda i: fits[i]["mse"])
         baselines[name] = dict(
-            bench=variants[idx].model_dump(),
+            bench=variants[idx].evidence_snapshot(),
             tuning=fits,
             selected_index=idx,
             selection_mse=fits[idx]["mse"],
-            variant_hashes=[digest(v.model_dump()) for v in variants],
+            variant_hashes=[digest(v.evidence_snapshot()) for v in variants],
         )
     strongest = min(baselines, key=lambda k: baselines[k]["selection_mse"])
     control = BenchState.model_validate(baselines[strongest]["bench"])
@@ -316,7 +316,7 @@ def run_discovery_campaign(contract, inventory, *, seeds=(42, 101), max_evals=No
                 error = None
             else:
                 b, moves, error = generator.propose(rng, contract.detector_budget)
-            row = dict(index=idx, bench=b.model_dump(), moves=moves)
+            row = dict(index=idx, bench=b.evidence_snapshot(), moves=moves)
             pool.append(row)
             try:
                 if error:

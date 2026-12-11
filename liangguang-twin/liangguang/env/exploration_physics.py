@@ -44,7 +44,7 @@ ENGINE = QuantumOpticsEngine()
 
 
 def snapshot(bench):
-    return bench.model_dump(
+    return bench.evidence_snapshot(
         mode="json", exclude={"components": {"__all__": {"hidden_params"}}}
     )
 

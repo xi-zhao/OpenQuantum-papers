@@ -33,6 +33,16 @@ from liangguang.physics.lab_engineering import _hardware_mount_spec, generate_al
 
 # Real commercial optical mount footprints on 25 mm M6 grid: (axial_mm, transverse_mm, mount_label)
 _MOUNT_FOOTPRINT_MM: dict[ComponentType, tuple[float, float, str]] = {
+    ComponentType.QPLATE: (32., 32., "Thorlabs RSP 系列旋转架 / M6 转接底座（设计预留）"),
+    ComponentType.SLM: (65., 50., "M6 空间调制面板座（设计预留）"),
+    ComponentType.DOVE: (50., 32., "棱镜滚转座 / Thorlabs KM100PM 类平台（设计预留）"),
+    ComponentType.OAM_SORTER: (64., 50., "M6 模式变换镜组（设计预留）"),
+    ComponentType.DELAY_LINE: (75., 50., "M6 光纤延迟线接口 / 自由空间可配 Newport 9848 回射架（接口预留）"),
+    ComponentType.EOM: (55., 32., "M6 电光晶体座（设计预留）"),
+    ComponentType.PULSE_SHAPER: (75., 50., "M6 光纤整形器接口（设计预留）"),
+    ComponentType.WDM: (40., 32., "M6 光栅精调镜架（设计预留）"),
+    ComponentType.SQUEEZER: (75., 50., "M6 温控参量腔（设计预留）"),
+    ComponentType.HOMODYNE: (65., 50., "M6 平衡接收头（设计预留）"),
     ComponentType.PPKTP: (32.0, 32.0, "TEC 温控炉 32×32 mm (紧凑型)"),
     ComponentType.DM: (18.0, 30.0, "KM100 45° 镜架 Ø30 mm"),
     ComponentType.IF: (12.0, 28.0, "LMR1 滤光片座 Ø28 mm"),
@@ -49,6 +59,16 @@ _MOUNT_FOOTPRINT_MM: dict[ComponentType, tuple[float, float, str]] = {
 }
 
 _CLEAR_APERTURE_RADIUS_MM: dict[ComponentType, float] = {
+    ComponentType.QPLATE: 8.,
+    ComponentType.SLM: 6.,
+    ComponentType.DOVE: 5.,
+    ComponentType.OAM_SORTER: 6.,
+    ComponentType.DELAY_LINE: 5.,
+    ComponentType.EOM: 2.,
+    ComponentType.PULSE_SHAPER: 4.,
+    ComponentType.WDM: 5.,
+    ComponentType.SQUEEZER: 3.,
+    ComponentType.HOMODYNE: 3.,
     ComponentType.PPKTP: 2.0,
     ComponentType.DM: 11.5,
     ComponentType.IF: 11.5,
@@ -143,10 +163,99 @@ def _apply_placed_paths(bench, layout, arrivals):
             ray.geom_opl_um = 1000 * (_N_AIR_810 * length_mm + trim_mm)
 
 
+def _discrete_opl(bench, layout):
+    """Compare nominal group paths within each source arm on the placed graph.
+
+    Programmed delays define the intended time slots. The residual is measured
+    relative to that bin delay, so a deliberately unbalanced temporal analyser
+    can still have matched paths within its selected arrival slot.
+    """
+    from graphlib import TopologicalSorter
+    from liangguang.core.optical_graph import bench_to_optical_graph
+    from liangguang.physics.optical_path import material_paths_mm
+
+    graph = bench_to_optical_graph(bench)
+    nodes = {c.id: c for c in bench.components}
+    axes = {node: pt for o in layout.physical_optics for node, pt in zip(o.logical_node_ids, o.beam_axes_mm)}
+    if not axes:
+        axes = {
+            c.id: (bench.grid_pitch_mm * c.x, bench.grid_pitch_mm * c.y, bench.beam_height_mm + 4 * c.z)
+            for c in bench.components
+        }
+    fwhm = min(
+        (c.params.get("fwhm_nm", 3) for c in bench.components if c.type == ComponentType.IF), default=3.0
+    )
+    tolerance = coherence_length_um(810, fwhm)
+    predecessors = defaultdict(list)
+    order = TopologicalSorter()
+    for e in graph.edges:
+        predecessors[e.dst_node].append(e)
+        order.add(e.dst_node, e.src_node)
+    # Bound each connected family's path length with dynamic programming.
+    bounds = {}
+    for dst in order.static_order():
+        for e in predecessors[dst]:
+            source = nodes[e.src_node]
+            key = source.id, e.arm, source.z if e.src_z is None else e.src_z
+            if source.type in (ComponentType.PPKTP, ComponentType.SQUEEZER):
+                bounds[key] = np.zeros((2, 2))
+            if key not in bounds:
+                continue
+            direction = 0 if abs(source.x - nodes[dst].x) >= abs(source.y - nodes[dst].y) else 1
+            length = abs(axes[dst][direction] - axes[source.id][direction]) * _N_AIR_810
+            if source.type == ComponentType.MIRROR:
+                length += mirror_delay_mm(source)
+            _, substrate = material_paths_mm(source, e.src_port == "e")
+            lengths = bounds[key] + 1000 * np.array([length, length + substrate])
+            dest = dst, e.arm, nodes[dst].z if e.dst_z is None else e.dst_z
+            if dest in bounds:
+                lengths = np.stack(
+                    (np.minimum(lengths[0], bounds[dest][0]), np.maximum(lengths[1], bounds[dest][1]))
+                )
+            bounds[dest] = lengths
+    reports = []
+    for c in bench.components:
+        if c.type not in (ComponentType.APD, ComponentType.HOMODYNE):
+            continue
+        arrivals = [v for (node, arm, z), v in bounds.items() if node == c.id]
+        geom, total = np.max([v[1] - v[0] for v in arrivals], axis=0) if arrivals else (0.0, 0.0)
+        matched = bool(arrivals and total <= tolerance)
+        reports.append(
+            dict(
+                detector_id=c.id,
+                label=c.label or c.id,
+                total_matched=matched,
+                status="matched" if matched else "mismatched" if arrivals else "unreachable",
+                geom_matched=bool(arrivals and geom <= tolerance),
+                delta_geom_um=float(geom),
+                delta_total_um=float(total),
+                coherence_length_um=tolerance,
+            )
+        )
+    matched = bool(reports and all(r["total_matched"] for r in reports))
+    return dict(
+        geometry_basis="placed_discrete_arm_path_bounds",
+        filter_fwhm_nm=fwhm,
+        all_matched=matched,
+        geom_all_matched=bool(reports and all(r["geom_matched"] for r in reports)),
+        coherence_length_um=tolerance,
+        opl_status="matched" if matched else "mismatched",
+        max_geom_mismatch_um=max((r["delta_geom_um"] for r in reports), default=0.0),
+        max_total_mismatch_um=max((r["delta_total_um"] for r in reports), default=0.0),
+        detector_reports=reports,
+        mismatched_segments=[],
+        recommendations=[],
+    )
+
+
 def analyze_multipath_opl(
     bench: BenchState, *, max_rays: int = 2400, max_hops: int = 72, layout=None
 ) -> dict[str, Any]:
     from liangguang.core.optical_graph import bench_to_optical_graph
+
+    from liangguang.physics.multidof import requires_multidof
+    if requires_multidof(bench):
+        return _discrete_opl(bench, layout or _placed_layout(bench))
 
     trace = {}
     engine = QuantumOpticsEngine(max_hops=max_hops, intensity_cutoff=0.0, max_rays=max_rays)
@@ -465,6 +574,10 @@ def build_assembly_plan(bench: BenchState, *, mounts=None) -> list[dict[str, Any
 
     # Put PPBS (PBS with t_h/t_v) in Stage 3 (interferometer core) rather than Stage 2
     def _stage_for(comp: ComponentSpec) -> int:
+        if comp.type == ComponentType.SQUEEZER:
+            return 1
+        if comp.type == ComponentType.HOMODYNE:
+            return 5
         if comp.type == ComponentType.PBS and ("t_h" in comp.params or "t_v" in comp.params):
             return 3
         for sid, _t, _s, _chk, types in stage_defs:
@@ -497,7 +610,7 @@ def build_assembly_plan(bench: BenchState, *, mounts=None) -> list[dict[str, Any
                     "position_mm": {
                         "x": round(hole[0] * pitch, 1),
                         "y": round(hole[1] * pitch, 1),
-                        "z": round(bench.beam_height_mm, 1),
+                        "z": round(bench.beam_height_mm + comp.z*bench.graph_metadata.get("walkoff_mm",4.), 1),
                     },
                     "hardware": hw,
                     "setting": setting,

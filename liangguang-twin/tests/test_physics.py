@@ -32,7 +32,8 @@ from liangguang.physics.presets import (
 
 
 def test_catalog_contains_all_13_lab_devices():
-    assert len(COMPONENT_CATALOG) == 13
+    assert sum(m.tier == "core_13" for m in COMPONENT_CATALOG.values()) == 13
+    assert len(COMPONENT_CATALOG) == 23
     expected = {
         ComponentType.PPKTP,
         ComponentType.DM,
@@ -48,7 +49,7 @@ def test_catalog_contains_all_13_lab_devices():
         ComponentType.SMF,
         ComponentType.APD,
     }
-    assert set(COMPONENT_CATALOG.keys()) == expected
+    assert {k for k, v in COMPONENT_CATALOG.items() if v.tier == "core_13"} == expected
 
 
 def test_jones_unitarity_and_canonical_gates():

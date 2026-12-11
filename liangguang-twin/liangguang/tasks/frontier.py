@@ -5,7 +5,7 @@ import math
 import numpy as np
 from liangguang.physics.jones import hwp_matrix
 
-from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.catalog import COMPONENT_CATALOG, CORE_EQUIPMENT_TYPES
 from liangguang.core.types import BenchState, ComponentType, TaskSpec, TaskTier
 
 z, x = 1 / math.sqrt(3), math.sqrt(2 / 3)
@@ -142,7 +142,7 @@ def _build(task_id, seed):
         source_calibration=source_cal,
         detector_calibration={**COMPONENT_CATALOG[ComponentType.APD].default_params, "rel_efficiency": 1.0},
     )
-    stock = {kind.value: 16 for kind in ComponentType}
+    stock = {kind.value: 16 for kind in CORE_EQUIPMENT_TYPES}
     stock.update(PPKTP=1, APD=protocol.get("outputs", 12), BD=36, HWP=36)
     spec = TaskSpec(
         task_id=task_id,

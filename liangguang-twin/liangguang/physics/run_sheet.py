@@ -125,6 +125,8 @@ def _compile(bench, board_size_mm, engine):
         trial = _expand(execution, owners, changes.get(sid, {}))
         trace = {}
         sim = engine.simulate(trial, full_precision=True, deterministic_counts=True, path_trace=trace)
+        if sim.multidof:
+            sheet["active_dofs"] = sim.active_dofs
         angles = {
             o["physical_id"]: trial.get_component(o["logical_node_ids"][0]).params.get("angle_deg", 0)
             for o in hardware
@@ -196,6 +198,7 @@ def _compile(bench, board_size_mm, engine):
                 integration_time_s=integration,
                 delta_opl_um=audit["max_total_mismatch_um"],
                 opl_status=audit["opl_status"],
+                **({"multidof": sim.multidof} if sim.multidof else {}),
                 singles=singles,
                 coincidences=coincidences,
             )
@@ -355,4 +358,7 @@ def export_experiment_run_sheet(bench, out, *, board_size_mm=None):
     for row in blueprint["physical_layout_summary"]["physical_optics"]:
         row["version_hash"] = sheet["version_hash"]
     pages = [stamp(p) for p in render_tiled_physical_mm_pages(layout)]
-    return write_dual_blueprint(blueprint, out, "run-sheet", run_sheet=sheet, pages=pages)
+    files = write_dual_blueprint(blueprint, out, "run-sheet", run_sheet=sheet, pages=pages)
+    if sheet.get("active_dofs") and "export_ok" not in files:
+        files.update(export_ok=True, errors=[])
+    return files

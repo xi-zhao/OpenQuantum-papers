@@ -5,6 +5,7 @@ from typing import Any, Literal
 import numpy as np
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from liangguang.core.catalog import CORE_EQUIPMENT_TYPES
 from liangguang.core.types import BenchState, ComponentType, TaskSpec, TaskTier
 from liangguang.physics.jones import hwp_matrix, qwp_matrix, rho_to_stokes, state_vector
 from .curriculum import TaskInstance
@@ -288,7 +289,7 @@ def build_custom_design_task(spec: CustomDesignSpec | dict, seed: int) -> TaskIn
         max_total_components=64,
         max_photon_budget=2_000_000,
         max_integration_s=60,
-        component_budget={t.value: (1 if t == ComponentType.PPKTP else 64) for t in ComponentType},
+        component_budget={t.value: (1 if t == ComponentType.PPKTP else 64) for t in CORE_EQUIPMENT_TYPES},
         blind_mode=True,
         target_metadata={
             "custom_spec": public,

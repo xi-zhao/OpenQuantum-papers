@@ -33,7 +33,7 @@ from liangguang.core.optical_graph import (
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType as T, Direction
 from liangguang.physics._mount_layout import footprint, grid_mounts, rail_mounts
 from liangguang.physics.engine import QuantumOpticsEngine, reflect_dir
-from liangguang.physics.manufacturability import _CLEAR_APERTURE_RADIUS_MM
+from liangguang.physics.manufacturability import _CLEAR_APERTURE_RADIUS_MM, _MOUNT_FOOTPRINT_MM
 from liangguang.physics.optical_path import (
     WAVELENGTH_UM,
     _N_AIR_810,
@@ -117,12 +117,12 @@ def _coordinates(graph, beam_radius_mm):
             if val is not None:
                 constraints[axis].extend([(anchors, nid, val), (nid, anchors, -val)])
         d = incoming.get(nid, Direction.E)
-        reverse = n.type in (T.BS, T.PBS) and d in (Direction.N, Direction.S)
+        reverse = n.type in (T.BS, T.PBS, T.OAM_SORTER, T.WDM) and d in (Direction.N, Direction.S)
         rays = {p: (ray, step) for p, ray, step in output_rays(n, d, reverse)}
         for e in outgoing[nid]:
             ray, step = rays[e.src_port]
             dst = e.dst_node
-            if dst in incoming and incoming[dst] != ray and nodes[dst].type not in (T.BS, T.PBS):
+            if dst in incoming and incoming[dst] != ray and nodes[dst].type not in (T.BS, T.PBS, T.OAM_SORTER, T.WDM):
                 raise _SpatialConflict(dst, e.dst_port, [first_source[dst], (e.src_node, e.src_port)])
             incoming.setdefault(dst, ray)
             first_source.setdefault(dst, (e.src_node, e.src_port))
@@ -173,7 +173,7 @@ def _coordinates(graph, beam_radius_mm):
                 x, y = pos[k]
                 pos[k] = (x, y + shift)
         occupied.update(pos[k] for k in group)
-    if len(set(pos.values())) != len(pos):
+    if len({(*p, nodes[k].z) for k, p in pos.items()}) != len(pos):
         raise ValueError("Two devices require the same cell. Add rail or station hints.")
     if any(max(xy) > 63 for xy in pos.values()):
         raise ValueError("Grid coordinates exceed the engine extent.")
@@ -186,14 +186,15 @@ def _coordinates(graph, beam_radius_mm):
     def signature(e):
         port = e.dst_port
         direction = directions.get((e.src_node, e.src_port, e.dst_node, e.arm))
-        if nodes[e.dst_node].type in (T.BS, T.PBS) and port == "in" and direction is not None:
+        if nodes[e.dst_node].type in (T.BS, T.PBS, T.OAM_SORTER, T.WDM) and port == "in" and direction is not None:
             port = "in_a" if direction.delta()[0] else "in_b"
-        return (e.src_node, e.src_port, e.dst_node, port, e.arm)
+        return (e.src_node, e.src_port, e.dst_node, port, e.arm,
+                nodes[e.src_node].z if e.src_z is None else e.src_z, nodes[e.dst_node].z if e.dst_z is None else e.dst_z)
 
     actual = {signature(e) for e in routed}
     expected = {signature(e) for e in graph.edges}
     for nid, rays in incidences.items():
-        if len(rays) < 2 or nodes[nid].type not in (T.BS, T.PBS):
+        if len(rays) < 2 or nodes[nid].type not in (T.BS, T.PBS, T.OAM_SORTER, T.WDM):
             continue
         d = next(iter(rays))
         if rays != {d, reflect_dir(d, nodes[nid].params.get("orientation", "/"))}:
@@ -201,10 +202,10 @@ def _coordinates(graph, beam_radius_mm):
             raise ValueError(f"Conflicting splitter incidences {sources} on {nid}.")
     ids = resolved_physical_ids(graph, pos, incidences, beam_radius_mm)
     inputs, entry_directions = defaultdict(set), defaultdict(set)
-    for src, port, dst, entry, arm in expected:
-        inputs[dst, entry].add((src, port))
-        entry_directions[dst, entry].add(directions.get((src, port, dst, arm)))
-    for (dst, entry), exits in inputs.items():
+    for src, port, dst, entry, arm, src_z, dst_z in expected:
+        inputs[dst, entry,dst_z].add((src, port))
+        entry_directions[dst, entry,dst_z].add(directions.get((src, port, dst, arm)))
+    for (dst, entry,dst_z), exits in inputs.items():
         if len(exits) < 2:
             continue
         origins = {src for src, _ in exits}
@@ -213,7 +214,7 @@ def _coordinates(graph, beam_radius_mm):
             or len(origins) != 2
             or {port for _, port in exits} != {"o", "e"}
             or len({ids[n] for n in origins}) != 1
-            or len(entry_directions[dst, entry]) != 1
+            or len(entry_directions[dst, entry,dst_z]) != 1
             or any(nodes[n].type != T.BD for n in origins)
         ):
             raise _SpatialConflict(dst, entry, exits)
@@ -317,7 +318,7 @@ def _balance_mzi(graph, bench, result, travel):
         reflected = []
         for arm in (ref, evo):
             for before, cube, after in zip([split, *arm], arm, arm[1:]):
-                if cube.type in (T.PBS, T.BS) and before.x != after.x and before.y != after.y:
+                if cube.type in (T.PBS, T.BS, T.OAM_SORTER, T.WDM) and before.x != after.x and before.y != after.y:
                     reflected.append(cube.id)
         result.opl_summary.update(
             output_ids=sorted(c.id for c in bench.components if c.id in exits and c.type == T.APD),
@@ -400,7 +401,8 @@ def _place(graph, bench, result, beam_radius, anchors=None):
         holes, beams = rail_mounts(groups, directions, axes, sizes)
     else:
         # A detached, unrouted collection describes already assigned M6 holes.
-        anchor = pos if not graph.edges else anchors or grid_mounts(bench, ref)
+        rotated = {c.id:sizes[pid] for pid,cs in groups.items() for c in cs}
+        anchor = pos if not graph.edges else anchors or grid_mounts(bench, ref, rotated)
         beams = {cid: tuple(25 * v for v in xy) for cid, xy in anchor.items()}
         holes = {
             pid: tuple(
@@ -413,7 +415,7 @@ def _place(graph, bench, result, beam_radius, anchors=None):
         c = cs[0]
         t = axes[pid]
         ys = [beams[q.id][t] for q in cs]
-        if c.type == T.BD:
+        if c.type == T.BD and c.params.get("walkoff_axis") != "V":
             ys.extend(y + 4 * c.params.get("displacement_dir", 1) for y in list(ys))
         aperture = float(
             c.params.get(
@@ -450,9 +452,10 @@ def _place(graph, bench, result, beam_radius, anchors=None):
                 logical_node_ids=[q.id for q in cs],
                 hole_xy=hole,
                 hole_mm=tuple(25 * v for v in hole),
-                beam_axes_mm=[(*beams[q.id], 100.0) for q in cs],
+                beam_axes_mm=[(*beams[q.id], bench.beam_height_mm + q.z * bench.graph_metadata.get("walkoff_mm", 4.0)) for q in cs],
                 transverse_axis=t,
-                walkoff_offset_mm=4 * c.params.get("displacement_dir", 1) if c.type == T.BD else None,
+                walkoff_offset_mm=4 * c.params.get("displacement_dir", 1) if c.type == T.BD and c.params.get("walkoff_axis") != "V" else None,
+                mount_note=(_MOUNT_FOOTPRINT_MM[c.type][2] if c.type in _SYMBOLS else ""),
                 hardware_role=roles.get(pid,"fixed"),
                 mount_footprint_mm=sizes[pid],
                 clear_aperture_mm=aperture,
@@ -474,7 +477,8 @@ def _place(graph, bench, result, beam_radius, anchors=None):
                 station_index=i,
                 physical_ids=[o.physical_id for o in opts],
                 spot_y_mm=sorted({p[1] for o in opts for p in o.beam_axes_mm}),
-                beam_height_mm=100.0,
+                beam_height_mm=bench.beam_height_mm,
+                z_levels_mm=sorted({p[2] for o in opts for p in o.beam_axes_mm}),
             )
         )
 
@@ -496,6 +500,8 @@ def _clear_parallel_rails(layout, bench, routed, radius):
             if ids.intersection((e.src_node, e.dst_node)):
                 continue
             a, b = points[e.src_node], points[e.dst_node]
+            if not min(p[2] for p in optic.beam_axes_mm) <= b[2] <= max(p[2] for p in optic.beam_axes_mm):
+                continue
             if min(a[along], b[along]) < x < max(a[along], b[along]):
                 # Extraordinary exit has already walked off when it reaches a later station.
                 bypass.add(b[across])
@@ -503,7 +509,7 @@ def _clear_parallel_rails(layout, bench, routed, radius):
             continue
         center = optic.aperture_center_mm[across]
         ys = [p[across] for p in optic.beam_axes_mm]
-        if optic.type == T.BD:
+        if optic.type == T.BD and bench.get_component(optic.logical_node_ids[0]).params.get("walkoff_axis") != "V":
             direction = bench.get_component(optic.logical_node_ids[0]).params.get("displacement_dir", 1)
             ys += [y + direction * 4 for y in list(ys)]
         low, high = min(ys) - radius, max(ys) + radius
@@ -659,7 +665,7 @@ def compile_physical_layout(
             )
             if annotations or n.type in (T.PPKTP, T.APD):
                 node_annotations[n.node_id] = {"role": n.role, **annotations}
-            comps.append(ComponentSpec(id=n.node_id, type=n.type, label=n.label, x=x, y=y, params=params))
+            comps.append(ComponentSpec(id=n.node_id, type=n.type, label=n.label, x=x, y=y, z=n.z, params=params))
         environment = graph.protocol.get("bench_environment", {})
         if not isinstance(environment, dict) or set(environment) - {
             "width",
@@ -689,6 +695,7 @@ def compile_physical_layout(
             components=comps,
             graph_metadata=dict(
                 node_annotations=node_annotations,
+                **{k:graph.protocol[k] for k in ("chromatic_waveplates","freq_bin_spacing_nm","oam_reflection_parity","walkoff_mm","time_bin_width_ps") if k in graph.protocol},
                 open_inputs=open_inputs(graph),
                 graph_id=graph.graph_id,
                 family=graph.family,
@@ -830,7 +837,7 @@ def _schematic_edges(graph, owners, roles):
     for key in order.static_order():
         n = nodes[key]
         pol = incoming[key]
-        if n.type == T.PPKTP or key in entrances:
+        if n.type in (T.PPKTP, T.SQUEEZER) or key in entrances:
             pol = {"H", "V"}
         if not pol:
             continue
@@ -921,7 +928,13 @@ def _paper_schematic(graph, layout, sim):
         group = _element(svg, "g", data_group=o.physical_id)
         for nid in ns:
             _element(group, "g", data_logical_id=nid, data_physical_id=o.physical_id)
-        if o.type == T.BD:
+        if comps[ns[0]].z:
+            _label(group,x+12,y-18,f"z={comps[ns[0]].z:+d}",10)
+        if o.type in _SYMBOLS:
+            _element(group,"path",d=_SYMBOLS[o.type],transform=f"translate({x} {y}) scale(1.5)",
+                     fill="none",stroke="#27667b",stroke_width=1.5)
+            _label(group,x,y+24,o.physical_id,12,text_anchor="middle")
+        elif o.type == T.BD:
             exits = [xy[e.dst_node][o.transverse_axis] for e in edges if e.src_node in ns]
             across = [pt[o.transverse_axis] for pt in pts] + exits
             lo, hi = min(across) - 10, max(across) + 10
@@ -1022,6 +1035,20 @@ def _paper_schematic(graph, layout, sim):
     return ET.tostring(svg, encoding="unicode")
 
 
+_SYMBOLS = {
+    T.QPLATE: "M-6 0a6 6 0 1 0 12 0a6 6 0 1 0 -12 0m2 -3l8 6m-8 0l8 -6",
+    T.SLM: "M-6 -6h12v12h-12zM-2 -6v12m4 -12v12m-8 -8h12m-12 4h12",
+    T.DOVE: "M-7 4l4 -8h6l4 8z",
+    T.OAM_SORTER: "M-7 0h5q4 0 8 -6m-8 6h8m-8 0q4 0 8 6",
+    T.DELAY_LINE: "M-7 0h3v-5h3v10h3v-10h3v5h3",
+    T.EOM: "M-7 0q3 -10 7 0t7 0M-7 -7h14m-14 14h14",
+    T.PULSE_SHAPER: "M-7 4h4v-6h4v-4h4v7h3",
+    T.WDM: "M-6 -6l12 12m-10 -12l10 10m-14 -7l9 9",
+    T.SQUEEZER: "M-6 6q-4 -6 8 -12q6 4 -8 12z",
+    T.HOMODYNE: "M-7 -6l6 4l-6 3zm0 8l6 -4l-6 -2zM1 0h6",
+}
+
+
 def render_schematic_svg(graph, layout, sim=None):
     if layout.feasible and layout.bench and layout.physical_optics:
         return _paper_schematic(graph, layout, sim)
@@ -1083,6 +1110,11 @@ def render_schematic_svg(graph, layout, sim=None):
             fill="#eaf2f6",
             stroke="#758492",
         )
+        if n.z:
+            _label(svg, x + 40, y - 18, f"z={n.z:+d}", 10, text_anchor="end")
+        if n.type in _SYMBOLS:
+            _element(svg, "path", d=_SYMBOLS[n.type], transform=f"translate({x-40} {y})",
+                     fill="none", stroke="#27667b", stroke_width=1.5)
         setting = str(n.params.get("angle_deg", ""))
         _label(
             svg,
@@ -1103,7 +1135,7 @@ def render_schematic_svg(graph, layout, sim=None):
         )
     for i, s in enumerate(layout.stage_checkpoints):
         checkpoint = (
-            f"S{s['station_index']} · {', '.join(s['physical_ids'])} · spot Y {s['spot_y_mm']} mm · Z=100 mm"
+            f"S{s['station_index']} · {', '.join(s['physical_ids'])} · spot Y {s['spot_y_mm']} mm · Z={','.join(format(v, 'g') for v in s['z_levels_mm'])} mm"
         )
         if layout.opl_summary.get("reference_id") in s["physical_ids"]:
             checkpoint += f" · stage {layout.opl_summary['stage_offset_mm']:.5f} mm · scan phase for fringe"
@@ -1226,10 +1258,11 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
             )
     base = h + 138
     _line(svg, (12, base), (12 + w - 4, base), "#856e55")
-    _line(svg, (12, base - 100), (12 + w - 4, base - 100), "#18869c")
-    for x in sorted({o.hole_mm[0] for o in opts}):
-        _line(svg, (18 + x, base), (18 + x, base - 100), "#84939d", 0.4)
-    _label(svg, 12, base - 102, "侧视 · Z=100 mm")
+    for z in sorted({pt[2] for o in opts for pt in o.beam_axes_mm}):
+        _line(svg, (12, base-z), (12+w-4, base-z), "#18869c")
+        _label(svg, 12, base-z-2, f"侧视 · Z={z:g} mm")
+    for o in opts:
+        _line(svg, (18+o.hole_mm[0], base), (18+o.hole_mm[0], base-max(p[2] for p in o.beam_axes_mm)), "#84939d", .4)
     _line(svg, (12, base + 7), (112, base + 7), "#788895", 1)
     _label(svg, 115, base + 8, "100 mm")
     _label(svg, 12, base + 18, "面向光束入射方向顺时针测量快轴角")

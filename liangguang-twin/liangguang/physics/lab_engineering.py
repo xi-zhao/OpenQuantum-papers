@@ -263,6 +263,10 @@ def _hardware_mount_spec(comp: ComponentSpec) -> tuple[str, str, str]:
             f"PC 旋转补偿={float(p.get('pc_comp_deg', 0.0)):.1f}° · 相位补偿={float(p.get('pc_phase_deg', 0.0)):.1f}°",
             "固定光纤走线避免温度/应力扰动，输入 |H⟩ 与 |D⟩ 态轮流微调三环桨叶直至输出端 PBS 消光比 > 100:1",
         )
+    if COMPONENT_CATALOG[t].tier == "multi_dof":
+        from liangguang.physics.manufacturability import _MOUNT_FOOTPRINT_MM
+        return (_MOUNT_FOOTPRINT_MM[t][2], ", ".join(f"{k}={v}" for k,v in p.items()),
+                f"按安装图固定 M6 底座，在 z={comp.z} 轨道上用参考光校准入射与出射光轴。")
     # APD
     qe = float(p.get("quantum_efficiency", 0.65))
     dk = float(p.get("dark_count_hz", 150.0))

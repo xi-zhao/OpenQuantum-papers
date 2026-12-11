@@ -129,7 +129,7 @@ def validate_protocol(graph):
                 raise ValueError(f"Conflicting absolute angles for {pid} in {s.id}.")
             angles[pid] = angle
         resolved[s.id] = angles
-    det = {k for k, n in nodes.items() if n.type.value == "APD"}
+    det = {k for k, n in nodes.items() if n.type.value in ("APD","HOMODYNE")}
     read = protocol.readouts
     if set(read.port_labels) - nodes.keys():
         raise ValueError("Branch annotation references an unknown node.")

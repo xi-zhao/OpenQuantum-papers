@@ -4,10 +4,10 @@ from collections import defaultdict
 from typing import Literal
 
 import numpy as np
-from pydantic import BaseModel, ConfigDict, Field, StrictFloat, StrictBool, StrictInt, model_validator
+from pydantic import JsonValue, BaseModel, ConfigDict, Field, StrictFloat, StrictBool, StrictInt, model_validator, model_serializer
 from scipy.optimize import linear_sum_assignment
 
-from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.catalog import COMPONENT_CATALOG, CORE_INVENTORY_DEFAULTS
 from liangguang.core.types import BenchState, ComponentType
 
 
@@ -16,12 +16,21 @@ class InventoryItem(BaseModel):
     item_id: str = Field(min_length=1)
     component_type: ComponentType
     quantity: StrictInt = Field(ge=0)
-    fixed_params: dict[str, str | float | bool]
+    fixed_params: dict[str, JsonValue]
     tunable_bounds: dict[str, tuple[StrictFloat, StrictFloat]]
     provenance: Literal["measured", "spec", "assumed"]
     source_note: str = Field(min_length=1)
     shared_element_allowed: StrictBool
     unknown_fields: list[str]
+
+    programmable_params: list[str] = Field(default_factory=list)
+
+    @model_serializer(mode="wrap")
+    def stock_record(self, handler):
+        record = handler(self)
+        if not self.programmable_params:
+            record.pop("programmable_params", None)
+        return record
 
     @model_validator(mode="after")
     def consistent_specs(self):
@@ -30,6 +39,8 @@ class InventoryItem(BaseModel):
             self.unknown_fields
         ):
             raise ValueError("Fixed, tunable and unknown fields must be disjoint")
+        if set(self.programmable_params) & (keys | self.tunable_bounds.keys() | set(self.unknown_fields)):
+            raise ValueError("A programmable field must have a single inventory specification")
         if any(low > high for low, high in self.tunable_bounds.values()):
             raise ValueError("Reversed tuning bounds")
         return self
@@ -78,10 +89,11 @@ def _match(group, item):
             if not isinstance(val, (float, int)) or not lo <= val <= hi:
                 return f"{k} outside [{lo}, {hi}]"
         extra = c.params.keys() - _PLACEMENT - item.fixed_params.keys() - item.tunable_bounds.keys()
+        extra -= set(item.programmable_params)
         if extra:
             return f"unauthorized specifications {sorted(extra)}"
         shared_keys = (
-            item.tunable_bounds.keys()
+            set(item.programmable_params) | item.tunable_bounds.keys()
             | item.fixed_params.keys()
             | {"orientation", "displaced_pol", "displacement_dir"}
         )
@@ -137,7 +149,9 @@ def audit_bench_against_inventory(bench: BenchState, inventory: InventorySpec):
     }
 
 
-def default_assumed_lab_inventory() -> InventorySpec:
+def default_assumed_lab_inventory(profile: Literal["xue_13", "full_dof"] = "xue_13") -> InventorySpec:
+    if profile not in ("xue_13", "full_dof"):
+        raise ValueError(f"Unknown inventory profile {profile}")
     quantities = dict(
         PPKTP=1, DM=2, IF=2, BD=8, HWP=12, QWP=6, BS=4, PBS=4, MIRROR=8, LENS=4, FC=4, SMF=4, APD=4
     )
@@ -164,21 +178,32 @@ def default_assumed_lab_inventory() -> InventorySpec:
     }
     items = []
     for typ, meta in COMPONENT_CATALOG.items():
+        if profile == "xue_13" and typ not in CORE_INVENTORY_DEFAULTS:
+            continue
         bounds = {
             s.name: (s.min_val, s.max_val)
             for s in meta.param_schemas
             if s.name in knobs and s.min_val is not None and s.max_val is not None
         }
-        fixed = {k: v for k, v in meta.default_params.items() if k not in bounds and k not in _PLACEMENT}
+        defaults = CORE_INVENTORY_DEFAULTS[typ] if profile == "xue_13" else meta.default_params
+        fixed = {k: v for k, v in defaults.items() if k not in bounds and k not in _PLACEMENT}
+        programmable = []
+        if profile == "full_dof":
+            legacy = CORE_INVENTORY_DEFAULTS.get(typ, {})
+            static = {"transmission","diffraction_efficiency","crosstalk","quantum_efficiency",
+                      "time_jitter_ps","electronic_noise_db","bin_spacing_ghz","q","preserve_pol"}
+            programmable = sorted(fixed.keys() - legacy.keys() - static)
+            fixed = {k:v for k,v in fixed.items() if k not in programmable}
         items.append(
             InventoryItem(
+                programmable_params=programmable,
                 item_id=typ.value,
                 component_type=typ,
-                quantity=quantities[typ.value],
+                quantity=quantities.get(typ.value, 4),
                 fixed_params=fixed,
                 tunable_bounds=bounds,
                 provenance="assumed",
-                source_note="Offline scenario using the 13-device catalog and assumed quantities.",
+                source_note=("Offline scenario using the 13-device catalog and assumed quantities." if profile == "xue_13" else "Assumed 23-device multi-DOF inventory."),
                 shared_element_allowed=typ in (ComponentType.BD, ComponentType.HWP, ComponentType.QWP),
                 unknown_fields=["serial_number", "measured_aperture_mm"],
             )

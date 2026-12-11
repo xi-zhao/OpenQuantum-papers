@@ -196,6 +196,10 @@ class QuantumOpticsEngine:
         full_precision: bool = False,
         preserve_paths: bool = False,
     ) -> SimulationResult:
+        from liangguang.physics.multidof import requires_multidof, simulate_multidof_bench
+        if requires_multidof(bench):
+            return simulate_multidof_bench(bench, seed, integration_time_s, deterministic_counts,
+                engine=self, blocked_incidence=blocked_incidence, path_trace=path_trace)
         rng = np.random.default_rng(seed)
         int_time = float(integration_time_s if integration_time_s is not None else bench.integration_time_s)
         int_time = max(1e-4, int_time)

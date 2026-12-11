@@ -14,7 +14,7 @@ import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 
-from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.catalog import COMPONENT_CATALOG, CORE_EQUIPMENT_TYPES
 from liangguang.core.types import TaskTier, Action, ActionType, ComponentType, EpisodeTrajectory
 from liangguang.core.optical_graph import bench_to_optical_graph
 from liangguang.env.environment import LiangGuangEnv, compact_observation
@@ -76,7 +76,7 @@ class JSONActionSpace(JSONTextSpace):
             return False
 
 
-KINDS = list(ComponentType)
+KINDS = list(CORE_EQUIPMENT_TYPES)
 BINS = np.array([13, 13, 64, 64, 64, 181])
 VERBS = (
     "place_component",
@@ -103,6 +103,7 @@ PREFERRED_KNOBS = {
 
 def _knobs(c, tier):
     schemas = {s.name: s for s in COMPONENT_CATALOG[c.type].param_schemas}
+    schemas = {k:s for k,s in schemas.items() if s.options or (s.min_val is not None and s.max_val is not None)}
     keys = dict.fromkeys([*PREFERRED_KNOBS.get(c.type, []), *schemas])
     if tier == TaskTier.L5 and c.type in (ComponentType.PPKTP, ComponentType.APD):
         keys = [k for k in keys if k in ("emit_dir", "idler_dir")]
@@ -353,7 +354,8 @@ class GymnasiumOpticalEnv(gym.Env):
         index = {}
         for i, c in enumerate(obs.bench.components[:64]):
             index[c.id] = i
-            nodes[i, KINDS.index(c.type)] = 1
+            if c.type in KINDS:
+                nodes[i, KINDS.index(c.type)] = 1
             angle = np.deg2rad(float(c.params.get("angle_deg", 0)))
             knobs = _knobs(c, obs.tier)
             angle_ok = "angle_deg" in knobs

@@ -15,7 +15,7 @@ from liangguang.physics.optical_path import WAVELENGTH_UM, _N_AIR_810, coherence
 
 
 def canonical_bench_signature(bench, *, calibration_version=None):
-    data = bench.model_dump(mode="json")
+    data = bench.evidence_snapshot(mode="json")
     data["components"].sort(key=lambda c: c["id"])
     data["calibration_version"] = calibration_version
     data["carrier_wavelength_um"] = WAVELENGTH_UM

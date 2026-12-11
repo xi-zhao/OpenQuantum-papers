@@ -367,7 +367,7 @@ def phase_probe(b, control, seed, action, sealed, inventory):
                 paired_mean_interval=[float(diff.mean() - radius), float(diff.mean() + radius)],
                 full_event_cfi_per_incident_photon=cfi["full_event_cfi_per_incident_photon"],
                 record_censoring_null=discard_null,
-                neutral_bench_sha256=digest(neutral_bench.model_dump()),
+                neutral_bench_sha256=digest(neutral_bench.evidence_snapshot()),
                 mean_detected_signal_per_incident_by_port=dict(zip(ids, energies.tolist())),
                 mean_unobserved_signal_probability=float(1 - target),
                 expected_registered_signal_before_deadtime=N * target,

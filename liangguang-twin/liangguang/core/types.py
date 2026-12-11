@@ -34,7 +34,7 @@ class Direction(str, Enum):
 
 
 class ComponentType(str, Enum):
-    """All 13 free-space linear quantum optics components from the lab inventory."""
+    """Laboratory optics, with the historical equipment codes first."""
 
     PPKTP = "PPKTP"
     DM = "DM"
@@ -49,6 +49,16 @@ class ComponentType(str, Enum):
     FC = "FC"
     SMF = "SMF"
     APD = "APD"
+    QPLATE = "QPLATE"
+    SLM = "SLM"
+    DOVE = "DOVE"
+    OAM_SORTER = "OAM_SORTER"
+    DELAY_LINE = "DELAY_LINE"
+    EOM = "EOM"
+    PULSE_SHAPER = "PULSE_SHAPER"
+    WDM = "WDM"
+    SQUEEZER = "SQUEEZER"
+    HOMODYNE = "HOMODYNE"
 
 
 class ComponentSpec(BaseModel):
@@ -59,6 +69,7 @@ class ComponentSpec(BaseModel):
     label: str = ""
     x: int = Field(ge=0, le=63)
     y: int = Field(ge=0, le=63)
+    z: int = Field(default=0, ge=-8, le=8)
     # Visible controllable parameters (e.g., angle_deg, orientation, displacement_dir, reflectivity, ...)
     params: dict[str, Any] = Field(default_factory=dict)
     # Hidden realistic lab fault/imperfection parameters (stripped from agent observations!)
@@ -75,6 +86,7 @@ class ComponentSpec(BaseModel):
             label=self.label,
             x=self.x,
             y=self.y,
+            z=self.z,
             params=dict(self.params),
             hidden_params={},
             locked=self.locked,
@@ -109,6 +121,14 @@ class BenchState(BaseModel):
             coincidence_window_ns=self.coincidence_window_ns,
         )
 
+    def evidence_snapshot(self, **kwargs):
+        """Canonical bench record, preserving the published planar evidence encoding."""
+        data = self.model_dump(**kwargs)
+        for component in data["components"]:
+            if component.get("z") == 0:
+                del component["z"]
+        return data
+
     def get_component(self, component_id: str) -> ComponentSpec | None:
         for comp in self.components:
             if comp.id == component_id:
@@ -130,6 +150,8 @@ class BeamSegment(BaseModel):
     """A single traced beam segment for visualization and path auditing."""
 
     x1: float
+    z1: int = 0
+    z2: int = 0
     y1: float
     x2: float
     y2: float
@@ -162,6 +184,13 @@ class APDReadout(BaseModel):
     x: int
     y: int
     arm: str = "signal"
+    z: int = 0
+    time_bin_probs: dict[int, float] = Field(default_factory=dict)
+    time_bin_counts: dict[int, int] = Field(default_factory=dict)
+    oam_probs: dict[int, float] = Field(default_factory=dict)
+    radial_p_probs: dict[int, float] = Field(default_factory=dict)
+    freq_bin_probs: dict[int, float] = Field(default_factory=dict)
+    photon_number_probs: dict[int, float] = Field(default_factory=dict)
     # Exact physics probabilities (hidden from noisy-only tasks if configured, always kept for verifier)
     exact_prob: float = 0.0
     h_prob: float = 0.0
@@ -184,6 +213,10 @@ class CoincidenceEntry(BaseModel):
 
     apd_a: str
     apd_b: str
+    delta_t_probs: dict[int, float] = Field(default_factory=dict)
+    delta_t_counts: dict[int, int] = Field(default_factory=dict)
+    oam_corr: dict[str, float] = Field(default_factory=dict)
+    freq_corr: dict[str, float] = Field(default_factory=dict)
     exact_prob: float = 0.0
     true_rate_hz: float = 0.0
     accidental_rate_hz: float = 0.0
@@ -229,6 +262,8 @@ class SimulationResult(BaseModel):
     """Complete deterministic + Poisson-sampled physical output of a breadboard state."""
 
     spdc_mode: str = "heralded"
+    active_dofs: list[str] = Field(default_factory=lambda: ["pol", "path_2d"])
+    multidof: dict[str, Any] = Field(default_factory=dict)
     dangling_beams: list[DanglingBeam] = Field(default_factory=list)
     # Optical instrument ends at APD entrances. QE and dead time enter count rates.
     # Entangled pairs contribute one incident photon to each of two independent arm audits.
@@ -362,6 +397,8 @@ class Observation(BaseModel):
     bench: BenchState
     hide_exact_probs: bool = False
     # Simulation output (in hide_exact_probs mode, exact_prob/hidden rho are masked)
+    active_dofs: list[str] = Field(default_factory=lambda: ["pol", "path_2d"])
+    multidof: dict[str, Any] = Field(default_factory=dict)
     dangling_beams: list[DanglingBeam] = Field(default_factory=list)
     port_accounting: dict[str, float] = Field(default_factory=dict)
     beams: list[BeamSegment] = Field(default_factory=list)

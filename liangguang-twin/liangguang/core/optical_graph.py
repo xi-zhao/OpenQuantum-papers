@@ -7,8 +7,9 @@ from collections import defaultdict, deque
 from graphlib import CycleError, TopologicalSorter
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_serializer
 
+from liangguang.core.spatial import SpatialIndex
 from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import BenchState, ComponentType as T, Direction
 from liangguang.physics.engine import bd_displacement_delta, reflect_dir
@@ -31,6 +32,7 @@ class OpticalNode(StrictModel):
     slot_id: str | None = None
     role: Literal["source", "optic", "detect", "reject", "dump"] = "optic"
     rail: int | None = Field(default=None, ge=-63, le=63)
+    z: int = Field(default=0, ge=-8, le=8)
     stage_hint: int | None = Field(default=None, ge=-63, le=63)
 
 
@@ -40,6 +42,16 @@ class OpticalEdge(StrictModel):
     dst_node: str
     dst_port: Literal["in", "in_a", "in_b"] = "in"
     arm: str = "signal"
+    src_z: int | None = None
+    dst_z: int | None = None
+
+    @model_serializer(mode="wrap")
+    def port_record(self, handler):
+        record = handler(self)
+        for key in ("src_z","dst_z"):
+            if record.get(key) is None:
+                record.pop(key,None)
+        return record
 
 
 class OpticalGraph(StrictModel):
@@ -77,16 +89,16 @@ def output_rays(node, incoming, reverse=False):
     A splitter's t/r labels name fixed spatial exits relative to input A.
     """
     d = incoming
-    if node.type == T.PPKTP:
+    if node.type in (T.PPKTP, T.SQUEEZER):
         d = Direction(node.params.get("emit_dir", "E"))
         yield "signal", d, d.delta()
-        if paired_source(node.params):
+        if paired_source(node.params) or (node.type == T.SQUEEZER and node.params.get("squeeze_mode", "two_mode") == "two_mode"):
             d = Direction(node.params.get("idler_dir", "S"))
             yield "idler", d, d.delta()
     elif node.type == T.BD:
         yield "o", d, d.delta()
-        yield "e", d, bd_displacement_delta(d, node.params.get("displacement_dir", 1))
-    elif node.type in (T.BS, T.PBS, T.MIRROR):
+        yield "e", d, d.delta() if node.params.get("walkoff_axis") == "V" else bd_displacement_delta(d, node.params.get("displacement_dir", 1))
+    elif node.type in (T.BS, T.PBS, T.WDM, T.OAM_SORTER, T.MIRROR):
         r = reflect_dir(d, node.params.get("orientation", "/"))
         if node.type == T.MIRROR:
             yield "out", r, r.delta()
@@ -94,14 +106,14 @@ def output_rays(node, incoming, reverse=False):
             yield "r" if reverse else "t", d, d.delta()
             if not node.params.get("beam_dump_reflected"):
                 yield "t" if reverse else "r", r, r.delta()
-    elif node.type != T.APD:
+    elif node.type not in (T.APD, T.HOMODYNE):
         yield "out", d, d.delta()
 
 
 def open_inputs(graph):
     """Entrance nodes of passive subassemblies that have no attached PPKTP."""
     destinations = {e.dst_node for e in graph.edges}
-    sources = {n.node_id for n in graph.nodes if n.type == T.PPKTP}
+    sources = {n.node_id for n in graph.nodes if n.type in (T.PPKTP, T.SQUEEZER)}
     return sorted({e.src_node for e in graph.edges} - destinations - sources)
 
 
@@ -115,31 +127,36 @@ def trace_connections(
     ray_directions=None,
 ):
     """Trace nearest intersections independently of input polarization or intensity."""
-    grid = {positions[n.node_id]: n for n in nodes}
-    if not grid:
+    grid = SpatialIndex((*positions[n.node_id], n) for n in nodes)
+    if not nodes:
         return []
-    xs, ys = zip(*grid)
+    xs, ys = zip(*positions.values())
     xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
     queue = deque(
-        (n, Direction.E, "signal") for n in nodes if n.type == T.PPKTP or n.node_id in open_entrances
+        (n, Direction.E, "signal", n.z) for n in nodes if n.type in (T.PPKTP, T.SQUEEZER) or n.node_id in open_entrances
     )
     visited, links = set(), {}
     while queue:
-        n, d, arm = queue.popleft()
-        key = n.node_id, d, arm
+        n, d, arm, z = queue.popleft()
+        key = n.node_id, d, arm, z
         if key in visited:
             continue
         visited.add(key)
         # Horizontal incidence defines the A input of a two-input cube.
-        reverse = n.type in (T.PBS, T.BS) and d in (Direction.N, Direction.S)
+        reverse = n.type in (T.BS, T.PBS, T.WDM, T.OAM_SORTER) and d in (Direction.N, Direction.S)
         for port, direction, (dx, dy) in output_rays(n, d, reverse):
+            out_z = z
+            if n.type == T.MIRROR:
+                out_z += n.params.get("z_shift", 0)
+            if n.type == T.BD and port == "e" and n.params.get("walkoff_axis") == "V":
+                out_z += n.params.get("displacement_dir", 1)
             x, y = positions[n.node_id]
             x, y = x + dx, y + dy
             first_step = (x, y, direction.value)
             sx, sy = direction.delta()
-            next_arm = port if n.type == T.PPKTP else arm
+            next_arm = port if n.type in (T.PPKTP, T.SQUEEZER) else arm
             while xmin <= x <= xmax and ymin <= y <= ymax:
-                dest = grid.get((x, y))
+                dest = grid.get(x, y, out_z)
                 if dest:
                     if ray_directions is not None:
                         ray_directions[n.node_id, port, dest.node_id, next_arm] = direction
@@ -147,18 +164,19 @@ def trace_connections(
                         incidences[dest.node_id].add(direction)
                     if direction_order is not None:
                         # The engine passes returning light through the source substrate.
-                        if dest.type == T.PPKTP:
+                        if dest.type in (T.PPKTP, T.SQUEEZER):
                             x, y = x + sx, y + sy
                             continue
                         direction_order.add((dest.node_id, direction, next_arm), (n.node_id, d, arm))
-                    if dest.type in (T.BS, T.PBS):
+                    if dest.type in (T.BS, T.PBS, T.WDM, T.OAM_SORTER):
                         dp = "in_a" if sx else "in_b"
                     else:
                         dp = "in"
-                    links[n.node_id, port, dest.node_id, next_arm] = OpticalEdge(
-                        src_node=n.node_id, src_port=port, dst_node=dest.node_id, dst_port=dp, arm=next_arm
+                    links[n.node_id, port, dest.node_id, next_arm, z, out_z] = OpticalEdge(
+                        src_node=n.node_id, src_port=port, dst_node=dest.node_id, dst_port=dp, arm=next_arm,
+                        src_z=z if z != n.z else None, dst_z=out_z if out_z != dest.z else None,
                     )
-                    queue.append((dest, direction, next_arm))
+                    queue.append((dest, direction, next_arm, out_z))
                     break
                 x, y = x + sx, y + sy
             else:
@@ -256,7 +274,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
                 and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v))
             ):
                 issue("INVALID_SETTING", [n.node_id], f"{k} must be a finite number.")
-        if n.type == T.PPKTP and any(
+        if n.type in (T.PPKTP, T.SQUEEZER) and any(
             n.params.get(key, default) not in ("E", "S", "N", "W")
             for key, default in [("emit_dir", "E"), ("idler_dir", "S")]
         ):
@@ -284,7 +302,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
                     f"Incompatible settings on {pid}.",
                 )
         physical[pid] = n
-    sources = [n.node_id for n in graph.nodes if n.type == T.PPKTP]
+    sources = [n.node_id for n in graph.nodes if n.type in (T.PPKTP, T.SQUEEZER)]
     if len(sources) > 1 and not all("fock_photons" in nodes[sid].params for sid in sources):
         issue("MULTIPLE_SOURCES", sources, "Multiple sources require explicit Fock occupations for the multiphoton solver.")
     if graph.family == "reciprocal_loop":
@@ -323,32 +341,35 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             issue("UNKNOWN_NODE", [e.src_node, e.dst_node], "Edge references a missing node.")
             continue
         src, dst = nodes[e.src_node], nodes[e.dst_node]
-        key = src.node_id, e.src_port, e.arm
+        plane = src.z if e.src_z is None else e.src_z
+        key = src.node_id, e.src_port, e.arm, plane
         if key in seen or any(
-            a == src.node_id and p == e.src_port and dest != dst.node_id for (a, p, _), dest in seen.items()
+            (a,p,z) == (src.node_id,e.src_port,plane) and dest != dst.node_id for (a, p, _,z), dest in seen.items()
         ):
             issue(
                 "PORT_FAN_OUT",
                 [
                     src.node_id,
                     dst.node_id,
-                    *[v for (n, p, _), v in seen.items() if (n, p) == (src.node_id, e.src_port)],
+                    *[v for (n, p, _, z), v in seen.items() if (n,p,z) == (src.node_id,e.src_port,plane)],
                 ],
                 f"Exit {src.node_id}.{e.src_port} has duplicate destinations.",
             )
         seen[key] = dst.node_id
         ports = {
             T.PPKTP: {"signal", "idler"} if paired_source(src.params) else {"signal"},
+            T.SQUEEZER: {"signal", "idler"} if src.params.get("squeeze_mode", "two_mode") == "two_mode" else {"signal"},
+            T.WDM: {"r", "t"}, T.OAM_SORTER: {"r", "t"}, T.HOMODYNE: set(),
             T.BD: {"o", "e"},
             T.PBS: {"r", "t"},
             T.BS: {"r", "t"},
             T.APD: set(),
         }.get(src.type, {"out"})
-        if e.arm not in ("signal", "idler") or (src.type == T.PPKTP and e.arm != e.src_port):
+        if e.arm not in ("signal", "idler") or (src.type in (T.PPKTP, T.SQUEEZER) and e.arm != e.src_port):
             issue("INVALID_ARM", [src.node_id], "Edge arm disagrees with the source output.")
-        if e.src_port not in ports or dst.type == T.PPKTP:
+        if e.src_port not in ports or dst.type in (T.PPKTP, T.SQUEEZER):
             issue("INVALID_PORT", [src.node_id, dst.node_id], "Port unavailable on this device.")
-        if dst.type not in (T.BS, T.PBS) and e.dst_port != "in":
+        if dst.type not in (T.BS, T.PBS, T.WDM, T.OAM_SORTER) and e.dst_port != "in":
             issue("INVALID_INPUT", [dst.node_id], "Use the single spatial input.")
         order.add(dst.node_id, src.node_id)
     try:
@@ -372,7 +393,7 @@ def bench_to_optical_graph(bench: BenchState, *, free_ends=None) -> OpticalGraph
     nodes = []
     for c in bench.components:
         params = dict(c.params)
-        role = {T.PPKTP: "source", T.APD: "detect"}.get(c.type, "optic")
+        role = {T.PPKTP: "source", T.SQUEEZER: "source", T.APD: "detect", T.HOMODYNE: "detect"}.get(c.type, "optic")
         annotations = bench.graph_metadata.get("node_annotations", {}).get(c.id, {"role": role})
         nodes.append(
             OpticalNode(
@@ -380,7 +401,7 @@ def bench_to_optical_graph(bench: BenchState, *, free_ends=None) -> OpticalGraph
                 type=c.type,
                 label=c.label,
                 physical_id=params.pop("physical_id", None),
-                rail=c.y,
+                rail=c.y, z=c.z,
                 stage_hint=c.x,
                 params=params,
                 **annotations,
@@ -391,7 +412,7 @@ def bench_to_optical_graph(bench: BenchState, *, free_ends=None) -> OpticalGraph
         family = "reciprocal_loop"
     elif any(n.params.get("spdc_mode") == "entangled" for n in nodes):
         family = "entangled_dual_arm"
-    elif sum(n.type == T.BS for n in nodes) >= 2 and sum(n.type == T.PPKTP for n in nodes) <= 1:
+    elif sum(n.type == T.BS for n in nodes) >= 2 and sum(n.type in (T.PPKTP, T.SQUEEZER) for n in nodes) <= 1:
         family = "mzi"
     meta = bench.graph_metadata
     protocol = dict(meta.get("protocol", {}))
@@ -412,6 +433,9 @@ def bench_to_optical_graph(bench: BenchState, *, free_ends=None) -> OpticalGraph
         protocol["auto_board"] = True
     if "detector_arms" in meta:
         protocol["detector_arms"] = dict(meta["detector_arms"])
+    for setting in ("chromatic_waveplates","freq_bin_spacing_nm","oam_reflection_parity","walkoff_mm","time_bin_width_ps"):
+        if setting in meta:
+            protocol[setting] = meta[setting]
     protocol["bench_environment"] = bench.model_dump(
         include={
             "width",

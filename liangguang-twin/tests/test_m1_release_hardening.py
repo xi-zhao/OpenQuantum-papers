@@ -128,7 +128,7 @@ def test_rest_lifecycle(tmp_path, monkeypatch):
     monkeypatch.setattr(TrajectoryStore, "stats", unexpected)
     monkeypatch.setattr("liangguang.api.server.list_task_specs", unexpected)
     health = client.get("/api/health").json()
-    assert [health[k] for k in ("status", "equipment_count", "tasks_count", "frontier_tasks_count", "total_tasks_count")] == ["ok", 13, 15, 6, 21]
+    assert [health[k] for k in ("status", "core_equipment_count", "equipment_count", "tasks_count", "frontier_tasks_count", "total_tasks_count")] == ["ok", 13, 23, 15, 6, 21]
     assert client.get("/api/validation/latest").json()["available"] is False
     assert client.post("/api/benchmarks/run", json={"seeds": list(range(121))}).status_code == 422
     spec = client.post("/api/custom-tasks/sample", json={"family": "target_state"}).json()

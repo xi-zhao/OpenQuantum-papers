@@ -26,7 +26,7 @@ def digest(data):
 
 
 def edges(bench):
-    nodes = [OpticalNode(node_id=c.id, type=c.type, params=c.params) for c in bench.components]
+    nodes = [OpticalNode(node_id=c.id, type=c.type, z=c.z, params=c.params) for c in bench.components]
     return trace_connections(nodes, {c.id: (c.x, c.y) for c in bench.components})
 
 

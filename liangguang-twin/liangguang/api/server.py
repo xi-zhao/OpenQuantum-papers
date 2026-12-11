@@ -26,7 +26,7 @@ from liangguang.agents.benchmark import run_benchmark
 from liangguang.core.optical_graph import OpticalGraph
 from liangguang.discovery.novelty import edges as optical_edges
 from liangguang.physics.layout import compiled_payload, dual_blueprint
-from liangguang.core.catalog import COMPONENT_CATALOG
+from liangguang.core.catalog import COMPONENT_CATALOG, CORE_EQUIPMENT_TYPES, MULTIDOF_EQUIPMENT_TYPES
 from liangguang.core.types import Action, ActionType, BenchState, ComponentType
 from liangguang.env.environment import LiangGuangEnv
 from liangguang.env.exploration import DEFAULT_BUDGET, DEFAULT_STEPS, POLAR, list_arenas
@@ -318,6 +318,16 @@ class ExplorationConfig(BaseModel):
     photon_budget: int = Field(default=DEFAULT_BUDGET, ge=1, le=2_000_000)
 
 
+def _simulation_meta(env):
+    if env.task.spec.hide_exact_probs:
+        return {}
+    fields = {"spdc_mode", "total_detected_prob", "energy_conserved", "concurrence",
+              "chsh_exact", "bell_fidelity_psi_minus", "purity"}
+    if env.last_sim.multidof:
+        fields.update(("active_dofs","multidof"))
+    return env.last_sim.model_dump(include=fields)
+
+
 def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
     app = FastAPI(
         title="量光孪生 · LiangGuang Twin RLVR API",
@@ -435,6 +445,8 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "version": __version__,
             "active_sessions": len(sessions),
             "equipment_count": len(COMPONENT_CATALOG),
+            "core_equipment_count": len(CORE_EQUIPMENT_TYPES),
+            "multidof_equipment_count": len(MULTIDOF_EQUIPMENT_TYPES),
             "tasks_count": len(TASK_REGISTRY),
             "frontier_tasks_count": len(FRONTIER_TASK_REGISTRY),
             "total_tasks_count": len(TASK_REGISTRY) + len(FRONTIER_TASK_REGISTRY),
@@ -540,8 +552,9 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         return data
 
     @app.get("/api/catalog")
-    def get_catalog() -> list[dict[str, Any]]:
-        return [meta.model_dump() for meta in COMPONENT_CATALOG.values()]
+    def get_catalog(tier: Literal["core_13", "multi_dof"] | None = None, dof: str | None = None) -> list[dict[str, Any]]:
+        return [meta.model_dump() for meta in COMPONENT_CATALOG.values()
+                if (tier is None or tier == meta.tier) and (dof is None or dof in meta.dof_tags)]
 
     @app.get("/api/presets")
     def get_presets() -> list[dict[str, Any]]:
@@ -769,15 +782,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
                 "session_id": obs.episode_id,
                 "observation": obs.model_dump(),
                 "verification": v.model_dump() if v else None,
-                "simulation_meta": {} if env.task.spec.hide_exact_probs else {
-                    "spdc_mode": env.last_sim.spdc_mode,
-                    "total_detected_prob": env.last_sim.total_detected_prob,
-                    "energy_conserved": env.last_sim.energy_conserved,
-                    "concurrence": env.last_sim.concurrence,
-                    "chsh_exact": env.last_sim.chsh_exact,
-                    "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
-                    "purity": env.last_sim.purity,
-                },
+                "simulation_meta": _simulation_meta(env),
             }
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -820,15 +825,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "verification": live_v.model_dump() if live_v else None,
             "trajectory_saved": saved_path is not None,
             "steps_recorded": len(env.trajectory_steps),
-            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
-                "spdc_mode": env.last_sim.spdc_mode,
-                "total_detected_prob": env.last_sim.total_detected_prob,
-                "energy_conserved": env.last_sim.energy_conserved,
-                "concurrence": env.last_sim.concurrence,
-                "chsh_exact": env.last_sim.chsh_exact,
-                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
-                "purity": env.last_sim.purity,
-            },
+            "simulation_meta": _simulation_meta(env),
         }
 
     @app.post("/api/sessions/{session_id}/verify")
@@ -1067,15 +1064,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "design": item.model_dump(),
             "observation": obs.model_dump(),
             "verification": env.verify().model_dump(),
-            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
-                "spdc_mode": env.last_sim.spdc_mode,
-                "total_detected_prob": env.last_sim.total_detected_prob,
-                "energy_conserved": env.last_sim.energy_conserved,
-                "concurrence": env.last_sim.concurrence,
-                "chsh_exact": env.last_sim.chsh_exact,
-                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
-                "purity": env.last_sim.purity,
-            },
+            "simulation_meta": _simulation_meta(env),
         }
 
     @app.delete("/api/workspaces/{design_id}")
@@ -1125,15 +1114,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "session_id": env.episode_id,
             "observation": obs.model_dump(),
             "verification": verification.model_dump(),
-            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
-                "spdc_mode": env.last_sim.spdc_mode,
-                "total_detected_prob": env.last_sim.total_detected_prob,
-                "energy_conserved": env.last_sim.energy_conserved,
-                "concurrence": env.last_sim.concurrence,
-                "chsh_exact": env.last_sim.chsh_exact,
-                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
-                "purity": env.last_sim.purity,
-            },
+            "simulation_meta": _simulation_meta(env),
         }
 
     @app.post("/api/sessions/{session_id}/apply-hardware-profile")
@@ -1153,15 +1134,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "session_id": session_id,
             "profile_id": req.profile_id,
             "observation": obs.model_dump(),
-            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
-                "spdc_mode": env.last_sim.spdc_mode,
-                "total_detected_prob": env.last_sim.total_detected_prob,
-                "energy_conserved": env.last_sim.energy_conserved,
-                "concurrence": env.last_sim.concurrence,
-                "chsh_exact": env.last_sim.chsh_exact,
-                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
-                "purity": env.last_sim.purity,
-            },
+            "simulation_meta": _simulation_meta(env),
         }
 
     @app.post("/api/sessions/{session_id}/auto-solve")
@@ -1205,15 +1178,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "observation": obs.model_dump(),
             "verification": env.last_verification.model_dump() if env.last_verification else None,
             "trajectory": traj.model_dump(),
-            "simulation_meta": {} if env.task.spec.hide_exact_probs else {
-                "spdc_mode": env.last_sim.spdc_mode,
-                "total_detected_prob": env.last_sim.total_detected_prob,
-                "energy_conserved": env.last_sim.energy_conserved,
-                "concurrence": env.last_sim.concurrence,
-                "chsh_exact": env.last_sim.chsh_exact,
-                "bell_fidelity_psi_minus": env.last_sim.bell_fidelity_psi_minus,
-                "purity": env.last_sim.purity,
-            },
+            "simulation_meta": _simulation_meta(env),
         }
 
     # ---------- Trajectory & Dataset Pipeline ----------

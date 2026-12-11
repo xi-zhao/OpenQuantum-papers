@@ -168,7 +168,7 @@ def list_frontier_tasks() -> str:
 
 @mcp.tool()
 def list_equipment() -> str:
-    """List all 13 laboratory free-space quantum optics components and their parameter schemas."""
+    """List the laboratory free-space quantum optics components and their parameter schemas."""
     items = [meta.model_dump() for meta in COMPONENT_CATALOG.values()]
     return json.dumps(items, ensure_ascii=False, indent=2)
 
@@ -260,12 +260,13 @@ def place_component(
     params: dict[str, Any] | None = None,
     thought: str = "",
     compact: bool = True,
+    z: int = 0,
 ) -> str:
-    """Place one of the 13 optical components onto the M6 breadboard."""
+    """Place a catalog optic at (x, y, z) on the M6 breadboard."""
     env = _get_session(session_id)
     act = Action(
         action_type=ActionType.PLACE_COMPONENT,
-        params={"type": component_type, "x": x, "y": y, "id": component_id, "label": label, "params": params or {}},
+        params={"type": component_type, "x": x, "y": y, "z": z, "id": component_id, "label": label, "params": params or {}},
         thought=thought,
     )
     _obs, reward, term, trunc, info = env.step(act)
@@ -298,10 +299,10 @@ def set_component_param(
 
 
 @mcp.tool()
-def move_component(session_id: str, component_id: str, x: int, y: int, thought: str = "", compact: bool = True) -> str:
+def move_component(session_id: str, component_id: str, x: int, y: int, thought: str = "", compact: bool = True, z: int | None = None) -> str:
     """Move an unlocked optical component to a new (x, y) M6 grid cell."""
     env = _get_session(session_id)
-    act = Action(action_type=ActionType.MOVE_COMPONENT, params={"component_id": component_id, "x": x, "y": y}, thought=thought)
+    act = Action(action_type=ActionType.MOVE_COMPONENT, params={"component_id": component_id, "x": x, "y": y, **({"z": z} if z is not None else {})}, thought=thought)
     _obs, reward, term, trunc, info = env.step(act)
     return json.dumps({"reward": reward, "terminated": term, "truncated": trunc, "info": info, "observation": _obs_payload(env, compact)}, ensure_ascii=False)
 

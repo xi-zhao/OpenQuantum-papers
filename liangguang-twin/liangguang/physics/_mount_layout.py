@@ -16,9 +16,9 @@ def footprint(comp, reference_id):
     return _MOUNT_FOOTPRINT_MM[comp.type][:2]
 
 
-def grid_mounts(bench, reference_id):
+def grid_mounts(bench, reference_id, sizes=None):
     """Stretch common rows/columns as units so straight rays and turns stay aligned."""
-    sizes = {c.id: footprint(c, reference_id) for c in bench.components}
+    sizes = sizes or {c.id: footprint(c, reference_id) for c in bench.components}
     constraints = [defaultdict(list), defaultdict(list)]
     for i, a in enumerate(bench.components):
         for b in bench.components[:i]:
@@ -85,7 +85,7 @@ def rail_mounts(groups, directions, transverse, footprints):
     for (a, port, b, _), direction in directions.items():
         dx, dy = direction.delta()
         t = int(bool(dx))
-        walk = 4 * nodes[a].params.get("displacement_dir", 1) if port == "e" else 0
+        walk = 4 * nodes[a].params.get("displacement_dir", 1) if port == "e" and nodes[a].params.get("walkoff_axis") != "V" else 0
         equal(t, a, b, walk)
         lo, hi = (a, b) if dx + dy > 0 else (b, a)
         bounds[1 - t].append((lo, hi, 25 * abs(grid[b][1 - t] - grid[a][1 - t])))
@@ -105,7 +105,7 @@ def rail_mounts(groups, directions, transverse, footprints):
         center = []
         for k in (0, 1):
             points = [values[k][c.id] for c in cs]
-            if cs[0].type == T.BD and k == transverse[pid]:
+            if cs[0].type == T.BD and k == transverse[pid] and cs[0].params.get("walkoff_axis") != "V":
                 points += [v + 4 * cs[0].params.get("displacement_dir", 1) for v in points]
             center.append(round((min(points) + max(points)) / 50))
         return tuple(center)

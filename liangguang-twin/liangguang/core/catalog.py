@@ -1,8 +1,8 @@
-"""Authoritative equipment catalog for all 13 laboratory quantum optics devices."""
+"""Authoritative equipment catalog for the core and multi-DOF laboratory optics."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -33,6 +33,8 @@ class ComponentMeta(BaseModel):
     physics_note: str
     default_params: dict[str, Any]
     param_schemas: list[ParamSchema]
+    tier: Literal["core_13", "multi_dof"] = "core_13"
+    dof_tags: list[str] = Field(default_factory=list)
     insertion_loss_db: float = 0.05
 
 
@@ -739,6 +741,205 @@ COMPONENT_CATALOG: dict[ComponentType, ComponentMeta] = {
         insertion_loss_db=0.0,
     ),
 }
+
+
+CORE_EQUIPMENT_TYPES = tuple(COMPONENT_CATALOG)
+# Freeze the historical inventory specification before extending the public catalog.
+CORE_INVENTORY_DEFAULTS = {t: dict(m.default_params) for t, m in COMPONENT_CATALOG.items()}
+
+SOURCE_MODE_DEFAULTS = dict(
+    initial_l=0,
+    initial_p=0,
+    initial_time_bin=0,
+    initial_freq_bin=0,
+    oam_entangled_d=1,
+    oam_pump_l=0,
+    oam_state="single",
+    time_bin_state="single",
+    time_bin_phase_deg=0.0,
+    freq_bin_state="single",
+    freq_bin_phase_deg=0.0,
+    freq_comb_d=2,
+)
+
+_DEVICES = {
+    "QPLATE": (
+        "液晶 q 板",
+        "Liquid-crystal q-plate",
+        ["pol", "oam"],
+        dict(q=0.5, delta_deg=180.0, alpha0_deg=0.0, transmission=0.96),
+    ),
+    "SLM": (
+        "空间光调制器",
+        "Spatial light modulator",
+        ["oam", "radial"],
+        dict(
+            mode="spp",
+            delta_l=1,
+            delta_p=0,
+            target_l=0,
+            superposition_weights={},
+            diffraction_efficiency=0.85,
+            transmission=0.96,
+        ),
+    ),
+    "DOVE": ("道威棱镜", "Dove prism", ["oam"], dict(angle_deg=0.0, transmission=0.98, preserve_pol=True)),
+    "OAM_SORTER": (
+        "轨道角动量分选器",
+        "OAM mode demultiplexer",
+        ["oam", "path_2d"],
+        dict(pass_l=0, orientation="/", crosstalk=0.0, transmission=0.92, mode_map={}),
+    ),
+    "DELAY_LINE": (
+        "光学延迟线",
+        "Optical delay line",
+        ["pol", "time"],
+        dict(
+            delay_bins=1, delay_ps=1000.0, phase_deg=0.0, pol_selective="all", loss_db=0.1, transmission=0.977
+        ),
+    ),
+    "EOM": (
+        "电光调制器",
+        "Electro-optic modulator",
+        ["pol", "time", "freq"],
+        dict(
+            mode="time_phase",
+            phase_deg=0.0,
+            angle_deg=0.0,
+            bin_phases_deg={},
+            bin_angles_deg={},
+            rf_mod_depth_rad=0.8288,
+            rf_phase_deg=0.0,
+            harmonic=1,
+            freq_cutoff=10,
+            transmission=0.95,
+        ),
+    ),
+    "PULSE_SHAPER": (
+        "可编程脉冲整形器",
+        "Programmable spectral pulse shaper",
+        ["freq"],
+        dict(spectral_phases_deg={}, spectral_attenuation_db={}, bin_spacing_ghz=25.0, transmission=0.90),
+    ),
+    "WDM": (
+        "波分复用器",
+        "Wavelength division multiplexer",
+        ["freq", "path_2d"],
+        dict(pass_bin=0, orientation="/", crosstalk=0.0, transmission=0.95),
+    ),
+    "SQUEEZER": (
+        "光学参量压缩源",
+        "Optical parametric squeezer",
+        ["gaussian"],
+        dict(
+            squeeze_mode="two_mode",
+            squeezing_db=6.0,
+            squeeze_angle_deg=0.0,
+            displacement_re=0.0,
+            displacement_im=0.0,
+            thermal_n=0.0,
+            emit_dir="E",
+            idler_dir="S",
+        ),
+    ),
+    "HOMODYNE": (
+        "平衡零拍探测器",
+        "Balanced homodyne detector",
+        ["gaussian"],
+        dict(
+            lo_phase_deg=0.0, quantum_efficiency=0.92, electronic_noise_db=-18.0, n_samples=2000, arm="auto"
+        ),
+    ),
+}
+MULTIDOF_EQUIPMENT_TYPES = tuple(map(ComponentType, _DEVICES))
+
+_DEVICE_PHYSICS = {
+    "QPLATE": "液晶延迟量设定圆偏振翻转振幅，同时把轨道角动量移动 ±2q。",
+    "SLM": "螺旋相位光栅平移 LG 模态，全息权重定义与单模光纤配合的复振幅投影。",
+    "DOVE": "像反转令 ℓ 变为 −ℓ，棱镜转角 α 写入相位 2ℓα。",
+    "OAM_SORTER": "匹配的角动量模由直通端输出，其余模转入侧端。串扰由双端口酉散射描述。",
+    "DELAY_LINE": "设置整数时隙、群延迟和光学相位，可选择单一偏振进入延迟臂。",
+    "EOM": "按时隙编程相位或偏振。射频相位调制通过贝塞尔边带振幅耦合离散频率模。",
+    "PULSE_SHAPER": "对每个频率槽独立施加相位和以 dB 指定的衰减。",
+    "WDM": "选择的频率槽沿直通端输出，其余频率槽从侧端输出。",
+    "SQUEEZER": "登记压缩量、压缩角及光臂出口，供高斯光路布局与装配使用。",
+    "HOMODYNE": "登记本振相位、探测效率和电子噪声，供平衡零拍接收机布局使用。",
+}
+
+_OPTIONS = dict(
+    oam_state=[
+        "single",
+        "entangled",
+        "anticorrelated",
+        "maximally_entangled",
+        "bell_psi_plus",
+        "bell_psi_minus",
+    ],
+    walkoff_axis=["H", "V"],
+    orientation=["/", chr(92)],
+    pol_selective=["all", "H", "V"],
+    spdc_mode=["heralded", "entangled"],
+    time_bin_state=["single", "early_late_plus", "early_late_minus", "franson_pair"],
+    freq_bin_state=["single", "bell_psi_plus", "bell_phi_plus", "comb"],
+    detector_mode=["threshold", "pnrd"],
+    squeeze_mode=["single", "two_mode"],
+    arm=["auto", "signal", "idler"],
+    emit_dir=list("ESWN"),
+    idler_dir=list("ESWN"),
+)
+
+
+def _add_parameters(meta, defaults):
+    meta.default_params.update(defaults)
+    for name, value in defaults.items():
+        label = name.replace("_", " ")
+        options = _OPTIONS.get(name, [])
+        if name == "mode":
+            options = (
+                ["spp", "hologram", "radial_p", "superposition"]
+                if meta.type == ComponentType.SLM
+                else ["time_phase", "time_pol", "rf_freq"]
+            )
+        kind = "enum" if options else "optional_int" if value is None else type(value).__name__
+        meta.param_schemas.append(
+            ParamSchema(name=name, label=label, label_en=label, default=value, kind=kind, options=options)
+        )
+
+
+for _name, (_zh, _en, _tags, _defaults) in _DEVICES.items():
+    _type = ComponentType(_name)
+    _meta = ComponentMeta(
+        type=_type,
+        name_zh=_zh,
+        name_en=_en,
+        category="multi_dof",
+        category_zh="多自由度光学",
+        short_desc=_zh,
+        physics_note=_DEVICE_PHYSICS[_name],
+        default_params={},
+        param_schemas=[],
+        tier="multi_dof",
+        dof_tags=_tags,
+    )
+    _add_parameters(_meta, _defaults)
+    COMPONENT_CATALOG[_type] = _meta
+
+for _type, _defaults in {
+    ComponentType.BD: dict(walkoff_axis="H"),
+    ComponentType.MIRROR: dict(z_shift=0, flip_oam_on_reflect=True),
+    ComponentType.PPKTP: SOURCE_MODE_DEFAULTS,
+    ComponentType.APD: dict(detector_mode="threshold", time_gate_bin=None, time_jitter_ps=350.0),
+}.items():
+    _add_parameters(COMPONENT_CATALOG[_type], _defaults)
+
+for _type in CORE_EQUIPMENT_TYPES:
+    COMPONENT_CATALOG[_type].dof_tags = {
+        ComponentType.BD: ["pol", "path_2d", "path_3d"],
+        ComponentType.MIRROR: ["path_2d", "path_3d", "oam"],
+        ComponentType.PPKTP: ["pol", "oam", "radial", "time", "freq"],
+        ComponentType.APD: ["time", "path_3d"],
+        ComponentType.SMF: ["oam", "radial"],
+    }.get(_type, ["pol", "path_2d"])
 
 
 def get_component_meta(comp_type: ComponentType | str) -> ComponentMeta:
