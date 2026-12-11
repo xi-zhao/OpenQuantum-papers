@@ -29,6 +29,27 @@ console = Console()
 
 
 @app.command()
+def ray2d(preset: str = "fabry_perot", svg_out: Path | None = None,
+          reflectivity: float | None = None, cavity_length_mm: float | None = None,
+          perimeter_mm: float | None = None, phase_detune_deg: float | None = None,
+          hwp_angle_deg: float | None = None, phase_shift_deg: float | None = None):
+    """Trace a fabry_perot, triangular_sagnac or bowtie_ring bench and export a millimetre blueprint."""
+    from liangguang.physics.continuous_ray import PRESETS, ContinuousRayEngine, render_continuous_ray_svg
+
+    options = dict(reflectivity=reflectivity, cavity_length_mm=cavity_length_mm, perimeter_mm=perimeter_mm,
+                   phase_detune_deg=phase_detune_deg, hwp_angle_deg=hwp_angle_deg, phase_shift_deg=phase_shift_deg)
+    params = {key: value for key, value in options.items() if value is not None}
+    try:
+        bench = PRESETS[preset](**params)
+        result = ContinuousRayEngine.simulate(bench)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if svg_out:
+        svg_out.write_text(render_continuous_ray_svg(bench, result), encoding="utf-8")
+    typer.echo(json.dumps({k: result[k] for k in ("detectors", "fsr_hz", "total_power", "escaped_power", "truncated_ray_power")}))
+
+
+@app.command()
 def bench_physics(
     mode: str = typer.Option(..., help="multiphoton, oam or lindblad"),
     bench: Path | None = typer.Option(None, help="BenchState JSON; defaults to a worked optical bench"),
@@ -251,7 +272,7 @@ def calibrate_published() -> None:
 def validate(
     out_dir: Path = typer.Option(lambda: data_dir() / "validation", help="Output directory for JSON + Markdown validation reports"),
 ) -> None:
-    """Run 54 checks: Level 1 (12 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
+    """Run 55 checks: Level 1 (13 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
     report = run_full_validation(output_dir=out_dir)
     l1 = report["level1"]
     l2 = report["level2"]

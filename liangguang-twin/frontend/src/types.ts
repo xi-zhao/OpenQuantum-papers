@@ -1067,3 +1067,13 @@ export interface PublishedCalibration {
   train: PublishedSplit;
   holdout: PublishedSplit;
 }
+
+export type RayPreset = 'fabry_perot' | 'triangular_sagnac' | 'bowtie_ring';
+
+export interface ContinuousRayResult {
+  detectors: { T: number; R: number };
+  total_power: number;
+  fsr_hz: number | null;
+  phase_scan: { phase_deg: number; detectors: { T: number; R: number } }[];
+  svg: string;
+}

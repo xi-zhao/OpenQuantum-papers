@@ -65,6 +65,7 @@ from liangguang.physics.system_id import (
 )
 from liangguang.tasks.custom import CustomDesignTask, CustomDesignSpec, diagnose_custom_spec_feasibility, Family, sample_procedural_design_task
 from liangguang.tasks.curriculum import TASK_REGISTRY, list_task_specs
+from liangguang.physics.continuous_ray import ContinuousBench, RayRequest, run_continuous_ray
 from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 from liangguang.trajectories.exporter import (
     export_dpo_jsonl,
@@ -1077,6 +1078,13 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         return calibrate_from_lab_distribution(req.bench, req.measured_probs)
 
     # ---------- Advanced Physics: 3D Gaussian ABCD, HOM/Boson Sampling, High-Dim OAM & Sub-0.3% System-ID ----------
+
+    @app.post("/api/physics/continuous-ray")
+    def continuous_ray(req: RayRequest | ContinuousBench):
+        try:
+            return run_continuous_ray(req if isinstance(req, RayRequest) else RayRequest(bench=req))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.post("/api/physics/gaussian-3d")
     def api_physics_gaussian_3d(req: Gaussian3DRequest) -> dict[str, Any]:

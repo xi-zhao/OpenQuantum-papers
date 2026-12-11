@@ -1,4 +1,5 @@
 import type {
+  ContinuousRayResult, RayPreset,
   AlignmentGuide, DualBlueprint, FrontierReport, DesignKey, LearningProof,
   BenchState,
   BenchmarkReport,
@@ -51,6 +52,10 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  continuousRay: (preset: RayPreset, params: Record<string, number>, signal: AbortSignal) =>
+    request<ContinuousRayResult>('/api/physics/continuous-ray', {
+      method: 'POST', body: JSON.stringify({ preset, params }), signal,
+    }),
   getFrontierTasks: () => request<TaskSpec[]>('/api/frontier/tasks'),
   getDualBlueprint: (id: string) => request<DualBlueprint>(`/api/sessions/${id}/dual-blueprint`),
   getFrontierBenchmark: () => request<FrontierReport>('/api/frontier/benchmark/latest'),

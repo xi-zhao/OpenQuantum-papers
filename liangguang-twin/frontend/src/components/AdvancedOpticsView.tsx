@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { ContinuousRayPanel } from './ContinuousRayPanel';
 import { api } from '../api';
 import type {
   BosonSamplingResult,
@@ -13,7 +14,7 @@ import type {
   SystemIdResult, PublishedCalibration,
 } from '../types';
 
-export type AdvancedSubTab = 'gaussian' | 'hom_boson' | 'oam' | 'ico_switch' | 'system_id';
+export type AdvancedSubTab = 'gaussian' | 'hom_boson' | 'oam' | 'ico_switch' | 'system_id' | 'continuous_ray';
 
 interface Props {
   sessionId: string;
@@ -795,9 +796,13 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
             <button className={subTab === 'system_id' ? 'active' : ''} onClick={() => setSubTab('system_id')}>
               System-ID 标定
             </button>
+            <button className={subTab === 'continuous_ray' ? 'active' : ''} onClick={() => setSubTab('continuous_ray')}>
+              任意角度 2D / 光学腔
+            </button>
           </div>
         </div>
 
+      {subTab === 'continuous_ray' && <ContinuousRayPanel />}
       {/* SUB-TAB 1: 3D ASTIGMATIC GAUSSIAN ABCD & 5 um SMF COUPLING */}
       {subTab === 'gaussian' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>

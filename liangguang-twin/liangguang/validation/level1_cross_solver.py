@@ -911,8 +911,34 @@ def _bench_1l_unified_compilers():
     )
 
 
+def _bench_1m_continuous_ray():
+    from liangguang.physics.continuous_ray import ContinuousRayEngine, fabry_perot_cavity, triangular_sagnac_60deg
+
+    airy_error = energy_error = plate_error = opl_error = 0.
+    reflectivity = 0.64
+    for phase in range(0, 361, 20):
+        result = ContinuousRayEngine.simulate(fabry_perot_cavity(reflectivity, 50, phase))
+        expected = (1-reflectivity)**2 / ((1-reflectivity)**2 + 4*reflectivity*np.sin(np.deg2rad(phase/2))**2)
+        powers = result["detectors"]
+        airy_error = max(airy_error, abs(powers["T"]-expected), abs(powers["R"]-(1-expected)))
+        energy_error = max(energy_error, abs(sum(powers.values())-1))
+    for angle in (0, 11.25, 22.5, 45):
+        result = ContinuousRayEngine.simulate(triangular_sagnac_60deg(angle))
+        delays = [a["group_opl_mm"] for a in result["arrivals"] if a["optic_id"] == "T"]
+        opl_error = max(opl_error, max(delays)-min(delays))
+        expected = np.cos(2*np.deg2rad(angle))**2
+        plate_error = max(plate_error, abs(result["detectors"]["T"]-expected))
+        energy_error = max(energy_error, abs(sum(result["detectors"].values())-1))
+    return dict(id="L1-M", name="连续光路 Fabry–Pérot 与等边三角 Sagnac",
+                reference="Airy transmission and reciprocal Jones matrix products",
+                metrics=dict(airy_error=airy_error, energy_error=energy_error,
+                             plate_error=plate_error, opl_error_mm=opl_error),
+                passed=bool(max(airy_error, plate_error, opl_error) < 1e-6 and energy_error < 1e-8),
+                threshold="19 点 Airy 与波片误差 < 1e-6，光程差 < 1e-6 mm，能量误差 < 1e-8")
+
+
 def run_level1_validation() -> dict[str, Any]:
-    """Execute all 12 Level 1 Independent Cross-Solver benchmarks."""
+    """Execute all 13 Level 1 Independent Cross-Solver benchmarks."""
     t0 = time.perf_counter()
     engine = QuantumOpticsEngine()
     checks = [
@@ -928,6 +954,7 @@ def run_level1_validation() -> dict[str, Any]:
         _bench_1j_oam_and_cglmp(),
         _bench_1k_quantum_switch_and_contextuality(engine),
         _bench_1l_unified_compilers(),
+        _bench_1m_continuous_ray(),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
     return {

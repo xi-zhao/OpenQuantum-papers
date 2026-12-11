@@ -725,6 +725,15 @@ def simulate_gaussian_3d(
 
 
 @mcp.tool()
+def simulate_continuous_2d_ray(preset: str | None = None, bench: dict[str, Any] | None = None,
+                               params: dict[str, float] | None = None) -> str:
+    """Trace an arbitrary-angle optical bench or a fabry_perot, triangular_sagnac or bowtie_ring preset."""
+    from liangguang.physics.continuous_ray import RayRequest, run_continuous_ray
+
+    return json.dumps(run_continuous_ray(RayRequest(preset=preset, bench=bench, params=params or {})))
+
+
+@mcp.tool()
 def simulate_advanced_physics(module: str, params: dict[str, Any] | None = None) -> str:
     """Unified gateway to advanced mature-library physics modules.
 
