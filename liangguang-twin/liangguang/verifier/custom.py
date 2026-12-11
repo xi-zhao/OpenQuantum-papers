@@ -23,6 +23,11 @@ def evaluate_custom(task, bench, engine, rng, metrics, layout):
     if any(d.id not in reachable for d in detectors):
         return False
 
+    if spec.family in ("multiphoton_hom", "oam_walk"):
+        try:
+            return _bench_physics(spec, bench, limits, metrics)
+        except ValueError:
+            return False
     if spec.family == "target_state":
         sim = engine.simulate(bench, deterministic_counts=True)
         rho = np.array(sim.single_qubit_rho_re) + 1j * np.array(sim.single_qubit_rho_im)
@@ -130,3 +135,51 @@ def _transfer(bench, engine, rng, metrics, layout, spec, limits, probes):
     return not spec.interferometric or _fringe_test(
         bench, engine, rng, metrics, opl, matrix, probes=[(None, k) for k in probes]
     )
+
+
+def _bench_physics(spec, bench, limits, metrics):
+    if spec.family == "oam_walk":
+        from liangguang.physics.oam_bench import simulate_oam_bench
+
+        result = simulate_oam_bench(bench)
+        probs = {str(row["l"]): row["prob"] for row in result["distribution"]}
+        target = spec.oam_distribution
+        metrics.update(
+            tvd=sum(abs(probs.get(k, 0) - target.get(k, 0)) for k in probs.keys() | target.keys()) / 2,
+            throughput=result["metrics"]["detected_power"],
+        )
+        return (
+            result["metrics"]["qplates"] > 0
+            and metrics["tvd"] <= limits["tvd_max"]
+            and metrics["throughput"] >= limits["min_throughput"]
+        )
+    from liangguang.physics.multiphoton_bench import simulate_multiphoton_bench
+
+    source = devices(bench, T.PPKTP)[0]
+    if source.params.get("input_modes", [0, 1]) not in ([0, 1], [1, 0]):
+        return False
+    baseline = simulate_multiphoton_bench(bench, 2)["metrics"]
+    visibility = baseline["hom_visibility"]
+    metrics["throughput"] = baseline["full_detection_probability"]
+    if (
+        metrics["throughput"] < limits["min_throughput"]
+        or visibility is None
+        or visibility <= limits["min_visibility"]
+        or baseline["delay_fs"] is None
+    ):
+        return False
+    metrics.update(hom_visibility=visibility, coincidence_probability=baseline["coincidence_probability"])
+    for mirror in devices(bench, T.MIRROR):
+        shifted = bench.model_copy(deep=True)
+        params = shifted.get_component(mirror.id).params
+        params["stage_offset_mm"] = params.get("stage_offset_mm", 0) + 1
+        control = simulate_multiphoton_bench(shifted, 2)["metrics"]
+        if (
+            control["indistinguishability"] < 0.01
+            and control["coincidence_probability"] is not None
+            and control["full_detection_probability"] >= limits["min_throughput"]
+            and abs(control["coincidence_probability"] - 0.5) < limits["classical_tolerance"]
+        ):
+            metrics["shifted_coincidence_probability"] = control["coincidence_probability"]
+            return True
+    return False

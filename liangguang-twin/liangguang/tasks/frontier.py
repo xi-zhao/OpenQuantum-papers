@@ -70,7 +70,7 @@ CONTRACTS = {
         "Chiral dissipative entanglement",
         "在噪声输入与正反循环下验证符合层析和无条件成功率。",
         {
-            "protocol_compilation": "Optical forward/reversed loss trajectories; shared-reservoir Liouvillian unavailable",
+            "protocol_compilation": "Local filter cycles or engineered parity pumping via paired PBS reservoir_id and reservoir_rate, cycle_index, duration, and waveplate drive_angle_rad",
             "input_calibration": {"nominal_angle_deg": 42, "visibility_range": [0.95, 0.99]},
             "thresholds": {
                 "direction_trace_distance": 0.75,
@@ -83,7 +83,7 @@ CONTRACTS = {
 }
 
 
-def calibrated_params(component, chiral):
+def calibrated_params(component, chiral, task_id=""):
     """Nominal factory settings. Spatial routing can change at installation."""
     fixed = dict(COMPONENT_CATALOG[component.type].default_params)
     if chiral and component.type == ComponentType.PPKTP:
@@ -95,6 +95,9 @@ def calibrated_params(component, chiral):
         if component.type == ComponentType.APD
         else {"physical_id", "emit_dir", "idler_dir"}
     )
+    if task_id == "custom_multiphoton_hom" and component.type == ComponentType.PPKTP:
+        fixed["spdc_mode"] = "entangled"
+        ignored.update(("fock_photons","input_modes","signal_pol","idler_pol"))
     for key, value in component.params.items():
         if key not in ignored and (key not in fixed or value != fixed[key]):
             raise ValueError(f"Frozen {component.type.value} calibration: {key}")
@@ -104,7 +107,7 @@ def calibrated_params(component, chiral):
 def check_calibration(bench, task_id):
     for c in bench.components:
         if c.type in (ComponentType.PPKTP, ComponentType.APD):
-            calibrated_params(c, task_id.endswith("chiral_dissipation"))
+            calibrated_params(c, task_id.endswith("chiral_dissipation"), task_id)
 
 
 def _build(task_id, seed):

@@ -66,6 +66,11 @@ class GraphValidation(StrictModel):
     conflicts: list[LayoutConflict]
 
 
+def paired_source(params):
+    counts = params.get("fock_photons")
+    return params.get("spdc_mode") == "entangled" or isinstance(counts, list) and len(counts) == 2
+
+
 def output_rays(node, incoming, reverse=False):
     """Yield port, propagation direction and first grid step (including walkoff).
 
@@ -75,7 +80,7 @@ def output_rays(node, incoming, reverse=False):
     if node.type == T.PPKTP:
         d = Direction(node.params.get("emit_dir", "E"))
         yield "signal", d, d.delta()
-        if node.params.get("spdc_mode") == "entangled":
+        if paired_source(node.params):
             d = Direction(node.params.get("idler_dir", "S"))
             yield "idler", d, d.delta()
     elif node.type == T.BD:
@@ -244,8 +249,8 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
                 )
         physical[pid] = n
     sources = [n.node_id for n in graph.nodes if n.type == T.PPKTP]
-    if len(sources) > 1:
-        issue("MULTIPLE_SOURCES", sources, "The engine supports one heralded or entangled PPKTP input.")
+    if len(sources) > 1 and not all("fock_photons" in nodes[sid].params for sid in sources):
+        issue("MULTIPLE_SOURCES", sources, "Multiple sources require explicit Fock occupations for the multiphoton solver.")
     # Use a shared optic only when the group fits even before mount packing.
     by_id = defaultdict(list)
     for n in graph.nodes:
@@ -307,7 +312,7 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             issue("PORT_FAN_OUT", [src.node_id], "A spatial exit has multiple destinations.")
         seen[key] = dst.node_id
         ports = {
-            T.PPKTP: {"signal", "idler"} if src.params.get("spdc_mode") == "entangled" else {"signal"},
+            T.PPKTP: {"signal", "idler"} if paired_source(src.params) else {"signal"},
             T.BD: {"o", "e"},
             T.PBS: {"r", "t"},
             T.BS: {"r", "t"},
@@ -367,7 +372,7 @@ def bench_to_optical_graph(bench: BenchState) -> OpticalGraph:
         family = "reciprocal_loop"
     elif any(n.params.get("spdc_mode") == "entangled" for n in nodes):
         family = "entangled_dual_arm"
-    elif sum(n.type == T.BS for n in nodes) >= 2:
+    elif sum(n.type == T.BS for n in nodes) >= 2 and sum(n.type == T.PPKTP for n in nodes) <= 1:
         family = "mzi"
     meta = bench.graph_metadata
     protocol = dict(meta.get("protocol", {}))

@@ -8,7 +8,7 @@ from collections import OrderedDict
 from threading import RLock
 from time import monotonic
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -106,6 +106,21 @@ class StepRequest(BaseModel):
     action_type: ActionType
     params: dict[str, Any] = Field(default_factory=dict)
     thought: str = ""
+
+
+class FockRequest(BaseModel):
+    n_photons: int | None = Field(default=None, ge=2, le=4)
+
+
+class OAMRequest(BaseModel):
+    grid_size: int = Field(default=36, ge=8, le=256)
+    initial_l: int = Field(default=0, ge=-128, le=128)
+
+
+class LindbladRequest(BaseModel):
+    direction: Literal["CW", "CCW"] = "CW"
+    total_time: float | None = Field(default=None, ge=0, le=1e4)
+    initial_rho: Literal["HV", "mixed"] | list[list[float]] | dict[str, list[list[float]]] = "HV"
 
 
 class ImportBenchRequest(BaseModel):
@@ -597,6 +612,34 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         env = get_env(session_id)
         # Always compute alignment guidance on sanitized bench so challenge hidden faults aren't leaked
         return generate_alignment_guide(env.bench.sanitized(), engine=env.engine)
+
+    def bench_physics(session_id, solver, request):
+        env = get_env(session_id)
+        forbid_blind_access()
+        if env.task.spec.hide_exact_probs and not env.done:
+            raise HTTPException(403, "Exact physics requires a completed episode.")
+        try:
+            return solver(env.bench.sanitized(), **request.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.post("/api/sessions/{session_id}/simulate-multiphoton")
+    def session_multiphoton(session_id: str, request: FockRequest = FockRequest()):
+        from liangguang.physics.multiphoton_bench import simulate_multiphoton_bench
+
+        return bench_physics(session_id, simulate_multiphoton_bench, request)
+
+    @app.post("/api/sessions/{session_id}/simulate-oam-bench")
+    def session_oam(session_id: str, request: OAMRequest = OAMRequest()):
+        from liangguang.physics.oam_bench import simulate_oam_bench
+
+        return bench_physics(session_id, simulate_oam_bench, request)
+
+    @app.post("/api/sessions/{session_id}/simulate-open-system")
+    def session_open_system(session_id: str, request: LindbladRequest = LindbladRequest()):
+        from liangguang.physics.open_system_bench import simulate_open_system_bench
+
+        return bench_physics(session_id, simulate_open_system_bench, request)
 
     @app.get("/api/sessions/{session_id}/gaussian-3d")
     def session_gaussian_3d(

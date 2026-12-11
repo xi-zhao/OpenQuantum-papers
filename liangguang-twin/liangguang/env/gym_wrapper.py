@@ -144,8 +144,11 @@ def _goal(obs):
     goal[list(TaskTier).index(obs.tier)] = 1
     if "custom_spec" in m:
         spec = m["custom_spec"]
-        families = ("target_state", "target_povm", "target_distribution", "target_transfer")
-        goal[6 + families.index(spec["family"])] = 1
+        family = spec["family"]
+        if family in CUSTOM_FAMILIES:
+            goal[6 + CUSTOM_FAMILIES.index(family)] = 1
+        else:
+            goal[34 if family == "multiphoton_hom" else 35] = 1
         goal[10] = spec["interferometric"]
         values = list(spec.get("bloch", []))
         for matrix in spec.get("effects", []) + ([spec["matrix"]] if "matrix" in spec else []):
@@ -209,16 +212,26 @@ def _custom_goal(metadata):
     """Slices: family, phase, ports/8, Stokes, Pauli IXYZ, Born rows, Re/Im J, limits, reserved."""
     tensor, mask = np.zeros(96, np.float32), np.zeros(16, np.int8)
     spec = metadata.get("custom_spec")
+    if spec and spec["family"] in ("multiphoton_hom", "oam_walk"):
+        limits = metadata["thresholds"]
+        if spec["family"] == "multiphoton_hom":
+            tensor[94] = 1
+            tensor[89:91] = [limits["min_visibility"], limits["classical_tolerance"]]
+        else:
+            tensor[95] = 1
+            probs = {int(k): v for k, v in spec["oam_distribution"].items()}
+            low, high = min(probs), max(probs)
+            width = (high - low) // 88 + 1
+            for charge, prob in probs.items():
+                tensor[(charge - low) // width] += prob
+            tensor[88:92] = [low / 128, width / 3, limits["tvd_max"], limits["min_throughput"]]
+        return {"custom_goal_tensor": tensor, "custom_goal_mask": mask}
     if spec:
         family = CUSTOM_FAMILIES.index(spec["family"])
         tensor[family] = 1
         tensor[4] = spec["interferometric"]
         tensor[6:9] = spec.get("bloch", [0] * 3)
-        ports = (
-            (1 + int(spec["interferometric"]))
-            if "matrix" in spec
-            else len(spec.get("effects", []))
-        )
+        ports = (1 + int(spec["interferometric"])) if "matrix" in spec else len(spec.get("effects", []))
         for i, effect in enumerate(spec.get("effects", [])):
             a, b = effect["real"]
             tensor[9 + 4 * i : 13 + 4 * i] = [
@@ -555,6 +568,7 @@ class GymnasiumOpticalEnv(gym.Env):
         return self._format_obs(obs), {
             "task_id": obs.task_id,
             "preset_id": preset_opt,
+            **({"custom_spec": obs.target_metadata["custom_spec"]} if opts.get("custom_spec") else {}),
             "seed": ep_seed,
             "episode_id": obs.episode_id,
         }

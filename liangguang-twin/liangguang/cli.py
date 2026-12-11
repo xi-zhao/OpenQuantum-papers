@@ -29,6 +29,30 @@ console = Console()
 
 
 @app.command()
+def bench_physics(
+    mode: str = typer.Option(..., help="multiphoton, oam or lindblad"),
+    bench: Path | None = typer.Option(None, help="BenchState JSON; defaults to a worked optical bench"),
+):
+    """Run the session physics solver on a bench and emit its JSON measurements."""
+    from liangguang.core.types import BenchState
+    from liangguang.physics.bench_examples import hom_bench, oam_walk_bench, reservoir_bench
+    from liangguang.physics.multiphoton_bench import simulate_multiphoton_bench
+    from liangguang.physics.oam_bench import simulate_oam_bench
+    from liangguang.physics.open_system_bench import simulate_open_system_bench
+
+    options = {
+        "multiphoton": (hom_bench, simulate_multiphoton_bench),
+        "oam": (oam_walk_bench, simulate_oam_bench),
+        "lindblad": (reservoir_bench, simulate_open_system_bench),
+    }
+    if mode not in options:
+        raise typer.BadParameter("Expected multiphoton, oam or lindblad")
+    example, solve = options[mode]
+    model = BenchState.model_validate_json(bench.read_text()) if bench else example()
+    typer.echo(json.dumps(solve(model), ensure_ascii=False))
+
+
+@app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
     port: int = typer.Option(8000, help="Bind port"),
@@ -227,7 +251,7 @@ def calibrate_published() -> None:
 def validate(
     out_dir: Path = typer.Option(lambda: data_dir() / "validation", help="Output directory for JSON + Markdown validation reports"),
 ) -> None:
-    """Run 53 checks: Level 1 (11 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
+    """Run 54 checks: Level 1 (12 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
     report = run_full_validation(output_dir=out_dir)
     l1 = report["level1"]
     l2 = report["level2"]

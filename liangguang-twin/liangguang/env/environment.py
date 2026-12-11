@@ -489,7 +489,7 @@ class LiangGuangEnv:
                 comp_id = self._component_id(p.get("id"), ctype)
                 meta = get_component_meta(ctype)
                 merged_params = dict(meta.default_params)
-                if spec.task_id.endswith("chiral_dissipation") and ctype == ComponentType.PPKTP:
+                if (spec.task_id.endswith("chiral_dissipation") or spec.task_id == "custom_multiphoton_hom") and ctype == ComponentType.PPKTP:
                     merged_params["spdc_mode"] = "entangled"
                 merged_params.update(dict(p.get("params") or {}))
                 comp = ComponentSpec(
@@ -602,7 +602,7 @@ class LiangGuangEnv:
                             comp_id = self._component_id(op.get("id"), ctype)
                             meta = get_component_meta(ctype)
                             merged = dict(meta.default_params)
-                            if spec.task_id.endswith("chiral_dissipation") and ctype == ComponentType.PPKTP:
+                            if (spec.task_id.endswith("chiral_dissipation") or spec.task_id == "custom_multiphoton_hom") and ctype == ComponentType.PPKTP:
                                 merged["spdc_mode"] = "entangled"
                             merged.update(dict(op.get("params") or {}))
                             self.bench.components.append(

@@ -10,7 +10,7 @@ from liangguang.physics.jones import hwp_matrix, qwp_matrix, rho_to_stokes, stat
 from .curriculum import TaskInstance
 
 
-Family = Literal["target_state", "target_povm", "target_distribution", "target_transfer"]
+Family = Literal["target_state", "target_povm", "target_distribution", "target_transfer", "multiphoton_hom", "oam_walk"]
 Polarization = Literal["H", "V", "D", "A", "R", "L"]
 
 
@@ -51,6 +51,7 @@ class CustomDesignSpec(BaseModel):
     effects: list[ComplexMatrix] | None = None
     distributions: dict[Polarization, list[float]] | None = None
     matrix: ComplexMatrix | None = None
+    oam_distribution: dict[str, float] | None = None
     interferometric: bool = False
 
     @model_validator(mode="before")
@@ -69,7 +70,21 @@ class CustomDesignSpec(BaseModel):
             "target_distribution": "distributions",
             "target_transfer": "matrix",
         }
-        if {k for k in fields.values() if getattr(self, k) is not None} != {fields[self.family]}:
+        if self.family == "oam_walk":
+            if self.oam_distribution is None:
+                self.oam_distribution = {"-3": 0.125, "-1": 0.125, "1": 0.625, "3": 0.125}
+            if (
+                any(
+                    str(int(k)) != k or abs(int(k)) > 128 or v < 0
+                    for k, v in self.oam_distribution.items()
+                )
+                or abs(sum(self.oam_distribution.values()) - 1) > 1e-9
+            ):
+                raise ValueError("Expected normalized probabilities keyed by integer OAM charge")
+        elif self.oam_distribution is not None:
+            raise ValueError("OAM probabilities require an oam_walk task")
+        required = {fields[self.family]} if self.family in fields else set()
+        if {k for k in fields.values() if getattr(self, k) is not None} != required:
             raise ValueError("Supply exactly the target data for the selected family")
         if self.interferometric and self.matrix is None:
             raise ValueError("Interferometry requires a transfer matrix")
@@ -175,6 +190,22 @@ def sample_procedural_design_task(
 ) -> CustomDesignSpec:
     """Compose passive Jones operators to generate realizable public contracts."""
     rng = np.random.default_rng(seed % (1 << 128))
+    if family == "multiphoton_hom":
+        return CustomDesignSpec(family=family)
+    if family == "oam_walk":
+        from liangguang.physics.bench_examples import oam_walk_bench
+        from liangguang.physics.oam_bench import simulate_oam_bench
+
+        board = oam_walk_bench()
+        for node in board.components:
+            if node.type == ComponentType.QWP:
+                node.params["angle_deg"] = float(rng.uniform(-45, 45))
+            if holdout_topology and "oam_q_plate_q" in node.params:
+                node.params["oam_q_plate_q"] = 1
+        target = {
+            str(r["l"]): r["prob"] for r in simulate_oam_bench(board)["distribution"] if r["prob"] > 1e-14
+        }
+        return CustomDesignSpec(family=family, oam_distribution=target)
     angle = rng.uniform(25, 40) if holdout_topology else rng.uniform(3, 20)
     rotation = hwp_matrix(angle)
     if holdout_topology:
@@ -217,6 +248,8 @@ def build_custom_design_task(spec: CustomDesignSpec | dict, seed: int) -> TaskIn
     public = design.model_dump(exclude_none=True)
     prompt = "从空板搭建目标光路。Stokes 顺序为 Z,X,Y，输出端口按 APD ID 升序排列。"
     instructions = {
+        "oam_walk": "沿光束放置硬币波片和带 oam_q_plate_q 的波片，按 OAM 边缘概率验收。",
+        "multiphoton_hom": "双端口 PPKTP 与平衡 BS 的两条入射光路等长。移动单臂反射镜 1 mm 后应恢复经典符合。",
         "target_state": "汇总各探测端口的偏振密度矩阵，按 Uhlmann 保真度验收。",
         "target_povm": "所有端口共用一个损耗标定系数，用随机输入检验各效应和完备性。",
         "target_distribution": "每种输入分别统计归一化端口概率和绝对通量。",
@@ -228,6 +261,8 @@ def build_custom_design_task(spec: CustomDesignSpec | dict, seed: int) -> TaskIn
     }
     prompt += instructions[design.family]
     thresholds = {
+        "oam_walk": {"tvd_max": 0.03},
+        "multiphoton_hom": {"min_visibility": 0.95, "classical_tolerance": 0.02},
         "target_state": {"min_fidelity": 0.98},
         "target_transfer": {
             "transfer_error": 0.05,

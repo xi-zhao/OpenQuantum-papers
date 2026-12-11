@@ -1,0 +1,282 @@
+"""Passive Fock scattering on traced spatial ports, with H/V resolved internally.
+
+PPKTP supplies a heralded Fock preparation. Entangled SPDC routing exposes the
+signal and idler ports; polarization preparation here is specified per port.
+input_modes lists occupied spatial ingress indices (repetitions are allowed).
+Source ports are numbered first by source ID, signal before idler, followed by
+open cube inputs in propagation order. APDs sum both polarizations.
+"""
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+import math
+
+import numpy as np
+import perceval as pcvl
+
+from liangguang.core.optical_graph import paired_source
+from liangguang.core.types import BenchState, ComponentType as T
+from .bench_network import BenchNetwork, integer, number, power_transmission
+from .jones import hwp_matrix, qwp_matrix, state_vector
+from .multiphoton_hom import C_UM_PER_FS, _fwhm_nm_to_sigma_rad_per_fs
+from .optical_path import WAVELENGTH_UM, _N_AIR_810, material_paths_mm, mirror_delay_mm
+
+
+@dataclass
+class CompiledFockBench:
+    circuit: pcvl.Circuit
+    processor: pcvl.Processor
+    input_state: pcvl.BasicState
+    detector_modes: dict[str, int]
+    overlap: float
+    delay_fs: float | None
+    bell_state: str | None
+
+
+def _processor(circuit, state, overlap, bell_state):
+    proc = pcvl.Processor("SLOS", circuit)
+    source = pcvl.Source(indistinguishability=overlap)
+    distribution = source.generate_distribution(state)
+    if bell_state:
+        entangled = pcvl.SVDistribution()
+        for sv, weight in distribution.items():
+            # Retain the actual temporal tags assigned by Perceval when
+            # superposing the two polarization assignments of this pair.
+            basis, _ = next(iter(sv))
+            hh = basis[0:2] * basis[2:4]
+            hv = basis[0:2] * basis[3:4] * basis[2:3]
+            vh = basis[1:2] * basis[0:1] * basis[2:4]
+            vv = basis[1:2] * basis[0:1] * basis[3:4] * basis[2:3]
+            a, b = (hv, vh) if bell_state.startswith("psi") else (hh, vv)
+            ket = a - b if bell_state.endswith("minus") else a + b
+            if basis.m > 4:
+                ket *= basis[4 : basis.m]
+            entangled[ket] = weight
+        distribution = entangled
+    proc.with_input(distribution)
+    return proc
+
+
+def _passive_circuit(transfer):
+    """Complete the contraction with initially empty loss modes. Keep absolute flux."""
+    left, singular, right_h = np.linalg.svd(transfer)
+    loss = singular < 1 - 1e-12
+    if loss.any():
+        s = singular[loss]
+        r = np.sqrt(1 - s * s)
+        transfer = np.block([[transfer, left[:, loss] * r], [r[:, None] * right_h[loss], -np.diag(s)]])
+    return pcvl.Circuit(len(transfer)).add(0, pcvl.Unitary(pcvl.Matrix(transfer)))
+
+
+def _path_transfer(node, distance):
+    """Carrier phase and envelope delay use phase and group indices respectively."""
+    air = distance * _N_AIR_810
+    carrier, delay = material_paths_mm(node)
+    phase = 0.0
+    if node.type == T.MIRROR:
+        stage = number(mirror_delay_mm(node))
+        carrier += stage
+        delay += stage
+        phase = math.radians(number(node.params.get("phase_shift_deg", 0)))
+    phase += 2 * math.pi * ((air + carrier) % (WAVELENGTH_UM / 1000)) / (WAVELENGTH_UM / 1000)
+    gain = 1 if node.type in (T.BS, T.PBS) else math.sqrt(power_transmission(node))
+    return gain * np.exp(1j * phase), air + delay
+
+
+def _temporal_overlap(delta_fs, width_a, width_b):
+    """Squared scalar product of two normalized, transform-limited Gaussian spectra."""
+    a, b = [_fwhm_nm_to_sigma_rad_per_fs(width or 3.0) for width in (width_a, width_b)]
+    variance = a * a + b * b
+    return 2 * a * b / variance * math.exp(-((delta_fs * a * b) ** 2) / variance)
+
+
+def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
+    """Compile physical connections, Jones scattering and the incident Fock state."""
+    net = BenchNetwork(bench)
+    wires, group, bandwidth, ops, det = {}, {}, {}, [], {}
+    origin = {}
+    n = 0
+    occupied = []
+    explicit_modes = None
+    bell_state = None
+
+    def allocate():
+        nonlocal n
+        if n >= 12:
+            raise ValueError("At most twelve spatial modes are supported")
+        n += 1
+        return n - 1
+
+    for sid in net.sources:
+        p = net.nodes[sid].params
+        ports = ["signal", "idler"] if paired_source(p) else ["signal"]
+        if len(ports) == 2 and not {"fock_photons", "input_modes", "signal_pol", "idler_pol"} & p.keys():
+            bell_state = p.get("entangled_state", "psi_minus")
+            if len(net.sources) != 1 or bell_state not in (
+                "psi_minus",
+                "psi_plus",
+                "phi_minus",
+                "phi_plus",
+                "separable",
+            ):
+                raise ValueError("Expected a calibrated Bell pair or explicit Fock input")
+            if bell_state == "separable":
+                bell_state = None
+        counts = p.get("fock_photons", [1] * len(ports))
+        if isinstance(counts, int):
+            counts = [counts] if len(ports) == 1 else [counts - 1, 1]
+        if not isinstance(counts, list) or len(counts) != len(ports):
+            raise ValueError("fock_photons needs one occupation per source exit")
+        if "input_modes" in p:
+            if len(net.sources) != 1 or not isinstance(p["input_modes"], list):
+                raise ValueError("input_modes requires one multimode source")
+            explicit_modes = p["input_modes"]
+        for port, count in zip(ports, counts):
+            mode = allocate()
+            wires[sid, port] = mode
+            group[mode], bandwidth[mode], origin[mode] = 0.0, None, mode
+            occupied.extend([mode] * integer(count, 0, 4))
+            pol = p.get(port + "_pol", p.get("initial_pol", "H"))
+            if pol not in ("H", "V", "D", "A", "R", "L"):
+                raise ValueError("Invalid Fock input polarization")
+            a, b = state_vector(pol)
+            ops.append(([2 * mode, 2 * mode + 1], [[a, -b.conjugate()], [b, a.conjugate()]]))
+
+    selected = explicit_modes if explicit_modes is not None else occupied
+    delta = None
+    overlap = 1.0
+    for nid in net.order:
+        node = net.nodes[nid]
+        if node.type == T.PPKTP:
+            continue
+        ins = {}
+        for port, edge in net.inputs[nid].items():
+            mode = wires[edge]
+            ins[port] = mode
+            gain, delay = _path_transfer(node, net.distance(edge[0], nid))
+            if group[mode] is not None:
+                group[mode] += delay
+            ops.append(([2 * mode, 2 * mode + 1], np.eye(2) * gain))
+        if node.type in (T.BS, T.PBS):
+            a = ins["in_a"] if "in_a" in ins else allocate()
+            b = ins["in_b"] if "in_b" in ins else allocate()
+            if (
+                node.type in (T.BS, T.PBS)
+                and len(ins) == 2
+                and group.get(a) is not None
+                and group.get(b) is not None
+                and len(selected) == 2
+                and origin.get(a) != origin.get(b)
+                and origin.get(a) in selected
+                and origin.get(b) in selected
+            ):
+                candidate = (group[a] - group[b]) * 1000 / C_UM_PER_FS
+                candidate_overlap = _temporal_overlap(candidate, bandwidth.get(a), bandwidth.get(b))
+                if delta is not None and abs(overlap - candidate_overlap) > 1e-9:
+                    raise ValueError(
+                        "Distinct pair overlaps at parallel recombiners require temporal modes"
+                    )
+                delta, overlap = candidate, candidate_overlap
+            if len(ins) == 1 and (b if a in ins.values() else a) not in selected:
+                # One occupied entrance: both exits inherit its source envelope.
+                incident = next(iter(ins.values()))
+                for mode in (a, b):
+                    group[mode] = group[incident]
+                    bandwidth[mode] = bandwidth.get(incident)
+                    origin[mode] = origin.get(incident)
+            else:
+                group[a] = group[b] = None
+            if node.type == T.BS:
+                r = number(node.params.get("reflectivity", 0.5), 0, 1)
+                transmissions = [1 - r, 1 - r]
+            else:
+                leak = 1 / (1 + number(node.params.get("extinction_ratio", 1000), 1))
+                transmissions = [
+                    number(node.params.get(k, v), 0, 1) for k, v in zip(("t_h", "t_v"), (1 - leak, leak))
+                ]
+            eta = power_transmission(node)
+            for j, t in enumerate(transmissions):
+                c, s = math.sqrt(eta * t), 1j * math.sqrt(eta * (1 - t))
+                ops.append(([2 * a + j, 2 * b + j], [[c, s], [s, c]]))
+            wires[nid, "t"], wires[nid, "r"] = a, b
+        else:
+            (mode,) = ins.values()
+            if node.type == T.APD:
+                det[nid] = mode
+            elif node.type in (T.HWP, T.QWP):
+                matrix = hwp_matrix if node.type == T.HWP else qwp_matrix
+                ops.append(
+                    (
+                        [2 * mode, 2 * mode + 1],
+                        matrix(number(node.params.get("angle_deg", 0))),
+                    )
+                )
+            elif node.type == T.IF:
+                width = number(node.params.get("fwhm_nm", 3), 0.001, 500)
+                previous = bandwidth.get(mode)
+                bandwidth[mode] = width if previous is None else (previous**-2 + width**-2) ** -0.5
+            elif node.type == T.BD:
+                raise ValueError("Walkoff crystals require a separate spatial displacement model")
+            wires[nid, "out"] = mode
+    if explicit_modes is not None:
+        occupied = [integer(i, 0, n - 1) for i in explicit_modes]
+    if not 2 <= len(occupied) <= 4 or (n_photons is not None and len(occupied) != n_photons):
+        raise ValueError("Expected two to four photons matching the declared input occupations")
+    if delta is not None and len(set(occupied)) != 2:
+        overlap, delta = 1.0, None
+    u = np.eye(2 * n, dtype=complex)
+    for indices, op in ops:
+        u[indices] = np.asarray(op) @ u[indices]
+    circuit = _passive_circuit(u)
+    counts = Counter(2 * i for i in occupied)
+    state = pcvl.BasicState([counts[i] for i in range(circuit.m)])
+    return CompiledFockBench(
+        circuit,
+        _processor(circuit, state, overlap, bell_state),
+        state,
+        dict(sorted(det.items())),
+        overlap,
+        delta,
+        bell_state,
+    )
+
+
+def simulate_multiphoton_bench(bench: BenchState, n_photons: int | None = None):
+    model = compile_bench_to_perceval(bench, n_photons)
+
+    def measure(proc):
+        result = defaultdict(float)
+        for state, probability in proc.probs()["results"].items():
+            key = tuple(state[2 * i] + state[2 * i + 1] for i in model.detector_modes.values())
+            result[key] += float(probability)
+        return result
+
+    outcomes = measure(model.processor)
+    reference = None
+    coincidence = None
+    visibility = None
+    pair_probability = sum(p for k, p in outcomes.items() if sum(k) == model.input_state.n)
+    absolute_coincidence = None
+    if len(model.detector_modes) == model.input_state.n == 2:
+        absolute_coincidence = outcomes.get((1, 1), 0.0)
+        coincidence = absolute_coincidence / pair_probability if pair_probability > 1e-15 else None
+        classical = measure(_processor(model.circuit, model.input_state, 0, model.bell_state))
+        classical_pair = sum(p for k, p in classical.items() if sum(k) == 2)
+        reference = classical.get((1, 1), 0.0) / classical_pair if classical_pair > 1e-15 else None
+        if reference and coincidence is not None:
+            visibility = 1 - coincidence / reference
+    return dict(
+        backend="Perceval SLOS",
+        detector_ids=list(model.detector_modes),
+        distribution=[dict(occupation=list(k), prob=v) for k, v in sorted(outcomes.items())],
+        metrics=dict(
+            indistinguishability=model.overlap,
+            delay_fs=model.delay_fs,
+            coincidence_probability=coincidence,
+            unconditional_coincidence_probability=absolute_coincidence,
+            full_detection_probability=pair_probability,
+            classical_coincidence=reference,
+            hom_visibility=visibility,
+            total_probability=sum(outcomes.values()),
+        ),
+    )

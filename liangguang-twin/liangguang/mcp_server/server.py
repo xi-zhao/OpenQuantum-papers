@@ -22,7 +22,9 @@ from typing import Any
 
 try:
     from mcp.server.mcpserver import MCPServer as _MCPServer
+    from mcp.server.mcpserver.exceptions import ToolError
 except ImportError:  # pragma: no cover - mcp 1.x fallback
+    from mcp.server.fastmcp.exceptions import ToolError
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
 from liangguang.paths import data_dir
@@ -659,6 +661,48 @@ def load_shared_design(session_id: str, design_id: str, compact: bool = True) ->
 # ---------------------------------------------------------------------------
 # 5. Advanced Physics & Sub-0.3% System-ID Calibration Parity
 # ---------------------------------------------------------------------------
+
+def _run_bench_physics(solver, session_id, **options):
+    try:
+        env = _get_session(session_id)
+        _forbid_blind_access()
+        if env.task.spec.hide_exact_probs and not env.done:
+            raise ValueError("Exact physics requires a completed episode.")
+        return json.dumps(solver(env.bench.sanitized(), **options))
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+
+
+@mcp.tool()
+def simulate_multiphoton_bench(session_id: str, n_photons: int | None = None) -> str:
+    """Compute the polarization-summed APD occupation probabilities with Perceval SLOS."""
+    from liangguang.physics.multiphoton_bench import simulate_multiphoton_bench as solve
+
+    return _run_bench_physics(solve, session_id, n_photons=n_photons)
+
+
+@mcp.tool()
+def simulate_oam_bench(session_id: str, grid_size: int = 36, initial_l: int = 0) -> str:
+    """Trace a q-plate walk and propagate its detector field with LightPipes."""
+    from liangguang.physics.oam_bench import simulate_oam_bench as solve
+
+    return _run_bench_physics(solve, session_id, grid_size=grid_size, initial_l=initial_l)
+
+
+@mcp.tool()
+def simulate_open_system_bench(
+    session_id: str,
+    direction: str = "CW",
+    initial_rho: str | list[list[float]] | dict[str, list[list[float]]] = "HV",
+    total_time: float | None = None,
+) -> str:
+    """Integrate a shared reservoir drive table from HV or mixed in CW or CCW order."""
+    from liangguang.physics.open_system_bench import simulate_open_system_bench as solve
+
+    return _run_bench_physics(
+        solve, session_id, initial_rho=initial_rho, total_time=total_time, direction=direction
+    )
+
 
 @mcp.tool()
 def simulate_gaussian_3d(

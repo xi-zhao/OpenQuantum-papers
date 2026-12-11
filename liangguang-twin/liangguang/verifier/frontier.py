@@ -434,8 +434,21 @@ def _coincidence_tomography(b, engine):
 
 
 def _chiral(b, engine, rng, m):
-    # This engine compiles optical filtering trajectories. Its two local
-    # propagation channels do not implement a shared Liouvillian reservoir.
+    if any({"reservoir_id", "drive_angle_rad"} & c.params.keys() for c in b.components):
+        from liangguang.physics.open_system_bench import audit_chiral_bench
+
+        try:
+            m.update(audit_chiral_bench(b))
+        except ValueError:
+            m["dynamic_protocol_compiled"] = 0.0
+            return False
+        return (
+            m["min_bell_fidelity"] > 0.92
+            and m["direction_trace_distance"] > 0.85
+            and m["cptp"]
+            and m["unconditional_pair_success"] > 0.05
+            and m["max_steady_trace_distance"] < 0.05
+        )
     reverse = b.model_copy(deep=True)
     dynamic = _cycle_reverse(reverse)
     contrast, success, fidelity = [], [], []
@@ -472,7 +485,7 @@ def evaluate_frontier(task, bench, engine):
     chiral = task.spec.task_id.endswith("chiral_dissipation")
     for c in src + devices(b, T.APD):
         try:
-            c.params = calibrated_params(c, chiral)
+            c.params = calibrated_params(c, chiral, task.spec.task_id)
         except ValueError:
             m["calibration_violation"] = 1.0
             return m

@@ -774,10 +774,8 @@ def _bench_1i_hom_and_boson_sampling() -> dict[str, Any]:
 # Benchmark 1J: High-Dim OAM q-plate QW & CGLMP Bell Violation vs QuTiP & Exact Theory
 # ---------------------------------------------------------------------------
 
-def _bench_1j_oam_and_cglmp() -> dict[str, Any]:
-    # 1) 6-step q-plate OAM quantum walk vs independent QuTiP (2*l_max+1) x 2 tensor space
-    steps = 6
-    ow = simulate_oam_qplate_walk(steps=steps, q=0.5, delta_deg=180.0, coin_qwp_deg=0.0, coin_hwp_deg=0.0, init_pol="H")
+def _qutip_oam_walk(angles):
+    steps = len(angles)
     l_max = steps + 1
     dim_l = 2 * l_max + 1
 
@@ -787,13 +785,19 @@ def _bench_1j_oam_and_cglmp() -> dict[str, Any]:
     shift_p = sum(qt.basis(dim_l, i + 1) * qt.basis(dim_l, i).dag() for i in range(dim_l - 1))
     shift_m = sum(qt.basis(dim_l, i - 1) * qt.basis(dim_l, i).dag() for i in range(1, dim_l))
     u_q = 1j * (qt.tensor(shift_p, ket_r * ket_l.dag()) + qt.tensor(shift_m, ket_l * ket_r.dag()))
-    u_coin = qt.tensor(qt.qeye(dim_l), _qt_qwp(0.0))
-    u_step = u_q * u_coin
     psi = qt.tensor(qt.basis(dim_l, l_max), qt.basis(2, 0))
-    for _ in range(steps):
-        psi = u_step * psi
+    for angle in angles:
+        psi = u_q * qt.tensor(qt.qeye(dim_l), _qt_qwp(angle)) * psi
     rho_l = psi.ptrace(0).full()
-    qt_probs = {i - l_max: float(np.real(rho_l[i, i])) for i in range(dim_l)}
+    return {i - l_max: float(np.real(rho_l[i, i])) for i in range(dim_l)}
+
+
+def _bench_1j_oam_and_cglmp() -> dict[str, Any]:
+    # 1) 6-step q-plate OAM quantum walk vs independent QuTiP (2*l_max+1) x 2 tensor space
+    steps = 6
+    ow = simulate_oam_qplate_walk(steps=steps, q=0.5, delta_deg=180.0, coin_qwp_deg=0.0, coin_hwp_deg=0.0, init_pol="H")
+    qt_probs = _qutip_oam_walk([0.] * steps)
+    dim_l = 2 * (steps + 1) + 1
     eng_probs = {int(item["l"]): float(item["prob"]) for item in ow["distribution"]}
     max_oam_err = max(abs(eng_probs[mode] - qt_probs[mode]) for mode in range(-steps, steps + 1))
 
@@ -865,8 +869,50 @@ def _bench_1k_quantum_switch_and_contextuality(engine: QuantumOpticsEngine) -> d
     }
 
 
+def _bench_1l_unified_compilers():
+    from liangguang.physics.bench_examples import hom_bench, oam_walk_bench, reservoir_bench
+    from liangguang.physics.multiphoton_bench import simulate_multiphoton_bench
+    from liangguang.physics.oam_bench import simulate_oam_bench
+    from liangguang.physics.open_system_bench import audit_chiral_bench
+
+    hom = hom_bench()
+    baseline = simulate_multiphoton_bench(hom)["metrics"]
+    hom.get_component("stage").params["stage_offset_mm"] += 1
+    control = simulate_multiphoton_bench(hom)["metrics"]
+    walk = simulate_oam_bench(oam_walk_bench())
+    observed = {r["l"]: r["prob"] for r in walk["distribution"]}
+    error = max(abs(observed.get(k, 0) - v) for k, v in _qutip_oam_walk((0, 0, 45)).items())
+    flux = walk["metrics"]["detected_power"]
+    bath = audit_chiral_bench(reservoir_bench())
+    passed = (
+        baseline["hom_visibility"] > 0.95
+        and baseline["coincidence_probability"] < 0.025
+        and abs(control["coincidence_probability"] - 0.5) < 1e-6
+        and error < 1e-6
+        and abs(flux - 1) < 1e-10
+        and bath["cptp"]
+        and bath["min_bell_fidelity"] > 0.92
+        and bath["direction_trace_distance"] > 0.85
+        and bath["max_steady_trace_distance"] < 0.05
+    )
+    return dict(
+        id="L1-L",
+        name="自由搭建 HOM、OAM 与共享储库",
+        reference="SLOS vs delayed pair, QuTiP tensor walk, two-qubit Bell projectors and Choi audit",
+        passed=bool(passed),
+        metrics=dict(
+            hom_visibility=baseline["hom_visibility"],
+            shifted_coincidence=control["coincidence_probability"],
+            oam_error=error,
+            detected_power=flux,
+            **bath,
+        ),
+        threshold="V > .95, shifted P11 = .5, OAM error < 1e-6, F > .92, trace distance > .85, CPTP",
+    )
+
+
 def run_level1_validation() -> dict[str, Any]:
-    """Execute all 11 Level 1 Independent Cross-Solver benchmarks."""
+    """Execute all 12 Level 1 Independent Cross-Solver benchmarks."""
     t0 = time.perf_counter()
     engine = QuantumOpticsEngine()
     checks = [
@@ -881,6 +927,7 @@ def run_level1_validation() -> dict[str, Any]:
         _bench_1i_hom_and_boson_sampling(),
         _bench_1j_oam_and_cglmp(),
         _bench_1k_quantum_switch_and_contextuality(engine),
+        _bench_1l_unified_compilers(),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
     return {
