@@ -1077,3 +1077,20 @@ export interface ContinuousRayResult {
   phase_scan: { phase_deg: number; detectors: { T: number; R: number } }[];
   svg: string;
 }
+
+export interface PaperResult {
+  task_id: string;
+  citation: string;
+  doi: string;
+  system: string;
+  contract: string;
+  error_metric: string;
+  scores: Record<string, { physics_pass_rate: number; build_ready_rate: number; mean_error: number | null }>;
+}
+
+export interface PaperReport {
+  seeds: number[];
+  solvers: string[];
+  tasks: PaperResult[];
+  supplement: PaperResult;
+}

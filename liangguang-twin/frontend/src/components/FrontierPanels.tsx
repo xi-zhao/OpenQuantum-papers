@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { api } from '../api';
-import type { DesignKey, DualBlueprint, FrontierReport, LearningMetrics, LearningProof } from '../types';
+import type { DesignKey, DualBlueprint, FrontierReport, LearningMetrics, LearningProof, PaperReport } from '../types';
 
 export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; step: number }) {
   const [drawings, setDrawings] = useState<DualBlueprint | null>(null);
@@ -184,7 +184,7 @@ export function FrontierScorecard({ onLoad }: { onLoad: (key: DesignKey) => Prom
 const policies: Record<string, string> = {
   policy_ppo_mixed_topology: 'PPO · 混合拓扑塑形',
   random_masked: '掩码随机', policy_untrained: '训练前', policy_ppo_sparse: 'PPO · 稀疏 RLVR',
-  policy_ppo_shaped: 'PPO · 势能塑形', policy_ppo_trained: 'PPO · 主动测量',
+  policy_ppo_shaped: 'PPO · 势能塑形', policy_ppo_trained: 'PPO · 训练后',
 };
 
 const domains: Record<string, string> = {
@@ -193,8 +193,13 @@ const domains: Record<string, string> = {
   unseen: '同域新种子', topology: '双波片拓扑',
 };
 
+const taskLabels: Record<string, string> = {
+  design: '目标态 · 角度与拓扑', distribution: '双端口条件分布', povm: '双端口 POVM',
+  transfer: '单臂转移矩阵', tomography: 'L3 有限光子主动层析',
+};
+
 const learningMetrics = {
-  pass_rate: '通过率', mean_fidelity: '平均保真度', mean_return: '平均净回报', invalid_action_rate: '无效动作率',
+  pass_rate: '通过率', mean_fidelity: '平均保真度', mean_physics_score: '物理得分', mean_return: '平均净回报', invalid_action_rate: '无效动作率',
 };
 type LearningMetric = keyof typeof learningMetrics;
 
@@ -229,7 +234,7 @@ export function RLLearningProofCard() {
     </label>}
     {proof && Object.entries(proof.experiments).map(([task, splits]) => {
       const names = Array.from(new Set(Object.values(splits).flatMap(rows => Object.keys(rows))));
-      const heading = task === 'design' ? '未见目标光路合成' : 'L3 有限光子主动层析';
+      const heading = taskLabels[task] || task;
       return <div key={task}>
         <h3>{heading}</h3>
         <div style={{ overflowX: 'auto' }}>
@@ -241,11 +246,56 @@ export function RLLearningProofCard() {
             <tbody>{names.map(name => <tr key={name}>
               <th scope="row">{policies[name] || name}</th>
               {Object.entries(splits).map(([split, rows]) =>
-                <td key={split} className="num-col">{metricCell(rows[name], metric)}</td>)}
+                <td key={split} className="num-col">{metric === 'mean_fidelity' && ['distribution', 'povm', 'transfer'].includes(task) ? '—' : metricCell(rows[name], metric)}</td>)}
             </tr>)}</tbody>
           </table>
         </div>
       </div>;
     })}
+  </section>;
+}
+
+const errorLabels: Record<string, string> = {
+  max_prob_err: '最大概率误差', intermediate_distribution_error: '最大逐步分布误差',
+  control_drift: '对照质心漂移（格）', coincidence_probability: '等光程符合概率',
+  tvd: '总变差距离', max_steady_trace_distance: '最大稳态迹距离', max_power_error: '最大功率误差',
+};
+
+const solverLabels: Record<string, string> = {
+  random_blind: '空板基线', structured_blind: '结构盲解', llm: '外部模型',
+};
+
+export function PaperGeneralizationCard() {
+  const [report, setReport] = useState<PaperReport | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let active = true;
+    api.getPaperBenchmark().then(value => { if (active) setReport(value); })
+      .catch(err => { if (active) setError(String(err)); });
+    return () => { active = false; };
+  }, []);
+  return <section className="panel-surface" style={{ marginBottom: 16 }}>
+    <strong>公开论文目标 · 空板留出评测</strong>
+    {error && <p role="alert">{error}</p>}
+    {!error && !report && <p role="status">正在读取论文评测…</p>}
+    {report && <>
+      <p>六道主考题，连续腔单列附题。每种策略使用 {report.seeds.length} 个种子。</p>
+      <div style={{ overflowX: 'auto' }}><table className="data-table" aria-label="论文留出成绩">
+        <thead><tr><th>论文与目标</th><th>体系</th><th>策略</th><th className="num-col">物理通过</th>
+          <th className="num-col">双蓝图</th><th>误差指标</th><th className="num-col">平均误差</th></tr></thead>
+        <tbody>{[...report.tasks, report.supplement].flatMap(task => report.solvers.map((solver, i) => {
+          const score = task.scores[solver];
+          return <tr key={task.task_id + solver}>
+            {i === 0 && <><th className="paper-goal" scope="rowgroup" rowSpan={report.solvers.length}>
+              {task.contract}<br/><a href={`https://doi.org/${task.doi}`}>{task.citation} · {task.doi}</a>
+            </th><td rowSpan={report.solvers.length}>{task.system}</td></>}
+            <td>{solverLabels[solver] || solver}</td>
+            <td className="num-col">{(100 * score.physics_pass_rate).toFixed(0)}%</td>
+            <td className="num-col">{(100 * score.build_ready_rate).toFixed(0)}%</td>
+            <td title={task.error_metric}>{errorLabels[task.error_metric] || task.error_metric}</td><td className="num-col">{score.mean_error?.toPrecision(3) ?? '—'}</td>
+          </tr>;
+        }))}</tbody>
+      </table></div>
+    </>}
   </section>;
 }

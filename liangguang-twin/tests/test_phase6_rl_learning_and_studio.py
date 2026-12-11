@@ -74,7 +74,7 @@ def test_design_to_sandbox_and_blind_gate(tmp_path, quick):
 def test_rl_endpoint(tmp_path):
     client = TestClient(create_app(tmp_path / "trajectories"))
     url = "/api/rl/learning-proof"
-    assert set(client.get(url).json()["experiments"]) == {"design", "tomography"}
+    assert set(client.get(url).json()["experiments"]) == {"design", "distribution", "povm", "transfer", "tomography"}
     target = tmp_path / "benchmarks" / "rl_learning_proof.json"
     target.parent.mkdir(exist_ok=True)
     updated = json.loads((DATA / target.name).read_text())
@@ -83,4 +83,4 @@ def test_rl_endpoint(tmp_path):
     reply = client.get(url)
     assert reply.status_code == 200
     assert reply.json() == json.loads(target.read_text())
-    assert set(reply.json()["experiments"]) == {"design", "tomography"}
+    assert set(reply.json()["experiments"]) == {"design", "distribution", "povm", "transfer", "tomography"}

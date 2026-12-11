@@ -147,6 +147,7 @@ def _bench_physics(spec, bench, limits, metrics):
         metrics.update(
             tvd=sum(abs(probs.get(k, 0) - target.get(k, 0)) for k in probs.keys() | target.keys()) / 2,
             throughput=result["metrics"]["detected_power"],
+            qplates=result["metrics"]["qplates"],
         )
         return (
             result["metrics"]["qplates"] > 0

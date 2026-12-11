@@ -1,4 +1,4 @@
-# 量光孪生 · LiangGuang Twin v1.0
+# 量光孪生 · LiangGuang Twin v1.1
 
 量光孪生提供一个自由空间量子光学实验台。研究者在 Web Studio 拖放器件，Agent 通过 Python、Gymnasium、REST 或 MCP 在同一物理模型中搭建、测量并提交光路。环境记录轨迹，由数值验证器计算奖励。
 
@@ -8,7 +8,7 @@
 - **21 个注册任务**包含 15 个 L1–L4 任务（校准 5、逆向设计 5、预算测量 3、综合流程 2）和 6 个 L5 空板盲测任务。此外，`CustomDesignTask` 可按种子生成目标态、POVM、分布、传输矩阵、双光子 HOM 与 OAM 行走六族设计题。
 - **55 项物理验证**包含 13 项跨求解器与物理检查、36 项文献目标检查、3 项公开实测标量对照、1 项官方 Source Data 逐格点对照、1 项文献包络参考和 1 项合成标定留出。实验台另有 23 个薛鹏组论文模板。文献检查验证选定的可观测量，范围取决于各检查使用的参数、参考曲线和容差。
 - **30 多个 MCP 工具**支持建台、编辑、计数、符合测量、扫描、提交、图编译、导出和高级物理模拟。高级模块覆盖 HOM、玻色采样、OAM 行走与 CGLMP、量子开关电池、因果 Bell、上下文性权衡。
-- **冻结基准**提供 L5 六题 × 三种策略的 18 行对照，以及 NumPy PPO 在设计和层析两个任务域的训练与留出结果。其结论限于报告给出的种子、动作集、求解预算与训练初始化。留出验证依赖私有划分密钥。蓝图给出仿真布局和装调参考，实际搭建仍需核对元件规格、安装间隙与现场标定。系统辨识结果随输入计数和噪声模型变化。
+- **冻结基准**提供 L5 六题 × 三种策略的 18 行对照、四族设计与 L3 层析的五初始化 NumPy PPO 证据，以及六道公开论文盲测和连续腔附题。其结论限于报告给出的种子、动作集、求解预算与训练初始化。盲测验收器保留独立的探针流，冻结 PPO 实验在本次调用内固定探针，便于跨机器复核。蓝图给出仿真布局和装调参考，实际搭建仍需核对元件规格、安装间隙与现场标定。系统辨识结果随输入计数和噪声模型变化。
 
 实验组可从器件与端口约定、毫米蓝图打印和标定 CSV 开始。[实验组协作指南](docs/LAB_COLLABORATION_GUIDE.md)
 
@@ -21,6 +21,8 @@
 腔长决定自由光谱范围。两个腔预设在 810 nm 将公共散射相位调到最近共振，`phase_detune_deg` 以此为零点。三角 Sagnac 的两块半波片分别固定在 0° 和设定角 θ。两向通过波片的次序相反，外加方向性相位差 φ 后，T 端口功率为 [1 + cos(4θ) cos(φ)]/2。
 
 ## 自由搭建台面的三种求解器
+
+Perceval 对应 Fock 多光子网络，LightPipes 传播 OAM 矢量场，QuTiP 演化共享储库 Lindblad 方程。三者均可读取自由搭建的台面。
 
 运行 `liangguang bench-physics --mode multiphoton` 可演练 HOM，也可将模式改为 `oam` 或 `lindblad`。增加 `--bench bench.json` 可读取自己的 `BenchState`。REST 使用 POST，路径前缀为 `/api/sessions/{session_id}/`。MCP 使用同名 Python 求解器工具并传入 `session_id`。精确读数遵守盲测会话限制。
 
@@ -36,11 +38,11 @@ OAM 场以 810 nm 传播。相邻器件的孔位距离决定传播长度，节�
 
 共享储库实现有效的双比特奇偶校验耗散。两个跳算符分别为 √γ X₁(I+Z₁Z₂)/2 和 √γ Z₁(I+X₁X₂)/2。每段由连续 `cycle_index` 和正的 `duration` 排序，频率和速率使用同一时间单位。示例依次执行单臂 Y 脉冲、共享耗散和双臂 X 脉冲，反转时沿同一张表逆序执行。默认经过四个周期读出，同时返回周期映射的不动点、耗散段 Liouvillian 谱隙、Floquet 谱隙与 Choi 审计。双臂布局图表示有效耦合的安装位置，共享浴的微观硬件实现与标定属于实验输入。
 
-## M3 验收与学习基线
+## 多初始化 PPO 与留出目标
 
-M3 基线记录了 197 项回归测试。Gymnasium 官方检查覆盖两个 JSON 模式、MultiDiscrete 和 Box 数值模式。该版物理验证为 53/53。L5 六题各取三个冻结种子，双层图搜索在 18/18 次达到可建造验收；同一报告还保留原始网格和图布局两条对照。
+v1.1 回归集包含 256 项测试。Gymnasium 官方检查覆盖两种 JSON 模式、MultiDiscrete 和 Box 数值模式。L5 六题各取三个冻结种子，双层图搜索在 18/18 次达到双蓝图验收。原始网格与图布局对照可在同一报告中查阅。
 
-PPO 每次训练 28 轮，每轮 24 条轨迹。表中为 5 个独立初始化在相同 32 个冻结目标上的通过率（%，均值 ± 样本标准差）。单波片使用 HWP，双波片先放固定 22° QWP 再放 HWP，表头角度均指后者的目标角度。128 个目标均经光路构造和终端验证。
+目标态与层析的 PPO 每次训练 28 轮，每轮 24 条轨迹。表中为 5 个独立初始化在相同 32 个冻结目标上的通过率（%，均值 ± 样本标准差）。单波片使用 HWP，双波片先放固定 22° QWP 再放 HWP，表头角度均指后者的目标角度。128 个目标均经光路构造和终端验证。
 
 | 策略 | 单波片 3–20° | 单波片 25–40° | 双波片 3–20° | 双波片 25–40° |
 |---|---:|---:|---:|---:|
@@ -54,6 +56,24 @@ PPO 每次训练 28 轮，每轮 24 条轨迹。表中为 5 个独立初始化�
 
 L3 主动层析每次最多采三组计数，所有臂共用最小二乘读出。随机、训练前、稀疏 PPO 的通过率分别为 28.1 ± 8.0%、12.5 ± 3.8%、100 ± 0%。评测统一关闭塑形，全部动作合法。逐初始化参数、逐目标记录及 95% t 区间随包发布。[完整结果](data/benchmarks/rl_learning_proof.md)
 
+新增三族从空板开始，每次初始化训练 28 轮、每轮 6 条轨迹。五次初始化共用 32 个冻结留出目标，每族使用独立的种子段。相同策略在评测期间读取数值目标张量，关闭奖励塑形。下表给出跨初始化均值，± 表示样本标准差。
+
+| 合成目标 | 掩码随机通过率 | 训练前通过率 | PPO 通过率 | PPO 平均净回报 |
+|---|---:|---:|---:|---:|
+| 双端口条件分布 | 3.75 ± 4.07% | 0% | 100 ± 0% | 0.9933 |
+| 双端口部分投影 POVM | 5.00 ± 2.80% | 0% | 100 ± 0% | 0.9933 |
+| 单臂被动转移矩阵 | 4.38 ± 3.56% | 0% | 100 ± 0% | 0.9943 |
+
+三种策略共享六种排列和 Jones 前向校准。在六个角度分区内分别搜索波片角和 PPBS 透射率，策略学习元件次序与分区权重。分布与 POVM 覆盖经 HWP 旋转的一对互补实效应，转移矩阵覆盖单 HWP 接等偏振衰减。三族的物理得分是验收器的二值输出。它们的实测误差分别为总变差距离、最大概率误差和转移误差。共用 JSON 格式中的保真度字段对这三族以 0 占位，Studio 显示为缺测。五个初始化上的配对改善均为正，单侧符号检验 p=0.03125，未作多重比较校正。JSON 记录逐目标误差、两对照的配对差和 95% t 区间。[训练与留出结果](data/benchmarks/rl_learning_proof.md)
+
+## 公开论文留出考卷
+
+`liangguang paper-bench --solvers random_blind,structured_blind --seeds 42,101` 运行六项主考题，随后执行 Pérot–Fabry 连续腔附题。主考题依次验收四面体 SIC 效应、量子行走复苏、非厄米边界积累、双光子 HOM 延迟对照、三级 OAM 概率分布，以及同一共享浴对 HV 和混态的双向 Bell 态制备。附题按自由光谱范围与 Airy 透射谱验收。六项主考题在两个种子上均有可输出双蓝图的解，空板基线 0/12。连续腔物理验收 2/2，目前只输出毫米光路图。[论文、验收指标与逐题结果](data/benchmarks/paper_generalization_report.md)
+
+这份考卷检验本项目 PPO 训练集外的公开物理目标。结构盲解可使用通用图搜索、参数化布局与器件前向模型。外部模型只收到公开契约、台面和过程观测，预训练时是否接触过这些论文未知。运行 `liangguang paper-bench --agents llm --llm-model MODEL --llm-base-url URL --llm-timeout-s 30` 可接入 OpenAI 兼容服务。回环测试覆盖模型生成动作、空板编辑和终端判分。
+
+评测中心显示当前成绩。REST 使用 `GET /api/benchmarks/paper-generalization` 与 `POST /api/benchmarks/paper-generalization/run`，每个服务进程同时接受一个任务，每次最多 84 个回合。MCP 使用 `list_paper_generalization_tasks` 与 `get_paper_generalization_report`。CLI 与 REST 默认将新运行写入 `data/benchmarks/runs/`，读取时优先使用新结果，其次读取包内冻结资源。
+
 自定义分布诊断检验是否存在归一化量子比特 POVM；对偏振依赖损耗后再归一化的计数，需另行建模。REST 采样与建台响应均含 `feasibility`，建台传 `strict_feasibility=true` 会对不满足该模型的分布返回 422。数值观测保留所有目标坐标，使用 float32 表示，原始双精度值可从 JSON 观测读取。
 
 数值 Gym 的 `custom_goal_tensor` 采用 Python 半开切片。`[0:4]` 是态、POVM、分布、传输的 one-hot 编码，索引 4、5 分别为干涉标志和目标端口数除以 8（态目标允许任意端口数，记为 0）。`[6:9]` 为 Z、X、Y 顺序的 Stokes 分量，`[9:33]` 为 6 个效应各自的 I、X、Y、Z 系数，`[33:81]` 为 H、V、D、A、R、L 六行八列的概率，`[81:89]` 按行存储 Jones 矩阵的实部、虚部。`[89:95]` 存储各族验收阈值，顺序见 `CUSTOM_LIMITS`，随后是 `min_throughput`。`custom_goal_mask` 的前 6 位标记有效输入，随后 8 位标记有效端口，最后两位按低位在前编码家族索引。
@@ -65,7 +85,7 @@ L3 主动层析每次最多采三组计数，所有臂共用最小二乘读出�
 安装发行 wheel 需要 Python 3.11 或更高版本。GUI 与冻结基准已随 wheel 分发。
 
 ```sh
-python -m pip install ./liangguang_twin-1.0.0-py3-none-any.whl
+python -m pip install ./liangguang_twin-1.1.0-py3-none-any.whl
 liangguang serve
 ```
 
@@ -79,7 +99,7 @@ uv pip install -e '.[dev]'
 uv build
 ```
 
-Docker Compose 默认将端口映射到本机回环。首次构建后，挂载空的 `./data` 也能查看前端和冻结报告。Compose 中的 OpenAI 兼容凭据可按需配置，本地物理模拟无需凭据。
+v1.1 在空工作目录从解包 wheel 启动验收。实体光学台搭建与 Docker 容器运行尚待独立实测。Docker Compose 默认将端口映射到本机回环。首次构建后，挂载空的 `./data` 也能查看前端和冻结报告。Compose 中的 OpenAI 兼容凭据可按需配置，本地物理模拟无需凭据。
 
 ```sh
 docker compose up --build
@@ -104,7 +124,7 @@ liangguang mcp
 
 `LIANGGUANG_FRONTEND_DIST` 与 `LIANGGUANG_BUNDLED_BENCHMARKS_DIR` 可分别指定静态页面和只读基准目录。`LIANGGUANG_BLUEPRINT_DIR` 指定 MCP 可导出蓝图的根目录，默认是 `data/blueprints`。用 `DELETE /api/sessions/{session_id}` 或 MCP 的 `close_session` 结束对应会话，即可释放其盲测限制。REST 服务最多保留 128 个会话，一小时无操作的会话在下次会话访问时过期。
 
-## 公开论文 Source Data 标定
+## 薛鹏组 2020 与 2022 年官方 Source Data 标定
 
 运行 `liangguang calibrate-published` 或在 Studio 的「前沿光学与标定 → System-ID 标定」运行实测标定。四个工作簿的逐行数值、缺失项、来源和 SHA-256 存在 `data/published_source_data/`。用 `python tools/import_published_source_data.py <原始工作簿目录>` 可重建。REST 的 `GET /api/calibration/published-source-data` 列出来源，`POST /api/calibration/published-source-data/run` 和 MCP 工具 `run_published_source_data_calibration` 返回拟合与逐点结果。
 

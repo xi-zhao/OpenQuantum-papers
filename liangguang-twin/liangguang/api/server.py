@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections import OrderedDict
-from threading import RLock
+from threading import BoundedSemaphore, RLock
 from time import monotonic
 from pathlib import Path
 from typing import Any, Literal
@@ -126,6 +126,14 @@ class LindbladRequest(BaseModel):
 
 class ImportBenchRequest(BaseModel):
     bench: BenchState
+
+
+class PaperBenchmarkRequest(BaseModel):
+    solvers: list[Literal["random_blind", "structured_blind", "llm"]] = Field(
+        default=["random_blind", "structured_blind"], min_length=1, max_length=3)
+    seeds: list[int] = Field(default=[42, 101], min_length=1, max_length=8)
+    llm_model: str = Field(default="gpt-4o", max_length=128)
+    llm_timeout_s: float = Field(default=60, gt=0, le=120)
 
 
 class FrontierBenchmarkRequest(BaseModel):
@@ -278,7 +286,7 @@ class SystemIdCalibrationRequest(BaseModel):
 def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
     app = FastAPI(
         title="量光孪生 · LiangGuang Twin RLVR API",
-        version="1.0.0",
+        version="1.1.0",
         description="Free-space Quantum Optics Digital Twin, Deterministic RLVR Verifier, and Trajectory Pipeline",
     )
 
@@ -345,7 +353,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "1.0.0",
+            "version": "1.1.0",
             "active_sessions": len(sessions),
             "equipment_count": len(COMPONENT_CATALOG),
             "tasks_count": len(TASK_REGISTRY),
@@ -461,6 +469,36 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
                             )
                         }
         raise HTTPException(404, "Passed benchmark design not found.")
+
+    paper_lock = BoundedSemaphore(1)
+    paper_runs = bench_history_file.parent / "runs"
+
+    @app.get("/api/benchmarks/paper-generalization")
+    def paper_generalization():
+        from liangguang.agents.paper_generalization import read_paper_report
+        forbid_blind_access()
+        try:
+            return read_paper_report(paper_runs)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Paper benchmark report unavailable") from exc
+
+    @app.post("/api/benchmarks/paper-generalization/run")
+    def run_paper_generalization(req: PaperBenchmarkRequest = PaperBenchmarkRequest()):
+        from liangguang.agents.paper_generalization import run_paper_generalization_benchmark, save_report
+        forbid_blind_access()
+        if len(req.solvers) * len(req.seeds) * 7 > 84:
+            raise HTTPException(422, "Maximum 84 episodes per request")
+        if not paper_lock.acquire(blocking=False):
+            raise HTTPException(429, "A paper benchmark is already running")
+        try:
+            report = run_paper_generalization_benchmark(
+                req.solvers, req.seeds, dict(model=req.llm_model, timeout_s=req.llm_timeout_s))
+            save_report(report, paper_runs)
+            return report
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        finally:
+            paper_lock.release()
 
     @app.get("/api/rl/learning-proof")
     def learning_proof():

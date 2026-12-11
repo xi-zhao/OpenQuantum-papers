@@ -18,11 +18,12 @@ from tempfile import NamedTemporaryFile
 import numpy as np
 from scipy.stats import binomtest, t as student_t
 
+from liangguang.verifier.frontier import frozen_replay_probes
 from liangguang.paths import data_dir
 from liangguang.env.environment import LiangGuangEnv
 from liangguang.env.gym_wrapper import GymnasiumOpticalEnv, KINDS
 from liangguang.physics.jones import hwp_matrix, qwp_matrix, PAULI_X, PAULI_Y, PAULI_Z
-from liangguang.physics.jones import jones_to_stokes
+from liangguang.physics.jones import jones_to_stokes, state_vector
 from liangguang.tasks.custom import ComplexMatrix, CustomDesignSpec
 
 
@@ -160,6 +161,100 @@ def design(ep):
     ep.step(6)
 
 
+INSTRUMENTS = ("distribution", "povm", "transfer")
+INSTRUMENT_TEST = {
+    task: tuple(range(10100 + i * 100, 10132 + i * 100))
+    for i, task in enumerate(INSTRUMENTS)
+}
+INSTRUMENT_BATCH = 6
+PROBES = ("H", "V", "D")
+PRIOR = {
+    "distribution": "共享 HWP、互补透射 PPBS 与两端口排列，以及 H/V/D 输入的 Born 概率校准。",
+    "povm": "共享 HWP、互补透射 PPBS 与两端口排列，以及实对称二效应的 Pauli 系数校准。",
+    "transfer": "共享单轨 HWP、等偏振衰减 PPBS 与单端口排列，以及绝对 Jones 矩阵校准。",
+}
+
+
+def instrument_response(task, angle, transmission):
+    plate = hwp_matrix(angle)
+    if task == "transfer":
+        return np.sqrt(0.992 * 0.985 * transmission) * plate
+    return plate.conj().T @ np.diag([transmission, 1 - transmission]) @ plate
+
+
+@lru_cache(maxsize=256)
+def instrument_target(task, seed):
+    rng = np.random.default_rng(seed)
+    response = instrument_response(task, rng.uniform(4, 40), rng.uniform(0.62, 0.90))
+    if task == "transfer":
+        fields = {"matrix": ComplexMatrix.from_array(response)}
+    elif task == "povm":
+        fields = {
+            "effects": [
+                ComplexMatrix.from_array(e) for e in (response, np.eye(2) - response)
+            ]
+        }
+    else:
+        fields = {"distributions": {}}
+        for probe in PROBES:
+            ket = state_vector(probe)
+            prob = float(np.vdot(ket, response @ ket).real)
+            fields["distributions"][probe] = [prob, 1 - prob]
+    return CustomDesignSpec(family="target_" + task, **fields)
+
+
+@lru_cache(maxsize=3)
+def instrument_calibration(task):
+    # Retain the best local calibration in each of six equal angle bands.
+    # Every policy receives the same menu, independent of the hidden verifier.
+    settings, rows = [], []
+    for angle in range(0, 48):
+        for level in range(108, 165, 2):
+            response = instrument_response(task, angle, level / 180)
+            settings.append((angle, level))
+            if task == "distribution":
+                rows.append(
+                    [
+                        np.vdot(state_vector(k), response @ state_vector(k)).real
+                        for k in PROBES
+                    ]
+                )
+            elif task == "povm":
+                a, b = response.real
+                rows.append([(a[0] + b[1]) / 2, a[1], (a[0] - b[1]) / 2])
+            else:
+                rows.append(response.real.ravel())
+    return settings, np.array(rows)
+
+
+def instrument(ep, task):
+    order = ORDERS[ep.choose(categorical(len(ORDERS), 0))]
+    slots = {"PPKTP": ("PPKTP",), "plate": ("HWP", "PBS"), "APD": ("APD",)}
+    parts = [p for slot in order for p in slots[slot]]
+    for i, name in enumerate(parts):
+        ep.step(0, kind=KIND[name], x=2 * i, y=4)
+    if task != "transfer":
+        ep.step(0, kind=KIND["APD"], x=2 * parts.index("PBS"), y=1)
+    goal = ep.obs["custom_goal_tensor"]
+    indices = {
+        "distribution": [33, 41, 49],
+        "povm": [9, 10, 12],
+        "transfer": [81, 82, 83, 84],
+    }
+    settings, calibration = instrument_calibration(task)
+    errors = np.linalg.norm(calibration - goal[indices[task]], axis=1).reshape(6, -1)
+    local = errors.argmin(axis=1)
+    features = np.zeros((6, DIM))
+    features[:, 9] = -10 * errors[np.arange(6), local]
+    band = ep.choose(features)
+    angle, level = settings[band * errors.shape[1] + local[band]]
+    ep.angle("HWP", angle)
+    idx = parts.index("PBS")
+    ep.step(3, idx=idx, setting=level)
+    ep.step(3, kind=1, idx=idx, setting=level if task == "transfer" else 180 - level)
+    ep.step(6)
+
+
 def tomography(ep):
     history, contrasts = [], []
     for _ in range(3):
@@ -196,11 +291,16 @@ def rollout(env, task, theta, rng, seed, domain=DOMAINS[0], mode="sample"):
     options = (
         {"custom_spec": target(seed, domain)[0]}
         if task == "design"
+        else {"custom_spec": instrument_target(task, seed)}
+        if task in INSTRUMENTS
         else {"task_id": "l3_single_qubit_qst"}
     )
     obs, _ = env.reset(seed=seed, options=options)
     ep = Episode(env, obs, theta, rng, mode)
-    (design if task == "design" else tomography)(ep)
+    if task in INSTRUMENTS:
+        instrument(ep, task)
+    else:
+        (design if task == "design" else tomography)(ep)
     return ep
 
 
@@ -293,6 +393,20 @@ def evaluate(task, params, seeds, domain, mode, init):
             fidelity=e.report["metrics"].get(
                 "fidelity", e.report["metrics"].get("qst_fidelity", 0)
             ),
+            **(
+                {
+                    "physics_score": e.report["physics_score"],
+                    "physics_error": e.report["metrics"].get(
+                        {
+                            "distribution": "tvd",
+                            "povm": "max_prob_err",
+                            "transfer": "transfer_error",
+                        }[task]
+                    ),
+                }
+                if task in INSTRUMENTS
+                else {}
+            ),
             passed=e.report["passed"],
             net_return=sum(e.rewards),
             steps=len(e.rewards),
@@ -303,9 +417,13 @@ def evaluate(task, params, seeds, domain, mode, init):
     return result
 
 
+REPLAY_KEY = b"frozen-ppo-instrument-probes-v1"
+
+
+@frozen_replay_probes(REPLAY_KEY)
 def run_initialization(init):
     training, experiments = {}, {}
-    for task in ("design", "tomography"):
+    for task in ("design", "tomography", *INSTRUMENTS):
         arms = (
             ("policy_ppo_sparse", "policy_ppo_shaped", "policy_ppo_mixed_topology")
             if task == "design"
@@ -319,6 +437,7 @@ def run_initialization(init):
                 init,
                 shaped=name.endswith(("shaped", "topology")),
                 mixed=name.endswith("topology"),
+                batch=INSTRUMENT_BATCH if task in INSTRUMENTS else BATCH,
             )
             params.update(random_masked=initial, policy_untrained=initial)
             params[name] = theta
@@ -330,7 +449,7 @@ def run_initialization(init):
             )
         experiments[task] = {}
         for domain in DOMAINS if task == "design" else ("unseen",):
-            seeds = TEST if task == "design" else QST_TEST
+            seeds = TEST if task == "design" else INSTRUMENT_TEST.get(task, QST_TEST)
             experiments[task][domain] = {
                 name: evaluate(
                     task,
@@ -351,6 +470,7 @@ def statistics(values):
     return dict(mean=mean, std=std, ci95=[mean - half, mean + half])
 
 
+@frozen_replay_probes(REPLAY_KEY)
 def verify_domains():
     env = GymnasiumOpticalEnv(obs_mode="numeric_graph")
     witnesses = {}
@@ -381,6 +501,7 @@ def verify_domains():
     return witnesses
 
 
+@frozen_replay_probes(REPLAY_KEY)
 def verify_families():
     """Bracket the first verifier failure along one physical knob per family."""
     diagonal = np.diag([0.75, 0.25])
@@ -501,19 +622,51 @@ def generate():
                     if wins + losses
                     else 1.0,
                 )
+    paired = {}
+    for task in INSTRUMENTS:
+        paired[task] = {}
+        for baseline in ("random_masked", "policy_untrained"):
+            comparison = paired[task][baseline] = {}
+            for metric in ("pass_rate", "mean_return", "mean_physics_score"):
+                pairs = [r["experiments"][task]["unseen"] for r in runs]
+                deltas = [
+                    p["policy_ppo_trained"][metric] - p[baseline][metric] for p in pairs
+                ]
+                nonzero = [d for d in deltas if d != 0]
+                comparison[metric] = dict(
+                    **statistics(deltas),
+                    deltas=deltas,
+                    sign_test_p_one_sided=(
+                        binomtest(
+                            sum(d > 0 for d in nonzero),
+                            len(nonzero),
+                            alternative="greater",
+                        ).pvalue
+                        if nonzero
+                        else 1.0
+                    ),
+                )
     return dict(
+        paired_instrument_gains=paired,
         init_seeds=INIT_SEEDS,
         train_seeds=TRAIN,
         test_seeds=TEST,
         tomography_test_seeds=QST_TEST,
+        instrument_test_seeds=INSTRUMENT_TEST,
+        instrument_priors=PRIOR,
         protocol=dict(
             algorithm="PPO-Clip",
             epochs=EPOCHS,
             batch=BATCH,
+            instrument_batch=INSTRUMENT_BATCH,
             evaluation_shaping=False,
             clip=0.2,
             shaping_weight=0.2,
-            gamma={"design": 0.95, "tomography": 1.0},
+            gamma={
+                "design": 0.95,
+                "tomography": 1.0,
+                **dict.fromkeys(INSTRUMENTS, 1.0),
+            },
         ),
         mixed_minus_single=contrasts,
         domain_witnesses=witnesses,
@@ -529,12 +682,15 @@ def save(report, directory):
     lines = [
         "# 五次 PPO 初始化的留出评测",
         "",
-        "每臂每次训练使用 %d × %d 条轨迹，评测关闭塑形。表中为五次初始化的均值 ± 样本标准差，各域共用 32 个冻结种子。JSON 含逐次训练参数、曲线、逐目标结果与初始化均值的双侧 95%% Student t 区间。"
+        "目标态和层析每臂每次训练使用 %d × %d 条轨迹，评测关闭塑形。表中为五次初始化的均值 ± 样本标准差，目标态各域与层析各用 32 个冻结种子。JSON 含逐次训练参数、曲线、逐目标结果与初始化均值的双侧 95%% Student t 区间。"
         % (EPOCHS, BATCH),
         "",
         "设计策略共享六种元件排列、单 HWP 或固定 22° QWP 后接 HWP，以及 0–90° 的两度角度网格。所有臂共享 Jones 前向校准特征，PPO 学习选项权重。混合臂采用与塑形臂相同奖励，双拓扑各占一半训练预算。角度留出检验固定校准先验下的迁移。层析策略最多选择三次测量，共享最小二乘读出。",
         "",
-        "| 任务 | 留出域 | 策略 | 通过率 | 保真度 | 净回报 |",
+        f"新增三族每臂训练 {EPOCHS} × {INSTRUMENT_BATCH} 条轨迹，每族 32 个独立留出目标。六个角度分区各保留 Jones 校准残差最小的一组角度和透射率，策略学习排列与分区选择。",
+        *[f"- {task}：{boundary}" for task, boundary in PRIOR.items()],
+        "",
+        "| 任务 | 留出域 | 策略 | 通过率 | 物理得分 | 净回报 |",
         "|---|---|---|---:|---:|---:|",
     ]
     for task, splits in report["experiments"].items():
@@ -543,9 +699,18 @@ def save(report, directory):
                 stats = row["across_initializations"]
                 cells = [
                     f"{stats[k]['mean']:.3f} ± {stats[k]['std']:.3f}"
-                    for k in ("pass_rate", "mean_fidelity", "mean_return")
+                    for k in ("pass_rate", "mean_physics_score", "mean_return")
                 ]
                 lines.append("| " + " | ".join([task, domain, name, *cells]) + " |")
+    lines.append("")
+    for task, comparisons in report["paired_instrument_gains"].items():
+        for baseline, metrics in comparisons.items():
+            g = metrics["pass_rate"]
+            lo, hi = g["ci95"]
+            lines.append(
+                f"- {task} 相对 {baseline} 的配对通过率差 {g['mean']:.3f}，95% t 区间 "
+                f"[{lo:.3f}, {hi:.3f}]，单侧配对符号检验 p={g['sign_test_p_one_sided']:.5f}。"
+            )
     lines.extend(
         [
             "",

@@ -11,6 +11,12 @@ class StudioBuildHook(BuildHookInterface):
             build_data.setdefault("force_include", {})[str(Path(self.root) / "data/published_source_data")] = (
                 "liangguang/_bundled/published_source_data"
             )
+            for stem in ("rl_learning_proof", "paper_generalization_report"):
+                for extension in ("json", "md"):
+                    name = f"{stem}.{extension}"
+                    build_data["force_include"][str(Path(self.root) / "data/benchmarks" / name)] = (
+                        f"liangguang/_bundled/benchmarks/{name}"
+                    )
         frontend = Path(self.root) / "frontend"
         prebuilt = (Path(self.root) / "PKG-INFO").exists() or not (frontend / "package.json").exists()
         if prebuilt and (frontend / "dist/index.html").is_file():

@@ -127,6 +127,29 @@ def frontier_eval(tasks: str = "l5_bian_sic_povm,l5_gao_yang_lee_mzi", seeds: st
     console.print((out / "l5_ablation_report.md").read_text())
 
 
+@app.command(name="paper-bench")
+def paper_bench(
+    solvers: str = typer.Option("random_blind,structured_blind", "--solvers", "--agents"),
+    seeds: str = "42,101",
+    llm_model: str = "gpt-4o",
+    llm_base_url: Optional[str] = None,
+    llm_timeout_s: float = 60.0,
+    out: Optional[Path] = None,
+):
+    """Evaluate six public paper targets and the continuous-cavity supplement."""
+    from liangguang.agents.paper_generalization import check_output, run_paper_generalization_benchmark, save_report
+    try:
+        directory = check_output(out or data_dir() / "benchmarks/runs")
+        report = run_paper_generalization_benchmark(
+            [s.strip() for s in solvers.split(",")], [int(s) for s in seeds.split(",")],
+            dict(model=llm_model, base_url=llm_base_url, timeout_s=llm_timeout_s),
+        )
+        save_report(report, directory)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(directory / "paper_generalization_report.json")
+
+
 @app.command()
 def train_rl(out: Path = typer.Option(lambda: data_dir() / "benchmarks/runs", "--out", "--out-dir")):
     """Train the PPO policies and save both holdout reports."""

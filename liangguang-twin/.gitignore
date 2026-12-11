@@ -19,3 +19,5 @@ data/benchmarks/quick/
 !data/benchmarks/l5_ablation_report.json
 !data/benchmarks/rl_learning_proof.json
 data/benchmarks/history.lock
+
+!data/benchmarks/paper_generalization_report.json

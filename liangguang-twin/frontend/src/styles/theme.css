@@ -880,6 +880,18 @@ body,
   white-space: nowrap;
 }
 
+.data-table .paper-goal {
+  color: var(--text-primary);
+  font-size: inherit;
+  white-space: normal;
+  min-width: 18rem;
+}
+
+.paper-goal a {
+  color: var(--accent-primary);
+  font-weight: 400;
+}
+
 .data-table td {
   padding: 10px;
   border-bottom: 1px solid var(--border-subtle);

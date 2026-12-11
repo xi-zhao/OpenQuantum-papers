@@ -1,5 +1,7 @@
 """Terminal-only optical challenges. Every intervention operates on a private bench copy."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import math
 import hashlib
 import hmac
@@ -20,7 +22,23 @@ from liangguang.physics.optical_path import coherence_length_um
 from liangguang.tasks.frontier import DOMAIN, TETRA
 
 
+_replay_key = ContextVar("liangguang_replay_key", default=None)
+
+
+@contextmanager
+def frozen_replay_probes(key: bytes):
+    """Scope a published replay split to its caller; live episodes use their private key."""
+    token = _replay_key.set(key)
+    try:
+        yield
+    finally:
+        _replay_key.reset(token)
+
+
 def _holdout_key():
+    replay = _replay_key.get()
+    if replay is not None:
+        return replay
     # Separate the published design seed from the private probe stream. A
     # deployment may supply a fixed key to reproduce a split on another host.
     supplied = os.environ.get("LIANGGUANG_HOLDOUT_KEY")

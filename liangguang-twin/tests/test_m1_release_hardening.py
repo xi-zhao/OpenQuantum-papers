@@ -65,7 +65,7 @@ def test_isolated_wheel(tmp_path):
     with ZipFile(next(tmp_path.glob("*.whl"))) as wheel:
         wheel.extractall(unpacked)
         resources = {p.split("/")[-1] for p in wheel.namelist() if "/_bundled/benchmarks/" in p}
-        assert resources == {f"{name}.{ext}" for name in ("rl_learning_proof", "l5_ablation_report") for ext in ("md", "json")}
+        assert resources == {f"{name}.{ext}" for name in ("rl_learning_proof", "l5_ablation_report", "paper_generalization_report") for ext in ("md", "json")}
     cwd = tmp_path / "empty"
     cwd.mkdir()
     data = tmp_path / "volume"

@@ -107,6 +107,22 @@ def list_tasks() -> str:
 
 
 @mcp.tool()
+def list_paper_generalization_tasks() -> str:
+    """List the six public paper contracts and their citations."""
+    from liangguang.agents.paper_generalization import list_paper_generalization_tasks as catalog
+    _forbid_blind_access()
+    return json.dumps(catalog(), ensure_ascii=False)
+
+
+@mcp.tool()
+def get_paper_generalization_report() -> str:
+    """Return the latest paper benchmark or bundled evaluation."""
+    from liangguang.agents.paper_generalization import read_paper_report
+    _forbid_blind_access()
+    return json.dumps(read_paper_report(), ensure_ascii=False)
+
+
+@mcp.tool()
 def list_frontier_tasks() -> str:
     """List public contracts for six blind blank-board challenges."""
     return json.dumps([s.model_dump() for s in list_task_specs(include_frontier=True) if s.tier.value == "L5"], ensure_ascii=False)
