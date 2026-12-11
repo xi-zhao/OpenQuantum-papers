@@ -30,7 +30,7 @@ import type {
   VerificationReport,
 } from './types';
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
@@ -53,7 +53,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  explorationArenas: () => request<ExplorationArena[]>('/api/exploration/arenas'),
+  explorationArenas: () => request<ExplorationArena[]>('/api/exploration/arenas?include_multidof=true'),
   explorationTraces: () => request<{ traces: ExplorationTrace[] }>('/api/exploration/traces/latest'),
   explorationSessions: (signal: AbortSignal) =>
     request<ExplorationSessionSummary[]>('/api/exploration/sessions', { signal }),
@@ -92,7 +92,7 @@ export const api = {
   getPresets: () => request<PresetInfo[]>('/api/presets'),
   getPaperTemplates: () => request<PaperTemplateInfo[]>('/api/paper-templates'),
   getTasks: (seed = 42, tier?: string) =>
-    request<TaskSpec[]>(`/api/tasks?seed=${seed}${tier ? `&tier=${tier}` : ''}`),
+    request<TaskSpec[]>(`/api/tasks?include_frontier=true&include_multidof=true&seed=${seed}${tier ? `&tier=${tier}` : ''}`),
 
   sampleCustomTask: (family: DesignFamily, seed: number, holdout_topology: boolean) =>
     request<CustomDesignSpec>('/api/custom-tasks/sample', {

@@ -44,7 +44,7 @@ def check_unpacked_wheel():
     assert js.status_code == 200 and "javascript" in js.headers["content-type"]
     health = client.get("/api/health")
     assert health.status_code == 200 and health.json()["total_tasks_count"] == 21
-    assert health.json()["version"] == "2.2.0"
+    assert health.json()["version"] == "3.0.0"
     report = client.get("/api/frontier/benchmark/latest")
     assert report.status_code == 200
     rows = report.json()["rows"]

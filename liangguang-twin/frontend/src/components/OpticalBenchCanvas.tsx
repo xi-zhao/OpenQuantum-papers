@@ -1,3 +1,4 @@
+import { ComponentGlyph } from './OpticIcons';
 import React, { useRef, useState } from 'react';
 import type {
   APDReadout,
@@ -30,7 +31,7 @@ interface OpticalBenchCanvasProps {
   overlays?: CanvasOverlays;
   highlightIds?: Set<string> | null;
   onSelect: (id: string | null) => void;
-  onPlaceAt: (type: ComponentType, x: number, y: number) => void;
+  onPlaceAt: (type: ComponentType, x: number, y: number, z: number) => void;
   onMoveComponent: (id: string, x: number, y: number) => void;
   onHoverCell?: (cell: { x: number; y: number } | null) => void;
 }
@@ -108,7 +109,7 @@ function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout, hardwar
         <g>
           <polygon points={pts} fill="rgba(56,189,248,0.12)" stroke="#38bdf8" strokeWidth={1.5} />
           <text y={3} textAnchor="middle" fill="#bae6fd" fontSize={8.5} fontWeight={600} fontFamily="var(--font-mono)">
-            BD{dir >= 0 ? '↓' : '↑'}
+            {p.walkoff_axis === 'V' ? 'V-BD' : 'BD' + (dir >= 0 ? '↓' : '↑')}
           </text>
         </g>
       );
@@ -267,6 +268,9 @@ function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout, hardwar
         </g>
       );
     }
+    default:
+      return <g><g transform="translate(-15 -15)"><ComponentGlyph type={comp.type} size={30}/></g>
+        <text className="optic-caption" y={22}>{comp.type}</text></g>;
   }
 }
 
@@ -290,6 +294,7 @@ export function OpticalBenchCanvas({
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
 
+  const [plane, setPlane] = useState<number | null>(null);
   const [paperMode, setPaperMode] = useState(false);
   const paper = React.useMemo(() => {
     if (!schematicSvg || !paperMode) return null;
@@ -335,7 +340,8 @@ export function OpticalBenchCanvas({
 
   const roles = new Map(physicalOptics?.flatMap(o => o.logical_node_ids.map(id => [id,o.hardware_role] as const)));
   const apdMap = new Map(apds.map((a) => [a.detector_id, a]));
-  const compByCell = new Map(bench.components.map((c) => [`${c.x},${c.y}`, c]));
+  const visibleComponents = bench.components.filter(c => plane === null || (c.z ?? 0) === plane || c.params.span_z === true);
+  const compByCell = new Map(visibleComponents.map((c) => [`${c.x},${c.y}`, c]));
   const showBuildOrder = Boolean(overlays?.buildOrder && manufacturability);
   const showOpl = Boolean(overlays?.opl && manufacturability);
   const showTolerance = Boolean(overlays?.tolerance && manufacturability);
@@ -371,7 +377,7 @@ export function OpticalBenchCanvas({
     const comp = bench.components.find((c) => c.id === draggingId);
     setDraggingId(null);
     if (cell && comp && !comp.locked && (cell.x !== comp.x || cell.y !== comp.y)) {
-      if (!compByCell.has(`${cell.x},${cell.y}`)) {
+      if (!bench.components.some(other => other.x === cell.x && other.y === cell.y && (other.z ?? 0) === (comp.z ?? 0))) {
         onMoveComponent(comp.id, cell.x, cell.y);
       }
     }
@@ -391,7 +397,7 @@ export function OpticalBenchCanvas({
     const type = e.dataTransfer.getData('application/x-optic-type') as ComponentType;
     const cell = eventToGrid(e.clientX, e.clientY);
     if (type && cell && !compByCell.has(`${cell.x},${cell.y}`)) {
-      onPlaceAt(type, cell.x, cell.y);
+      onPlaceAt(type, cell.x, cell.y, plane ?? 0);
     }
   };
 
@@ -402,7 +408,7 @@ export function OpticalBenchCanvas({
       return;
     }
     if (!readOnly && armedType) {
-      onPlaceAt(armedType, x, y);
+      onPlaceAt(armedType, x, y, plane ?? 0);
     } else {
       onSelect(null);
     }
@@ -411,6 +417,11 @@ export function OpticalBenchCanvas({
   return (
     <div className="breadboard-frame">
       <div className="bench-view-controls">
+        {!paper && <select className="select" aria-label="光路 Z 图层" value={plane ?? 'all'}
+          onChange={e=>setPlane(e.target.value==='all'?null:Number(e.target.value))}>
+          <option value="all">全部 Z 平面</option>
+          {Array.from({length:17},(_,i)=>i-8).map(z=><option key={z} value={z}>{'Z'+(z>0?'+':'')+z}</option>)}
+        </select>}
         <button className="btn btn-sm" onClick={() => setViewport(null)}>一屏全览</button>
         <button className="btn btn-sm" onClick={() => {
           const w=svgRef.current?.clientWidth || svgW;
@@ -555,7 +566,7 @@ export function OpticalBenchCanvas({
         })}
         {/* Coherent optical beams */}
         <g filter="url(#beamGlow)" pointerEvents="none">
-          {beams.map((b, idx) => {
+          {beams.filter(b => plane === null || (b.z1 ?? 0) === plane || (b.z2 ?? 0) === plane).map((b, idx) => {
             const color = beamColor(b.pol_label);
             const width = Math.max(1.2, Math.min(4.8, 1.2 + Math.sqrt(Math.max(0, b.intensity)) * 3.4));
             const opacity = Math.max(0.24, Math.min(0.96, 0.25 + Math.sqrt(Math.max(0, b.intensity)) * 0.72));
@@ -656,7 +667,11 @@ export function OpticalBenchCanvas({
         )}
 
         {/* Placed optical components */}
-        {bench.components.map((comp) => {
+        {visibleComponents.map((comp) => {
+          const elevation = comp.z ?? 0;
+          const vertical = comp.type === 'BD' && comp.params.walkoff_axis === 'V';
+          const layer = (z: number) => 'Z' + (z > 0 ? '+' : '') + z;
+          const badge = vertical ? layer(elevation) + '→' + layer(elevation + Number(comp.params.displacement_dir ?? 1)) : layer(elevation);
           const selected = comp.id === selectedId;
           const isDragging = comp.id === draggingId;
           const apdData = comp.type === 'APD' ? apdMap.get(comp.id) : undefined;
@@ -670,6 +685,15 @@ export function OpticalBenchCanvas({
           return (
             <g
               key={comp.id}
+              role="button"
+              tabIndex={0}
+              aria-label={comp.type + ' · ' + comp.id + ' · ' + layer(elevation)}
+              onKeyDown={e => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelect(comp.id);
+                }
+              }}
               transform={`translate(${cx(comp.x)}, ${cy(comp.y)})`}
               style={{ cursor: readOnly ? 'pointer' : comp.locked ? 'pointer' : 'grab' }}
               opacity={isDragging ? 0.5 : stageDimmed ? 0.24 : 1}
@@ -780,6 +804,11 @@ export function OpticalBenchCanvas({
                 />
               )}
               {renderBenchSymbol(comp, apdData, roles.get(comp.id) ?? protocol?.hardware_roles?.[String(comp.params.physical_id ?? comp.id)])}
+
+              {(elevation !== 0 || vertical) && <g transform="translate(12 -22)" className="plane-badge">
+                <rect x={-3} y={-9} width={badge.length * 5.8 + 7} height={13} rx={2}/>
+                <text>{badge}</text>
+              </g>}
 
               {/* Step-by-step build order number badge */}
               {buildOrd !== undefined && (

@@ -137,7 +137,7 @@ function Notebook({
             {error && <p role="alert">{error}</p>}
             <Topology bench={bench} />
           </section>
-          <Evidence rows={rows.slice(0, index + 1)} />
+          <Evidence arena={trace.observation.arena_id} rows={rows.slice(0, index + 1)} />
         </article>
       </div>
     </>
@@ -424,7 +424,9 @@ export function ExplorationView({ onOpen }: { onOpen: OpenBench }) {
                 onOpen={onOpen}
               />
             ) : (
-              !error && !loadError && <p>正在读取探索记录…</p>
+              !error && !loadError && <p>{mode === 'frozen' && frozen.length && !trace
+                ? '该世界提供实时示范。点击「一键实时运行示范探索」查看本次轨迹。'
+                : '正在读取探索记录…'}</p>
             )}
           </>
         )}

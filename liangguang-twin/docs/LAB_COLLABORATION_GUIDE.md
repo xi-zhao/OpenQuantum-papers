@@ -24,6 +24,25 @@
 
 Jones 向量按 (H,V) 排列。非零光强 S₀ 下，归一化的 (s₁,s₂,s₃) 对应 (Z,X,Y)，即 H−V、D−A、R−L 的归一化强度差。软件定义 D=(H+V)/√2、R=(H+iV)/√2。用已知输入态核对仪器的圆偏振符号和旋钮方向，再登记快轴读数。
 
+## v3.0.0 全自由度实验
+
+器材库共 23 件。基础台面的 13 件见上表，扩展区按四组放置。QPLATE、SLM、DOVE、OAM_SORTER 用于空间模式转换与分选，DELAY_LINE、EOM 设置时间箱与调制，PULSE_SHAPER、WDM 设置频率箱相位、衰减与输出端口，SQUEEZER 与 HOMODYNE 配置压缩源、本振相位和探测效率。
+
+「前沿光学与标定 → 全自由度实验台 (8-DOF)」可分别检查偏振、空间路径、OAM、径向、时间、频率、光子数与连续变量。载入预设后，在主台面的 Z 选择器定位离面器件。BD 的 V 走离改变 e 光束所在层，器件检视中的 Z 为整数层号。点击 APD 可读该端口的频谱或模态分布，时间差直方图显示每发射对在三个中央时差箱的符合概率。QFP 的保真度和成功率分别描述门质量与计算子空间内的留存。
+
+| 台面 | 预设 ID | 对应 RLVR 任务 |
+|---|---|---|
+| 三维光路中的二维量子行走 | `dof_3d_2d_walk` | `md_3d_spatial_walk` |
+| 自旋轨道转换与道威棱镜奇偶分选 | `dof_oam_parity_sorter` | `md_oam_parity_and_spin_orbit` |
+| 三维轨道角动量纠缠与 CGLMP 投影 | `dof_oam_entanglement_cglmp` | 自由探索 |
+| Franson 时间箱纠缠干涉 | `dof_franson_time_bin` | `md_franson_chsh` |
+| 六步时间复用量子行走 | `dof_time_multiplexed_walk` | 自由探索 |
+| 频率箱 Hadamard 门 | `dof_qfp_freq_hadamard` | `md_qfp_freq_hadamard` |
+| 偏振与时间箱超纠缠 Bell 态分析 | `dof_hyperentangled_bsm` | `md_hyperentangled_bsm` |
+| 双模压缩 EPR 与零拍测量 | `dof_cv_epr_squeezed` | `md_cv_epr_squeezed_metrology` |
+
+「任务题库」中的多自由度筛选列出表中六题。「Agent 探索」中的 `multidof_discovery` 可实时演练六种模板。仿真验收运行 `liangguang validate --out-dir ./validation`，v3.0.0 共通过 63/63 项。现场测量应另记 APD 时间门、探测效率与标定误差。零拍方差以真空方差 1 SNU 为基准，双模 EPR 请同时记录两路 LO 相位。
+
 ## 多组态交付与打印
 
 24 项论文模板中，`he2026_hardy_kcbs` 提供 Fig. 3 的 11 块 BD、8 台 APD 与十组采集计划。在 Studio 中选「一屏全览」，点击模块标题聚焦，滚轮缩放，中键或 Alt 拖动平移。元件检视列出编译所得 M6 孔位、实际束轴和支架净宽。活跃组态的绝对快轴角与符合读数同步显示。

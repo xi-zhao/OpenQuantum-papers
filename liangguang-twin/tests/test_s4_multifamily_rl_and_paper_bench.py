@@ -237,7 +237,7 @@ def get(path):
     return r
 asset = re.search(r'src="(/assets/[^"]+\\.js)"', get('/').text)[1]
 assert 'javascript' in get(asset).headers['content-type']
-assert get('/api/health').json()['version'] == '2.2.0'
+assert get('/api/health').json()['version'] == '3.0.0'
 assert len(get('/api/frontier/tasks').json()) == 6
 assert len(get('/api/benchmarks/paper-generalization').json()['tasks']) == 6
 assert set(get('/api/rl/learning-proof').json()['experiments']) == {'design','povm','distribution','transfer','tomography'}

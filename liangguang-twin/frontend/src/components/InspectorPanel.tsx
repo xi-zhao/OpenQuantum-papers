@@ -1,3 +1,5 @@
+import { MultiDofPanels } from './MultiDofPanels';
+import { parameterLabel, SchemaField } from './SchemaField';
 import { DualBlueprintPanel } from './FrontierPanels';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
@@ -34,6 +36,7 @@ interface InspectorPanelProps {
   activeTab: InspectorTabId;
   onTabChange: (t: InspectorTabId) => void;
   onSelectComponent: (id: string) => void;
+  onElevation: (component: BenchState["components"][number], z: number) => void;
   onUpdateParam: (componentId: string, params: Record<string, unknown>) => void;
   onApplyBatchOps: (operations: Array<Record<string, unknown>>, thought?: string) => void;
   onAppliedInverseBench: (res: InverseDesignResult) => void;
@@ -67,6 +70,7 @@ export function InspectorPanel({
   activeTab,
   onTabChange,
   onSelectComponent,
+  onElevation,
   onUpdateParam,
   onApplyBatchOps,
   onAppliedInverseBench,
@@ -120,6 +124,16 @@ export function InspectorPanel({
 
   const selectedComp = obs.bench.components.find((c) => c.id === selectedId) || null;
   const selectedMeta = selectedComp ? catalogMap.get(selectedComp.type) : undefined;
+  const sourceKind = selectedComp?.type === 'PPKTP' ? selectedComp.params.source_kind : undefined;
+  const schemas = selectedMeta?.param_schemas.slice() ?? [];
+  if (sourceKind === 'fock' || sourceKind === 'tmsv') {
+    const fock = sourceKind === 'fock';
+    schemas.push({
+      name: fock ? 'fock_photons' : 'p', label: fock ? 'Fock 态光子数 n' : '每脉冲至少一对的概率 p',
+      label_en: '', kind: fock ? 'int' : 'float', default: fock ? 1 : Math.tanh(Number(selectedComp?.params.r ?? 0.3)) ** 2,
+      unit: '', options: [], description: '',
+    });
+  }
   const waveplates = obs.bench.components.filter((c) => c.type === 'HWP' || c.type === 'QWP');
   const effectiveScanId = scanTargetId && waveplates.some((w) => w.id === scanTargetId) ? scanTargetId : waveplates[0]?.id || '';
 
@@ -130,9 +144,8 @@ export function InspectorPanel({
     [...obs.apds].sort((a, b) => b.counts - a.counts)[0] ||
     null;
 
-  const cv = simMeta?.multidof?.cv;
-  const photonStats = simMeta?.multidof?.photon_number;
-  const photonReadout = activeApd && photonStats?.pnrd_vs_threshold[activeApd.detector_id];
+  const multi = obs.multidof;
+  const cv = multi?.cv;
   const isNoisyL3 = obs.tier === 'L3' || obs.task_id === 'l4_faulty_bench_to_qst';
   const isQstTask = obs.task_id === 'l3_single_qubit_qst' || obs.task_id === 'l4_faulty_bench_to_qst';
   const isPhaseTask = obs.task_id === 'l3_adaptive_phase_estimation';
@@ -216,13 +229,8 @@ export function InspectorPanel({
         {/* TAB 1: DETECTION, STOKES, COINCIDENCE, WAVEPLATE SCAN, L3 ACTIVE MEASUREMENT */}
         {activeTab === 'detect' && (
           <>
-            {cv ? <div className="section-block">
-              <div className="section-title">平衡零拍读数</div>
-              {Object.entries(cv.detectors).map(([id, d]) => (
-                <p key={id}><strong>{id}</strong> · 均值 {d.mean.toFixed(3)} · 方差 {d.variance.toFixed(3)} SNU ({d.variance_db.toFixed(2)} dB)</p>
-              ))}
-              {cv.epr && <p>Duan–Simon {cv.epr.duan_simon_normalized.toFixed(3)} / 2 · Reid {cv.epr.reid_product.toFixed(3)} / 1 · 对数负性 {cv.epr.log_negativity.toFixed(3)}</p>}
-            </div> : <div className="section-block">
+            {multi && Object.keys(multi).length > 0 && <MultiDofPanels data={multi} tags={obs.active_dofs ?? []} apd={activeApd} pnrd={obs.bench.components.find(c=>c.id===activeApd?.detector_id)?.params.detector_mode==='pnrd'}/>}
+            {!cv && <div className="section-block">
               <div className="section-title">
                 <span>APD 单光子计数 ({obs.apds.length})</span>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
@@ -283,16 +291,6 @@ export function InspectorPanel({
                 })
               )}
             </div>}
-            {photonReadout && <div className="section-block">
-              <div className="section-title">{activeApd?.label} · 每脉冲光子数</div>
-              <p>阈值点击概率 {photonReadout.threshold_click.toPrecision(4)} · 截断尾概率 {photonReadout.tail_probability.toPrecision(3)}</p>
-              <table><thead><tr><th>光子数</th><th>概率</th></tr></thead>
-                <tbody>{Object.entries(photonReadout.photon_number_probs).map(([k,p]) => (
-                  <tr key={k}><td>{k}</td><td>{p.toPrecision(4)}</td></tr>
-                ))}</tbody>
-              </table>
-            </div>}
-
             {/* Two-Photon Coincidence & Bell CHSH Block */}
             {isEntangled && (
               <div className="section-block">
@@ -330,7 +328,7 @@ export function InspectorPanel({
                         ? `${obs.last_chsh.s_measured.toFixed(3)} ± ${obs.last_chsh.s_stderr.toFixed(3)}`
                         : (simMeta?.chsh_exact ?? 0).toFixed(3)}
                     </span>
-                    {!isNoisyL3 && simMeta && (
+                    {!isNoisyL3 && simMeta?.concurrence != null && (
                       <>
                         <span className="param-label">纠缠度 Concurrence</span>
                         <span className="mono" style={{ textAlign: 'right' }}>{simMeta.concurrence.toFixed(3)}</span>
@@ -429,7 +427,7 @@ export function InspectorPanel({
             )}
 
             {/* 0°–180° Waveplate Scan Curve */}
-            <div className="section-block">
+            {!cv && <div className="section-block">
               <div className="section-title">
                 <span>波片角度扫描 (0°–180°)</span>
                 <div style={{ display: 'flex', gap: 4 }}>
@@ -462,7 +460,7 @@ export function InspectorPanel({
                   选择任意 HWP / QWP 点击“扫描”，获取 0°–180° 多通道干涉条纹曲线与可见度。
                 </div>
               )}
-            </div>
+            </div>}
           </>
         )}
 
@@ -515,21 +513,35 @@ export function InspectorPanel({
                   </> : '尚无已验证的物理孔位'}
                 </div>
 
-                {selectedMeta.param_schemas.map((ps) => {
+                <label className="dof-field">Z 平面
+                  <input type="number" className="input input-num" min="-8" max="8" step="1"
+                    key={selectedComp.id+':'+selectedComp.z} defaultValue={selectedComp.z ?? 0}
+                    disabled={busy || obs.done || (obs.tier !== 'SANDBOX' && selectedComp.locked)}
+                    onKeyDown={e=>{if(e.key==='Enter') e.currentTarget.blur();}}
+                    onBlur={e=>{const z=e.currentTarget.valueAsNumber;
+                      const valid = e.currentTarget.validity.valid;
+                      e.currentTarget.value=String(selectedComp.z ?? 0);
+                      if(valid && Number.isInteger(z) && z !== (selectedComp.z ?? 0)) onElevation(selectedComp,z);
+                    }}/>
+                </label>
+                {schemas.filter(ps => !(sourceKind === 'tmsv' && ps.name === 'r')).map((ps) => {
                   const val = selectedComp.params[ps.name] ?? ps.default;
-                  const isParamLocked = obs.tier !== 'SANDBOX' && selectedComp.locked_params.includes(ps.name);
+                  const isParamLocked = obs.tier === 'MULTIDOF'
+                    ? (obs.target_metadata.controls as Record<string,string> | undefined)?.[selectedComp.id] !== ps.name
+                    : obs.tier !== 'SANDBOX' && selectedComp.locked_params.includes(ps.name);
 
                   if (ps.kind === 'enum') {
                     return (
                       <div key={ps.name} className="param-row">
                         <div className="param-head">
                           <span className="param-label">
-                            {ps.label} {isParamLocked && <IconLock />}
+                            {parameterLabel(ps)} {isParamLocked && <IconLock />}
                           </span>
                         </div>
                         <select
                           className="select"
                           style={{ width: '100%' }}
+                          aria-label={ps.name}
                           value={String(val)}
                           disabled={busy || obs.done || isParamLocked}
                           onChange={(e) => {
@@ -548,12 +560,16 @@ export function InspectorPanel({
                     );
                   }
 
+                  if (ps.min_val == null || ps.max_val == null) {
+                    return <SchemaField key={selectedComp.id+ps.name+JSON.stringify(val)} schema={ps} value={val}
+                      disabled={busy || obs.done || isParamLocked} commit={v=>onUpdateParam(selectedComp.id,{[ps.name]:v})}/>;
+                  }
                   const numVal = Number(val);
                   return (
                     <div key={ps.name} className="param-row">
                       <div className="param-head">
                         <span className="param-label">
-                          {ps.label} {isParamLocked && <IconLock />}
+                          {parameterLabel(ps)} {isParamLocked && <IconLock />}
                         </span>
                         <span className="param-val mono">
                           {numVal.toFixed(ps.step && ps.step < 1 ? 2 : 1)}
@@ -567,6 +583,7 @@ export function InspectorPanel({
                           min={ps.min_val ?? 0}
                           max={ps.max_val ?? 180}
                           step={ps.step ?? 0.5}
+                          aria-label={ps.name}
                           value={numVal}
                           disabled={busy || obs.done || isParamLocked}
                           onChange={(e) => onUpdateParam(selectedComp.id, { [ps.name]: Number(e.target.value) })}
@@ -578,6 +595,7 @@ export function InspectorPanel({
                           min={ps.min_val ?? undefined}
                           max={ps.max_val ?? undefined}
                           step={ps.step ?? 0.5}
+                          aria-label={ps.name}
                           value={numVal}
                           disabled={busy || obs.done || isParamLocked}
                           onChange={(e) => {

@@ -1,4 +1,4 @@
-# 量光孪生 · LiangGuang Twin v2.2.0
+# 量光孪生 · LiangGuang Twin v3.0.0
 
 量光孪生提供一个自由空间量子光学实验台。研究者在 Web Studio 拖放器件，Agent 通过 Python、Gymnasium、REST 或 MCP 在同一物理模型中搭建、测量并提交光路。环境记录轨迹，由数值验证器计算奖励。
 
@@ -12,13 +12,32 @@
 
 实验组可从器件与端口约定、毫米蓝图打印和标定 CSV 开始。[实验组协作指南](docs/LAB_COLLABORATION_GUIDE.md)
 
+## Studio 全自由度实验台
+
+在「前沿光学与标定」选择「全自由度实验台 (8-DOF)」。能力矩阵覆盖偏振、空间路径、OAM、径向模、时间箱、频率箱、光子数与连续变量。超纠缠预设联合编码偏振与时间箱。选择任一预设的「载入主实验台」后，可切换 Z 平面、编辑单个器件并查看探测谱。
+
+23 类器件包含上列 13 类基础件，以及 QPLATE、SLM、DOVE、OAM_SORTER、DELAY_LINE、EOM、PULSE_SHAPER、WDM、SQUEEZER 和 HOMODYNE。独立分析区可扫描压缩量、损耗和本振相位，比较单模边缘态与双模 EPR 关联，或切换 TMSV 和 WCS 观察数分辨概率与阈值点击率。
+
+| 台面 | 预设 ID | 对应 RLVR 任务 |
+|---|---|---|
+| 三维光路中的二维量子行走 | `dof_3d_2d_walk` | `md_3d_spatial_walk` |
+| 自旋轨道转换与道威棱镜奇偶分选 | `dof_oam_parity_sorter` | `md_oam_parity_and_spin_orbit` |
+| 三维轨道角动量纠缠与 CGLMP 投影 | `dof_oam_entanglement_cglmp` | 自由探索 |
+| Franson 时间箱纠缠干涉 | `dof_franson_time_bin` | `md_franson_chsh` |
+| 六步时间复用量子行走 | `dof_time_multiplexed_walk` | 自由探索 |
+| 频率箱 Hadamard 门 | `dof_qfp_freq_hadamard` | `md_qfp_freq_hadamard` |
+| 偏振与时间箱超纠缠 Bell 态分析 | `dof_hyperentangled_bsm` | `md_hyperentangled_bsm` |
+| 双模压缩 EPR 与零拍测量 | `dof_cv_epr_squeezed` | `md_cv_epr_squeezed_metrology` |
+
+「任务题库」列出 27 题，可筛选 6 个多自由度挑战。「Agent 探索」提供第四个世界 `multidof_discovery`。v3.0.0 的本地物理验证套件通过 **63/63** 项，可运行 `liangguang validate --out-dir ./validation` 查阅各项参考、指标与容差。
+
 ## 光子数与零拍读出
 
 在 PPKTP 的 `params` 中设置 `source_kind="wcs", mu=0.3`、`source_kind="tmsv", r=0.4` 或 `source_kind="fock", fock_photons=2`。TMSV 的 `p=tanh(r)²` 也可直接指定。`pulse_rate_hz` 表示每秒制备次数。APD 的 `photon_number_probs` 给出经过光路损耗和量子效率后的每脉冲分布，`multidof["photon_number"]["pnrd_vs_threshold"]` 记录截断尾概率和阈值点击概率。四模偏振 SPDC 的 `chsh` 使用可见度换算，`threshold_chsh` 使用四个标准角度的阈值符合直接计算。
 
 高斯求解使用 ℏ = 2，模式按 (x₁, p₁, x₂, p₂, …) 排列，真空方差为 1 SNU。压缩角指定短轴方向，位移为复振幅 α，每个零拍探测器按本振相位和量子效率采样。电子噪声功率以相对于真空方差的 dB 值输入，同次模拟中的各通道保留联合采样相关性。`multidof["cv"]` 包含协方差矩阵、单标准差 Wigner 椭圆与 EPR 诊断。理想相位匹配 MZI 的解析参考和实际纯态分束器输出的差分相位 QFI 分别保存在 `ideal_mzi_reference` 和 `differential_phase_qfi`。
 
-在 Studio 的「多自由度实验」中选择台面，或运行 `liangguang run-sheet --preset dof_franson_time_bin --out ./franson`。Franson 操作单含全时隙直方图和四组双端中央时隙设置；CGLMP 操作单列出两臂全部 36 个投影。
+在 Studio 的「多自由度前沿实验 (v3.0)」中选择台面，或运行 `liangguang run-sheet --preset dof_franson_time_bin --out ./franson`。Franson 操作单含全时隙直方图和四组双端中央时隙设置；CGLMP 操作单列出两臂全部 36 个投影。
 
 ## 多自由度 Agent 入口
 
@@ -167,7 +186,7 @@ reading = lab.step({"action_type": "measure_pilot", "params": params})
 安装发行 wheel 需要 Python 3.11 或更高版本。GUI 与冻结基准已随 wheel 分发。
 
 ```sh
-python -m pip install ./liangguang_twin-2.2.0-py3-none-any.whl
+python -m pip install ./liangguang_twin-3.0.0-py3-none-any.whl
 liangguang serve
 ```
 

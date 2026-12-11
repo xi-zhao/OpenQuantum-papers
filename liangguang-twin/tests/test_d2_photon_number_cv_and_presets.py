@@ -284,3 +284,14 @@ def test_preset_public_entry_and_layout(preset):
         for nid, params in setting.get("device_params", {}).items():
             for key, value in params.items():
                 assert trial.get_component(nid).params[key] == value
+
+
+def test_studio_alignment_for_single_mode_pair_source():
+    from liangguang.physics.dof_analysis import MultiExperiment, capabilities
+    from liangguang.physics.manufacturability import diagnose_bench_manufacturability
+
+    example = next(row for row in capabilities()["dofs"] if row["id"] == "photon_number")
+    bench = MultiExperiment(**example["example_request"]).resolve()
+    report = diagnose_bench_manufacturability(bench)
+    assert report["summary"]["energy_conserved"]
+    assert "s" not in report["tolerance_hotspots"]

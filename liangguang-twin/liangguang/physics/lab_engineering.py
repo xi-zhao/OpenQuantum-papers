@@ -394,6 +394,10 @@ def generate_alignment_guide(
         elif comp.type == ComponentType.FC:
             probe_param, probe_delta, unit, label_param = "align_x_um", 1.0, "μm", "耦合器 X/Y 偏心"
         elif comp.type == ComponentType.PPKTP:
+            if comp.params.get("source_kind") == "tmsv":
+                # The temperature probe mixes polarization modes. Its perturbed
+                # state is outside the single signal/idler TMSV model.
+                continue
             probe_param, probe_delta, unit, label_param = "crystal_temp_c", 0.25, "°C", "晶体温控"
         elif comp.type == ComponentType.IF:
             probe_param, probe_delta, unit, label_param = "aoi_deg", 3.0, "°", "滤光片入射倾角"

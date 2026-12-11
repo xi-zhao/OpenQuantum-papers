@@ -11,6 +11,12 @@ const gates: Record<string, string> = {
   novelty: '三层新颖性',
   signed_intervention: '带符号机理干预',
 };
+const multidofGates = {
+  candidate_identity: '台面身份一致',
+  paired_acquisition: '配对采集与独立重装',
+  predicted_interval: '登记的效应区间',
+  signed_intervention: '干预效应方向',
+};
 const reasons: Record<string, string> = {
   'outside independent small-matrix solver': '此器件组合超出独立小矩阵求解器的覆盖范围。',
   'no campaign intervention supplied': '当前记录尚无机理干预。',
@@ -37,6 +43,7 @@ const interventions: Record<string, string> = {
   block_arm: '阻断光臂',
 };
 export const verdicts: Record<string, string> = {
+  INTERVENTION_REPRODUCED: '已复现登记的干预效应',
   CONFIRMED_PHYSICAL_ADVANTAGE: '已确认物理优势',
   INSTRUMENT_IMPROVEMENT_ONLY: '仅仪器改进',
   NULL_OR_UNDERPOWERED: '无显著优势或功效不足',
@@ -229,7 +236,7 @@ export function Metrics({ rows }: { rows: ExplorationStep[] }) {
   );
 }
 
-export function Evidence({ rows }: { rows: ExplorationStep[] }) {
+export function Evidence({ rows, arena }: { rows: ExplorationStep[]; arena: string }) {
   const step = rows.at(-1),
     card = step?.verdict_card;
   const intervention = [...rows].reverse().find((r) => r.intervention_diff);
@@ -287,9 +294,9 @@ export function Evidence({ rows }: { rows: ExplorationStep[] }) {
         )}
       </section>
       <section>
-        <h3>六关证伪</h3>
+        <h3>{arena === 'multidof_discovery' ? '配对干预复测' : '六关证伪'}</h3>
         <dl className="exp-gates">
-          {Object.entries(gates).map(([key, title]) => {
+          {Object.entries(arena === 'multidof_discovery' ? multidofGates : gates).map(([key, title]) => {
             const gate = step?.falsification_gates[key];
             const pending = !gate || gate.status === 'pending';
             return (
@@ -302,8 +309,7 @@ export function Evidence({ rows }: { rows: ExplorationStep[] }) {
                   <span>
                     {pending
                       ? '等待封存裁决'
-                      : gate.reason
-                          .split(', ')
+                      : gate.reason?.split(', ')
                           .map((part) => reasons[part] ?? part)
                           .join('，')}
                   </span>
@@ -315,7 +321,12 @@ export function Evidence({ rows }: { rows: ExplorationStep[] }) {
         {card && (
           <>
             <h4>{verdicts[card.verdict] ?? card.verdict}</h4>
-            <p>{card.reason}</p>
+            {card.reason && <p>{card.reason}</p>}
+            {card.completed_rebuilds != null && <dl className="exp-gates">
+              <div><dt>独立重装次数</dt><dd className="num-col">{card.completed_rebuilds}</dd></div>
+              <div><dt>平均带符号差值</dt><dd className="num-col">{number(card.mean_signed_delta)}</dd></div>
+              <div><dt>方向性 95% 下限</dt><dd className="num-col">{number(card.directional_lcb)}</dd></div>
+            </dl>}
             {card.paired_stats && (
               <table className="data-table">
                 <caption>配对相对改善</caption>

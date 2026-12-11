@@ -191,6 +191,7 @@ def test_rest_api_dual_first_endpoints(tmp_path: Path) -> None:
     app = create_app(trajectory_dir=tmp_path / "trajs")
     client = TestClient(app)
 
+    assert client.get("/api/health").json()["version"] == "3.0.0"
     r_papers = client.get("/api/paper-templates")
     assert r_papers.status_code == 200
     assert len(r_papers.json()) == 32

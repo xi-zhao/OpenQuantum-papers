@@ -1,3 +1,4 @@
+import { DofPills } from './components/MultiDofPanels';
 import React, { useEffect, useMemo, useState } from 'react';
 import { api } from './api';
 import { AdvancedOpticsView, type AdvancedSubTab } from './components/AdvancedOpticsView';
@@ -45,6 +46,13 @@ const CATEGORY_ORDER = [
   { key: 'beam_coupling', title: '光束传输与耦合' },
   { key: 'detection', title: '单光子探测' },
 ] as const;
+
+const EXTENSION_GROUPS = [
+  { key: 'spatial_modes', title: 'OAM 空间模式', types: ['QPLATE', 'SLM', 'DOVE', 'OAM_SORTER'] },
+  { key: 'time_bins', title: '时间箱与电光调制', types: ['DELAY_LINE', 'EOM'] },
+  { key: 'frequency_bins', title: '频率箱与光栅', types: ['PULSE_SHAPER', 'WDM'] },
+  { key: 'quadratures', title: '连续变量压缩与零差', types: ['SQUEEZER', 'HOMODYNE'] },
+];
 
 export default function App() {
   const [page, setPage] = useState<PageId>('bench');
@@ -154,7 +162,7 @@ export default function App() {
       setActiveStageId(null);
       setThoughtDraft('');
       setActiveHardwareProfile('ideal');
-      if (m === 'challenge') {
+      if (m === 'challenge' || p.startsWith('dof_')) {
         setInspectorTab('detect');
       }
     } catch (err) {
@@ -177,19 +185,18 @@ export default function App() {
   useEffect(() => {
     const boot = async () => {
       try {
-        const [cat, pre, papers, ws, tks, frontier] = await Promise.all([
+        const [cat, pre, papers, ws, tks] = await Promise.all([
           api.getCatalog(),
           api.getPresets(),
           api.getPaperTemplates().catch(() => []),
           api.listWorkspaces().catch(() => [] as SharedWorkspaceSummary[]),
           api.getTasks(42),
-          api.getFrontierTasks(),
         ]);
         setCatalog(cat);
         setPresets(pre);
         setPaperTemplates(papers);
         setSharedDesigns(ws);
-        setTasks([...tks,...frontier]);
+        setTasks(tks);
         await startSession({ nextMode: 'sandbox', nextPreset: 'quantum_walk_3step', nextSeed: 42 });
       } catch (err) {
         showToast(err instanceof Error ? err.message : '无法连接物理仿真后端', 'err');
@@ -449,11 +456,18 @@ export default function App() {
     return st ? new Set(st.component_ids) : null;
   }, [activeStageId, manufacturability]);
 
+  const openWorkbench = () => {
+    setAdvancedSubTab('multidof');
+    setPage('advanced');
+  };
+
   const groupedCatalog = useMemo(() => {
-    return CATEGORY_ORDER.map((cat) => ({
+    return [...CATEGORY_ORDER.map((cat) => ({
       ...cat,
       items: catalog.filter((c) => c.category === cat.key),
-    }));
+    })), ...EXTENSION_GROUPS.map(group => ({
+      ...group, items: catalog.filter(item => group.types.includes(item.type)),
+    }))];
   }, [catalog]);
 
   const firstWaveplate = obs?.bench.components.find((c) => c.type === 'HWP' || c.type === 'QWP');
@@ -549,18 +563,20 @@ export default function App() {
               {mode === 'sandbox' ? (
                 <select
                   className="select"
+                  disabled={busy}
                   aria-label="实验模板与论文光路"
                   style={{ maxWidth: 320 }}
                   value={presetId}
-                  onChange={(e) => void handleSelectPresetOrWorkspace(e.target.value)}
+                  onChange={(e) => e.target.value === 'open-multidof' ? openWorkbench() : void handleSelectPresetOrWorkspace(e.target.value)}
                 >
                   {['core', 'multi_dof'].map(group => (
-                    <optgroup key={group} label={group === 'core' ? '核心实验预设' : '多自由度实验'}>
+                    <optgroup key={group} label={group === 'core' ? '核心实验预设' : '多自由度前沿实验 (v3.0)'}>
                       {presets.filter(p => (p.group ?? 'core') === group).map(p => (
                         <option key={p.id} value={p.id}>{p.name}</option>
                       ))}
                     </optgroup>
                   ))}
+                  <option value="open-multidof">打开全自由度实验台 (8-DOF)</option>
                   {paperOnly.length > 0 && (
                     <optgroup label={`2015–2026 论文光路 (${paperOnly.length})`}>
                       {paperOnly.map((pt) => (
@@ -590,7 +606,7 @@ export default function App() {
                     onChange={(e) => void startSession({ nextMode: 'challenge', nextTask: e.target.value })}
                   >
                     {customSpec && <option value={taskId}>自定义目标 · {customSpec.family}</option>}
-                    {['L1', 'L2', 'L3', 'L4', 'L5'].map(tier => (
+                    {['L1', 'L2', 'L3', 'L4', 'L5', 'MULTIDOF'].map(tier => (
                       <optgroup key={tier} label={tier === 'L5' ? 'L5 · 薛鹏组前沿从零搭建 (6)' : tier}>
                         {tasks.filter(task => task.tier === tier).map(task =>
                           <option key={task.task_id} value={task.task_id}>{task.title}</option>
@@ -677,10 +693,10 @@ export default function App() {
           </div>
 
           <div className="bench-workspace">
-            {/* Left Rail: Complete 13-Component Lab Inventory */}
+            {/* Left Rail: Laboratory equipment */}
             <aside className="equipment-rail">
               <div className="rail-header">
-                <h2 className="rail-title">实验器材库 (13)</h2>
+                <h2 className="rail-title">实验器材库 ({catalog.length})</h2>
                 {armedType && (
                   <button className="btn btn-ghost btn-sm" onClick={() => setArmedType(null)}>
                     取消放置
@@ -690,6 +706,8 @@ export default function App() {
               <div className="rail-scroll">
                 {groupedCatalog.map((group) => (
                   <div key={group.key}>
+                    {group.key === 'source_filter' && <h3 className="inventory-title">核心台面器件 · 13</h3>}
+                    {group.key === 'spatial_modes' && <h3 className="inventory-title">多自由度扩展器件 · 10</h3>}
                     <div className="cat-label">{group.title}</div>
                     {group.items.map((item) => {
                       const inChallenge = mode === 'challenge';
@@ -721,7 +739,7 @@ export default function App() {
                                 </span>
                               )}
                             </div>
-                            <div className="equip-desc">{item.short_desc}</div>
+                            <div className="equip-desc">{item.category === 'multi_dof' ? item.name_en : item.short_desc}</div>
                           </div>
                         </button>
                       );
@@ -834,9 +852,9 @@ export default function App() {
               </div>
 
               <div className="canvas-stage">
-                <OpticalBenchCanvas
+                <OpticalBenchCanvas key={sessionId}
                   bench={obs.bench}
-                  physicalOptics={blueprint?.physical_layout_summary.physical_optics}
+                  physicalOptics={blueprint?.physical_layout_summary?.physical_optics}
                   schematicSvg={blueprint?.schematic_svg}
                   settingsDisabled={busy || obs.tier !== 'SANDBOX'}
                   onSetting={async (id) => {
@@ -861,9 +879,9 @@ export default function App() {
                     setSelectedId(id);
                     if (id) setInspectorTab('params');
                   }}
-                  onPlaceAt={(type, x, y) => {
+                  onPlaceAt={(type, x, y, z) => {
                     setArmedType(null);
-                    void executeStep('place_component', { type, x, y });
+                    void executeStep('place_component', { type, x, y, z });
                   }}
                   onMoveComponent={(id, x, y) => {
                     void executeStep('move_component', { component_id: id, x, y });
@@ -873,6 +891,7 @@ export default function App() {
               </div>
 
               <footer className="status-strip">
+                <DofPills tags={obs.active_dofs ?? ['pol', 'path_2d']} entangled={obs.multidof?.hyperentangled_dofs} />
                 <div className="toolbar-group">
                   <span className="status-kv">
                     台幅 <strong className="mono">{blueprint?.export_ok ? blueprint.physical_layout_summary.breadboard_mm.join(' × ') + ' mm' : '待编译'}</strong>
@@ -889,12 +908,15 @@ export default function App() {
                     </strong>
                   </span>
                 </div>
-                <div className="toolbar-group">
+                {obs.multidof?.cv ? <div className="toolbar-group">
+                  <span className="status-kv">真空方差 <strong className="mono">1 SNU</strong></span>
+                  <span className="status-kv">零拍探测 <strong className="mono">{Object.keys(obs.multidof.cv.detectors).length} 路</strong></span>
+                </div> : <div className="toolbar-group">
                   <span className="status-kv">
                     可见度 V <strong className="mono">{obs.global_visibility > 0 ? `${(obs.global_visibility * 100).toFixed(1)}%` : '隐藏'}</strong>
                   </span>
                   <span className="status-kv">
-                    总概率 ΣP <strong className="mono">{simMeta ? `${(simMeta.total_detected_prob * 100).toFixed(1)}%` : '--'}</strong>
+                    总概率 ΣP <strong className="mono">{simMeta?.total_detected_prob != null ? `${(simMeta.total_detected_prob * 100).toFixed(1)}%` : '--'}</strong>
                   </span>
                   <span className="status-kv">
                     SNR <strong className="mono">{obs.snr_db.toFixed(1)} dB</strong>
@@ -905,7 +927,7 @@ export default function App() {
                       {obs.pump_suppression_ok ? '正常 (DM+IF)' : '泵浦泄漏'}
                     </strong>
                   </span>
-                </div>
+                </div>}
               </footer>
             </main>
 
@@ -925,6 +947,7 @@ export default function App() {
               activeTab={inspectorTab}
               onTabChange={setInspectorTab}
               onSelectComponent={setSelectedId}
+              onElevation={(component, z) => void executeStep('move_component', {component_id: component.id, x: component.x, y: component.y, z})}
               onUpdateParam={(componentId, params) => void executeStep('set_param', { component_id: componentId, params })}
               onApplyBatchOps={(operations, thought) => void executeStep('batch_edit', { operations }, thought)}
               onAppliedInverseBench={handleAppliedInverseBench}
@@ -963,10 +986,13 @@ export default function App() {
         </>
       )}
 
-      {page === 'advanced' && <AdvancedOpticsView sessionId={sessionId} initialSubTab={advancedSubTab} />}
+      {page === 'advanced' && <AdvancedOpticsView presets={presets} onLoadPreset={id => {
+        setPage('bench');
+        void startSession({nextMode: 'sandbox', nextPreset: id});
+      }} sessionId={sessionId} initialSubTab={advancedSubTab} />}
 
       {page === 'curriculum' && (
-        <CurriculumView
+        <CurriculumView onOpenWorkbench={openWorkbench}
           tasks={tasks}
           seed={seed}
           onSeedChange={setSeed}

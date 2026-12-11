@@ -3,6 +3,7 @@ import { api } from '../api';
 import type { CustomDesignSpec, DesignFamily, TaskSpec } from '../types';
 
 interface CurriculumViewProps {
+  onOpenWorkbench: () => void;
   tasks: TaskSpec[];
   seed: number;
   onSeedChange: (seed: number) => void;
@@ -15,12 +16,13 @@ const TIER_INFO: Record<string, { name: string; desc: string }> = {
   L1: { name: 'L1 · 故障诊断与校准', desc: '在标准实验台注入真实物理故障（波片零点偏置、BD 装反、泵浦漏光、温漂、光纤双折射）。' },
   L2: { name: 'L2 · 逆向光路设计', desc: '给定锁定光源与目标量子态/空间分布，在器件预算下从零搭建光路并满足防作弊约束。' },
   L3: { name: 'L3 · 有限预算主动测量', desc: '隐藏解析真值，仅暴露模拟泊松计数与暗计数，在严格积分与光子预算下完成 QST / 相位 / Bell 认证。' },
+  MULTIDOF: {name: '多自由度挑战 (6)', desc: '在器件与测量预算内校准空间、频率、时间和正交分量。'},
   L5: { name: 'L5 · 薛鹏组前沿从零搭建 (6)', desc: '从空光学板开始，在有限器件和测量预算内完成实验。' },
   L4: { name: 'L4 · 端到端科研流程', desc: '组合硬件排障、光路工程搭建、波片扫描表征与主动层析的多阶段长程任务。' },
 };
 
-export function CurriculumView({ tasks, seed, onSeedChange, onLaunchTask, onLaunchCustom }: CurriculumViewProps) {
-  const [tier, setTier] = useState<'ALL' | 'L1' | 'L2' | 'L3' | 'L4' | 'L5'>('ALL');
+export function CurriculumView({ onOpenWorkbench, tasks, seed, onSeedChange, onLaunchTask, onLaunchCustom }: CurriculumViewProps) {
+  const [tier, setTier] = useState<'ALL' | 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'MULTIDOF'>('ALL');
   const filtered = tier === 'ALL' ? tasks : tasks.filter((t) => t.tier === tier);
 
   const [family, setFamily] = useState<DesignFamily>('target_state');
@@ -94,7 +96,8 @@ export function CurriculumView({ tasks, seed, onSeedChange, onLaunchTask, onLaun
         </details>
 
         <div className="toolbar-group" style={{ marginBottom: 14 }}>
-          {(['ALL', 'L1', 'L2', 'L3', 'L4', 'L5'] as const).map((t) => (
+          <button className="btn" onClick={onOpenWorkbench}>全自由度实验台 (8-DOF)</button>
+          {(['ALL', 'L1', 'L2', 'L3', 'L4', 'L5', 'MULTIDOF'] as const).map((t) => (
             <button
               key={t}
               className={`btn ${tier === t ? 'btn-primary' : ''}`}

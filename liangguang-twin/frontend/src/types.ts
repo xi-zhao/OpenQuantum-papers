@@ -11,14 +11,24 @@ export type ComponentType =
   | 'LENS'
   | 'FC'
   | 'SMF'
-  | 'APD';
+  | 'APD'
+  | 'QPLATE'
+  | 'SLM'
+  | 'DOVE'
+  | 'OAM_SORTER'
+  | 'DELAY_LINE'
+  | 'EOM'
+  | 'PULSE_SHAPER'
+  | 'WDM'
+  | 'SQUEEZER'
+  | 'HOMODYNE';
 
 export interface ParamSchema {
   name: string;
   label: string;
   label_en: string;
-  kind: 'float' | 'int' | 'enum' | 'bool';
-  default: string | number | boolean;
+  kind: 'float' | 'int' | 'enum' | 'bool' | 'optional_int' | 'dict' | 'str';
+  default: unknown;
   min_val?: number | null;
   max_val?: number | null;
   step?: number | null;
@@ -31,7 +41,7 @@ export interface ComponentMeta {
   type: ComponentType;
   name_zh: string;
   name_en: string;
-  category: 'source_filter' | 'polarization_interferometry' | 'beam_coupling' | 'detection';
+  category: 'source_filter' | 'polarization_interferometry' | 'beam_coupling' | 'detection' | 'multi_dof';
   category_zh: string;
   short_desc: string;
   physics_note: string;
@@ -47,6 +57,7 @@ export interface ComponentSpec {
   x: number;
   y: number;
   params: Record<string, unknown>;
+  z?: number;
   locked: boolean;
   locked_params: string[];
 }
@@ -79,6 +90,8 @@ export interface StokesVector {
 }
 
 export interface BeamSegment {
+  z1?: number;
+  z2?: number;
   x1: number;
   y1: number;
   x2: number;
@@ -95,6 +108,11 @@ export interface BeamSegment {
 }
 
 export interface APDReadout {
+  photon_number_probs?: Spectrum;
+  time_bin_probs?: Spectrum;
+  oam_probs?: Spectrum;
+  radial_p_probs?: Spectrum;
+  freq_bin_probs?: Spectrum;
   detector_id: string;
   label: string;
   x: number;
@@ -175,9 +193,11 @@ export interface VerificationReport {
 }
 
 export interface Observation {
+  multidof?: MultiReadout;
+  active_dofs?: string[];
   episode_id: string;
   task_id: string;
-  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'SANDBOX';
+  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'MULTIDOF' | 'SANDBOX';
   seed: number;
   step: number;
   max_steps: number;
@@ -204,18 +224,53 @@ export interface Observation {
   state_hash: string;
 }
 
+export type Spectrum = Record<string, number>;
+export interface NumberCounts {
+  photon_number_probs: Spectrum;
+  threshold_click: number;
+  tail_probability: number;
+}
+export interface PhotonStats {
+  g2_zero: number | null;
+  g2_heralded: number | null;
+  multipair_chsh_factor: number | null;
+  polarization_spdc?: {threshold_chsh: number | null} | null;
+}
+export interface Ellipse {
+  center_x: number; center_p: number; semi_a: number; semi_b: number; angle_deg: number;
+}
+export interface Epr {
+  duan_simon_normalized: number; reid_product: number; log_negativity: number;
+}
+export interface Qfi { qfi: number; sql: number }
+export interface GaussianReadout {
+  detectors: Record<string, {mean: number; variance: number; variance_db: number; wigner_ellipse: Ellipse}>;
+  epr?: Epr;
+  epr_at_lo?: Epr;
+  differential_phase_qfi: Record<string, Qfi>;
+}
+export interface AnalyzerCV extends GaussianReadout {
+  ideal_mzi_reference: Qfi;
+  lo_phase_sweep: {lo_phase_deg: number; variance: number; difference_variance?: number}[];
+}
+export interface NumberAnalysis extends PhotonStats {
+  pnrd_vs_threshold: NumberCounts;
+  decoy?: {Q_mu: number; Q_nu: number; Y1_lower: number};
+}
+export interface MultiReadout {
+  hyperentangled_dofs?: string[];
+  cv?: GaussianReadout & {ideal_mzi_reference: Record<string, Qfi>};
+  photon_number?: PhotonStats & {pnrd_vs_threshold: Record<string, NumberCounts>};
+  delta_t_probs?: Spectrum;
+  qfp?: {gate_fidelity: number; success_probability: number};
+}
+export interface Capabilities {
+  dofs: {id: string; devices: string[]; engine_tags: string[]; observables: string[]; example_request: object}[];
+  presets: string[];
+}
 export interface SimulationMeta {
-  multidof?: {
-    cv?: {
-      detectors: Record<string, { mean: number; variance: number; variance_db: number }>;
-      epr?: { duan_simon_normalized: number; reid_product: number; log_negativity: number };
-    };
-    photon_number?: {
-      g2_zero: number | null;
-      g2_heralded: number | null;
-      pnrd_vs_threshold: Record<string, { photon_number_probs: Record<string, number>; threshold_click: number; tail_probability: number }>;
-    };
-  };
+  active_dofs?: string[];
+  multidof?: MultiReadout;
   spdc_mode: string;
   total_detected_prob: number;
   energy_conserved: boolean;
@@ -504,7 +559,7 @@ export interface TaskSpec {
   task_id: string;
   title: string;
   title_en: string;
-  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'SANDBOX';
+  tier: 'L1' | 'L2' | 'L3' | 'L4' | 'L5' | 'MULTIDOF' | 'SANDBOX';
   category: string;
   description: string;
   goal_summary: string;
@@ -1178,8 +1233,9 @@ export interface ExplorationStep {
     baseline_reading: Record<string, unknown>; intervened_reading: Record<string, unknown>;
   };
   result: { error_code?: string; hypothesis_id?: number; statement?: string; predicted_interval?: number[]; expected_sign?: number };
-  falsification_gates: Record<string, { passed: boolean; status?: string; reason: string }>;
-  verdict_card: null | { verdict: string; reason: string; seal_sha256?: string;
+  falsification_gates: Record<string, { passed: boolean; status?: string; reason?: string }>;
+  verdict_card: null | { verdict: string; reason?: string; seal_sha256?: string;
+    completed_rebuilds?: number; mean_signed_delta?: number; directional_lcb?: number;
     paired_stats?: Record<string, { relative_improvement_mean: number; lcb_95: number }> };
 }
 export interface ExplorationTrace {

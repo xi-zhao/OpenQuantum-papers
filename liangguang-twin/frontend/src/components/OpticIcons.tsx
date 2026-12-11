@@ -1,7 +1,18 @@
 import React from 'react';
 import type { ComponentType } from '../types';
 
-/** Authored geometric SVG symbols for all 13 laboratory optical components. */
+const extensionSymbols: Partial<Record<ComponentType, string>> = {
+  QPLATE: 'M12 3a9 9 0 1 0 .1 0M12 3c7 5-7 12 0 18M5 6c1 6 12 4 14 12',
+  SLM: 'M3 4h18v16H3zM9 4v16m6-16v16M3 9h18M3 15h18',
+  DOVE: 'M2 17l6-10h8l6 10zM2 12h5l5 4 5-4h5',
+  OAM_SORTER: 'M2 12h6l7-7h7M8 12h14M8 12l7 7h7',
+  DELAY_LINE: 'M2 15h4V6h10v5H9v8h12',
+  EOM: 'M2 12h3q2-10 5 0t5 0 5 0h2M5 4h14M5 20h14',
+  PULSE_SHAPER: 'M3 5v14m4-8v8m4-15v15m4-11v11m4-7v7M2 20h20',
+  WDM: 'M2 12h6l3-5h11M8 12l3 5h11M14 4v6m4 4v6',
+  SQUEEZER: 'M2 12h4c0-11 12-11 12 0s-12 11-12 0m3 2 6-4m3 2h4',
+  HOMODYNE: 'M2 5l8 7-8 7M10 12l5-6h5m-10 6 5 6h5M17 4v4m0 8v4',
+};
 export function ComponentGlyph({
   type,
   size = 20,
@@ -10,6 +21,10 @@ export function ComponentGlyph({
   size?: number;
 }) {
   const stroke = 1.6;
+  const symbol = extensionSymbols[type];
+  if (symbol) return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path d={symbol} stroke="#7dd3fc" strokeWidth={stroke} strokeLinecap="round" strokeLinejoin="round" />
+  </svg>;
   switch (type) {
     case 'PPKTP':
       return (

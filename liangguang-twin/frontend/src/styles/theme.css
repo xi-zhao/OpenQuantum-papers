@@ -1104,3 +1104,44 @@ body,
   padding: 8px;
   border-bottom: 1px solid var(--border-subtle);
 }
+
+/* Multi-DOF instruments */
+:root { --plot-ink: #73cdd8; --plot-wash: rgba(115,205,216,.13); }
+.inventory-title { margin: 14px 10px 4px; font-size: 13px; color: var(--text-primary); }
+.dof-pills { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; font-variant-numeric: tabular-nums; }
+.optic-caption, .plane-badge text { fill: #d4ecf3; font: 8px var(--font-mono); }
+.optic-caption { text-anchor: middle; paint-order: stroke; stroke: #0b1019; stroke-width: 2px; }
+.plane-badge rect { fill: #163847; stroke: #6696a3; stroke-width: .8; }
+.plane-badge text { font-size: 9px; }
+.dof-workbench, .multi-readouts { display: grid; gap: 12px; }
+.multi-readouts:empty, .multi-readouts section:empty { display: none; }
+.dof-experiment { min-width: 0; padding: 16px; }
+.dof-experiment h3 { margin: 0 0 13px; font-size: 15px; }
+.dof-experiment h3:not(:first-child) { margin-top: 22px; }
+.dof-matrix-scroll { overflow-x: auto; }
+.dof-matrix-scroll th { text-align: left; }
+.dof-presets, .dof-analyzers { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,310px),1fr)); gap: 8px 18px; align-items: start; }
+.dof-presets > div, .dof-field, .dof-slider, .dof-metric { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dof-presets > div { padding: 7px 0; border-bottom: 1px solid var(--border-subtle); }
+.dof-presets button { flex-shrink: 0; }
+.dof-field, .dof-slider { margin: 8px 0; }
+.dof-field input:not([type=checkbox]), .dof-field select { max-width: 62%; text-align: right; font-variant-numeric: tabular-nums; }
+.dof-slider { flex-wrap: wrap; font-size: 12px; }
+.dof-slider input { width: 100%; accent-color: var(--plot-ink); }
+.dof-metric { padding: 4px 0; color: var(--text-secondary); }
+.dof-metric output, .dof-slider output { text-align: right; font: 12px var(--font-mono); font-variant-numeric: tabular-nums; color: var(--text-primary); }
+.dof-figure { margin: 10px 0; padding: 8px; background: var(--bg-app); border-radius: 5px; }
+.dof-figure figcaption { font-size: 12px; font-weight: 600; }
+.dof-figure svg { display: block; width: 100%; max-height: 166px; }
+.dof-figure text { fill: var(--text-secondary); font: 10px var(--font-mono); font-variant-numeric: tabular-nums; }
+.dof-axis { stroke: var(--text-muted); fill: none; stroke-width: .8; }
+.dof-figure small { color: var(--text-secondary); }
+
+@media (max-width: 920px) {
+  .topbar { flex-wrap: wrap; height: auto; padding-block: 6px; gap: 6px; }
+  .nav-tabs { order: 1; width: 100%; overflow-x: auto; }
+  .nav-tab { flex-shrink: 0; }
+  .page-header .segmented { max-width: 100%; flex-wrap: wrap; }
+  .dof-analyzers, .dof-workbench { min-width: 0; }
+  .dof-presets button { white-space: nowrap; }
+}

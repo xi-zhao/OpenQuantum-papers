@@ -1,3 +1,5 @@
+import { MultiDofWorkbench } from './MultiDofWorkbench';
+import type { PresetInfo } from '../types';
 import React, { useEffect, useState } from 'react';
 import { ContinuousRayPanel } from './ContinuousRayPanel';
 import { api } from '../api';
@@ -14,10 +16,12 @@ import type {
   SystemIdResult, PublishedCalibration,
 } from '../types';
 
-export type AdvancedSubTab = 'gaussian' | 'hom_boson' | 'oam' | 'ico_switch' | 'system_id' | 'continuous_ray';
+export type AdvancedSubTab = 'gaussian' | 'hom_boson' | 'oam' | 'ico_switch' | 'system_id' | 'continuous_ray' | 'multidof';
 
 interface Props {
   sessionId: string;
+  presets: PresetInfo[];
+  onLoadPreset: (id: string) => void;
   initialSubTab?: AdvancedSubTab;
 }
 
@@ -538,7 +542,7 @@ function SystemIdTvdChart({ data }: { data: SystemIdResult }) {
   );
 }
 
-export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab = 'gaussian' }) => {
+export const AdvancedOpticsView: React.FC<Props> = ({ presets, onLoadPreset, sessionId, initialSubTab = 'gaussian' }) => {
   const [subTab, setSubTab] = useState<AdvancedSubTab>(initialSubTab);
 
   // Sub-tab 1: 3D Gaussian ABCD & SMF Coupling (raytracing Thorlabs lenses)
@@ -777,10 +781,11 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
           <div>
             <h1 className="page-title">前沿光学仿真与实验台标定</h1>
             <p className="page-desc">
-              完整覆盖 3D 像散高斯光束与 5 μm 单模光纤耦合、时间域 HOM / 3–4 光子玻色采样、高维 OAM 轨道角动量，以及 27 参数逐器件 System-ID 反演标定。
+              选择实验模块，调整光源、光路与探测参数，对照仿真读数。
             </p>
           </div>
           <div className="segmented" role="tablist" aria-label="前沿物理子模块">
+            <button className={subTab === 'multidof' ? 'active' : ''} onClick={() => setSubTab('multidof')}>全自由度实验台 (8-DOF)</button>
             <button className={subTab === 'gaussian' ? 'active' : ''} onClick={() => setSubTab('gaussian')}>
               3D 高斯与光纤耦合
             </button>
@@ -802,6 +807,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
           </div>
         </div>
 
+      {subTab === 'multidof' && <MultiDofWorkbench presets={presets} onLoad={onLoadPreset} />}
       {subTab === 'continuous_ray' && <ContinuousRayPanel />}
       {/* SUB-TAB 1: 3D ASTIGMATIC GAUSSIAN ABCD & 5 um SMF COUPLING */}
       {subTab === 'gaussian' && (
