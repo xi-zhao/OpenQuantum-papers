@@ -68,3 +68,31 @@ batch_B_01,holdout,12,25419,73491,19011,33228,5
 3. **通量与曝光。** 每次曝光保留各 APD 原始计数、积分时间和输入态标签。将曝光秒数写入台面的 `integration_time_s`。已知入射试次可传 `{"incident_trials":1200}`。参考探测器测量可传 `{"flux_reference":{"reference_counts":960,"reference_efficiency":0.8,"exposure_s":0.024}}`，对应输入参考面 50000 Hz。已标定输入通量可直接传 `{"flux_reference":{"incident_flux_hz":50000}}`。三者任选其一，并保留零点击试次。
 4. **探测器背景与死时间。** 按 APD ID 记录遮光曝光、暗计数率 `dark_count_hz`、死时间 `dead_time_ns`、工作点与标定时间，另测开泵漏光。保留空窗与饱和记录，使计数率校正可以独立复算。
 5. **先导与确认重装批次。** 先导批次估算漂移、相关系数、批间方差和所需统计功效。开启确认数据前冻结候选、强基线、通量预算、干预方向、MSE 定义、停止准则和分析版本。随后独立重装，以全新批次交错采集候选与对照，记录绝对时间戳、重装 ID、曝光顺序及入射试次。先导批次只用于设计与定标，确认批次独立判分，两批数据绝不复用。
+
+### Phase 2 四端口偏振盲测的交付与揭盲
+
+从空目录建立模板，填写 `inventory.json`、`port_calibration.csv`、`detector_background.csv` 和 `pilot_batches.csv`。第五个文件 `confirmation_batches.csv` 在封存时仅有表头。逐列填写说明随模板写入 `README_INTAKE.txt`。
+
+```python
+from liangguang.phase2 import (
+    init_phase2_pack, run_phase2_pilot, create_sealed_preregistration,
+    adjudicate_phase2_confirmation,
+)
+
+pack = init_phase2_pack("lab-intake")
+# 填写实台库存、端口、背景与独立先导重装记录后执行
+pilot = run_phase2_pilot(pack)
+if pilot["pilot_gate_passed"]:
+    seal = create_sealed_preregistration(pack)
+    print(seal["seal_sha256"])  # 在采数前将此摘要交独立保管人
+# 按 acquisition_schedule.csv 填满确认表后，从保管人取回封存摘要
+# report = adjudicate_phase2_confirmation(pack, trusted_digest=prior_digest)
+```
+
+每个先导重装在相同试次与曝光预算下测量候选和强对照。使用 H、V、D、A、R、L 六个已知偏振输入，保留每次曝光的四路计数。候选和基线各自在本次先导实际覆盖的设计中，按留一重装的最坏输入态 MSE 取最小值。默认设计为四端口 SIC 与二叉分析器。可在 `setting_json` 中登记 `design_id`、完整 `bench_json` 和实际漂移设置。对每个设计分别保持独立漂移与共模漂移的设置固定。两种漂移使用同一扰动边际分布。
+
+先导模型用训练重装拟合每个 APD 相对已知偏振和入射试次的线性响应，包含端口效率、暗计数、漏光和非延长型死时间。留出 MAPE 的分母下限为一个计数。各重装分别计分，以训练重装间配对改善率的标准差作功效规划。默认单侧检验的零假设为平均改善不超过 10%，规划备择为 20%。非中心 t 检验确定主终点达到 80% 功效的最小整数重装数。自定义门槛时，规划备择取门槛的两倍，最高为 100%。主终点同时满足预注册 α 和单侧 95% 下限，规划使用两者中更严格的显著性水平。实测改善恰在 10% 时，通过确认门槛的概率由显著性水平决定。
+
+执行排班表时，每次独立重装包含四臂各六个输入和一次独立通量检查，共 25 次曝光。保持入射试次和曝光时间在封存预算的 1% 内，通量检查填写参考探测器计数和效率。确认报告同时给出原始确认 CSV 摘要、各重装的 MSE、配对改善率、相对预注册门槛的单侧 p 值，以及删除任一 APD 后的效果下界。机理检验使用预注册方向，报告另列出与先导预测区间的一致性。采集人员可见排班臂标，分析程序在封存后按固定规则揭盲。包内摘要可复算文件完整性，独立保管的摘要可核验原始承诺。
+
+运行 `generate_phase2_dry_run_pack("rehearsal")` 可在独立空目录演练全流程。合成包及裁决报告始终带有 `synthetic_dry_run` 和 `dry_run_only=true`。合作台的物理优势需要以真实采集的独立确认重装判定。
