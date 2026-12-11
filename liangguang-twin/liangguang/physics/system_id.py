@@ -581,3 +581,137 @@ def split_lab_settings(rows, holdout=None):
     if holdout is None and len(rows) >= 8:
         return rows[:-2], rows[-2:]
     return rows, holdout
+
+
+def calibrate_bench_absolute_counts(
+    bench,
+    settings,
+    *,
+    flux_reference=None,
+    fit_optics=True,
+    fixed_params=(),
+    max_nfev=160,
+    engine=None,
+    optical_model="engine",
+):
+    """Fit absolute QE and optical offsets by Poisson deviance, including a counted reference.
+
+    One common incident flux is referenced across settings. Use fit_optics=False for a
+    QE calibration with independently characterized optics. Counts can be zero.
+    """
+    from scipy.optimize import least_squares
+
+    from liangguang.discovery.ledger import FluxReference, build_photon_ledger
+    from liangguang.physics.engine import calibrated_apd_qe
+
+    if flux_reference is None:
+        return {
+            "flux_efficiency_identifiable": False,
+            "absolute_qe": None,
+            "calibrated_bench": None,
+            "reason": "Unknown source flux and absolute efficiency enter as a product.",
+        }
+    ref = FluxReference.parse(flux_reference)
+    if ref.rate() <= 0:
+        return {
+            "flux_efficiency_identifiable": False,
+            "absolute_qe": None,
+            "calibrated_bench": None,
+            "reason": "No positive reference signal to determine the incident flux.",
+        }
+    dets = [c.id for c in bench.components if c.type == ComponentType.APD]
+    if not dets or not settings:
+        raise ValueError("Need at least one APD and one exposure")
+    eng = engine or QuantumOpticsEngine()
+    train = []
+    counts = []
+    for s in settings:
+        b = bench.model_copy(deep=True)
+        for cid, values in s.get("overrides", {}).items():
+            c = b.get_component(cid)
+            if c is None or (c.type == ComponentType.APD and "quantum_efficiency" in values):
+                raise ValueError(f"Invalid setting override for {cid}")
+            c.params.update(values)
+        train.append((b, s.get("integration_time_s", b.integration_time_s)))
+        counts.extend(float(s["measured_counts"][d]) for d in dets)
+    params, meta = _build_lmfit_parameters(bench, fit_apd_eff=False, fixed_params=set(fixed_params))
+    optics = [m for m in meta if fit_optics and params[m["pname"]].vary]
+    free_dets = [d for d in dets if f"{d}.quantum_efficiency" not in fixed_params]
+    counted_ref = ref.reference_counts is not None
+    if counted_ref:
+        counts.append(ref.reference_counts)
+    obs = np.asarray(counts)
+    if not np.isfinite(obs).all() or np.any(obs < 0):
+        raise ValueError("Expected finite nonnegative measured counts")
+    initial = [bench.get_component(m["comp_id"]).hidden_params.get(m["hidden_key"], m["init"]) for m in optics]
+    initial += [calibrated_apd_qe(bench.get_component(d)) for d in free_dets]
+    lower = [m["low"] for m in optics] + [0.0] * len(free_dets)
+    upper = [m["high"] for m in optics] + [1.0] * len(free_dets)
+    if counted_ref:
+        initial.append(1.0)  # Relative to the observed reference rate.
+        lower.append(0.0)
+        upper.append(np.inf)
+
+    def apply(b, x):
+        for m, value in zip(optics, x):
+            b.get_component(m["comp_id"]).hidden_params[m["hidden_key"]] = float(value)
+        for cid, qe in zip(free_dets, x[len(optics) :]):
+            apd = b.get_component(cid)
+            apd.params["quantum_efficiency"] = float(qe)
+            apd.params.pop("rel_efficiency", None)
+            apd.hidden_params.pop("rel_efficiency", None)
+
+    def residual(x):
+        rate = ref.rate() * (x[-1] if counted_ref else 1.0)
+        means = []
+        for b, exposure in train:
+            apply(b, x)
+            ledger = build_photon_ledger(
+                b, eng, flux_reference=rate, integration_time_s=exposure, optical_model=optical_model
+            )
+            means.extend(ledger.ports[d].expected_counts for d in dets)
+        if counted_ref:
+            means.append(rate * ref.reference_efficiency * ref.exposure_s)
+        mu = np.maximum(means, 1e-300)
+        # Stable signed square-root of twice the Poisson log likelihood ratio.
+        dev = mu.copy()
+        nz = obs > 0
+        ratio = mu[nz] / obs[nz]
+        delta = ratio - 1.0
+        log_ratio = np.log(ratio)
+        near = np.abs(delta) < 0.1
+        log_ratio[near] = np.log1p(delta[near])
+        dev[nz] = obs[nz] * (delta - log_ratio)
+        return np.sign(mu - obs) * np.sqrt(2 * np.maximum(dev, 0))
+
+    if not initial:
+        raise ValueError("No free calibration parameters")
+    fit = least_squares(residual, initial, bounds=(lower, upper), x_scale="jac", max_nfev=max_nfev)
+    calibrated = bench.model_copy(deep=True)
+    apply(calibrated, fit.x)
+    # Test parameter directions against data, including optical throughput / QE degeneracies.
+    _, sv, vh = np.linalg.svd(fit.jac, full_matrices=fit.jac.shape[0] < fit.jac.shape[1])
+    rank = int(np.sum(sv > 1e-7 * sv[0]))
+    null = np.linalg.norm(vh[rank:], axis=0)
+    named = [m["dotted"] for m in optics] + [f"{d}.quantum_efficiency" for d in free_dets]
+    if counted_ref:
+        named.append("incident_flux_hz")
+    unresolved = [k for k, n in zip(named, null) if n > 1e-5]
+    qe = {
+        d: calibrated_apd_qe(calibrated.get_component(d))
+        if fit.success and f"{d}.quantum_efficiency" not in unresolved
+        else None
+        for d in dets
+    }
+    return {
+        "flux_efficiency_identifiable": all(v is not None for v in qe.values()),
+        "absolute_qe": qe,
+        "incident_flux_hz": ref.rate() * (fit.x[-1] if counted_ref else 1.0),
+        "converged": fit.success,
+        "poisson_deviance": 2 * fit.cost,
+        "unidentifiable_params": unresolved,
+        "calibrated_bench": calibrated.model_dump() if fit.success and not unresolved else None,
+        "fitted_parameters": {
+            k: float(v) for k, v in zip(named, fit.x) if k not in unresolved and k != "incident_flux_hz"
+        },
+    }

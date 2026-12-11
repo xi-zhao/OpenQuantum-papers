@@ -12,8 +12,9 @@ Implements exact Kogelnik-Li complex q-parameter propagation in tangential (x) a
 
 from __future__ import annotations
 
+from collections import defaultdict, deque
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -21,6 +22,9 @@ import raytracing as rt
 from raytracing import thorlabs as rt_thorlabs
 
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType, Direction
+
+from liangguang.physics.engine import QuantumOpticsEngine, _WavePacket
+from liangguang.physics.optical_path import _N_AIR_810, coherence_length_um, material_paths_mm, mirror_delay_mm
 
 LAMBDA_810_MM = 810e-6  # 810 nm in millimeters
 K_810_INV_MM = 2.0 * math.pi / LAMBDA_810_MM
@@ -128,6 +132,9 @@ class GaussianBeam3D:
     thermal_phase_deg: float = 0.0  # Cumulative thermal dn/dT birefringent phase drift
     z_mm: float = 0.0  # Cumulative physical propagation distance [mm]
 
+    guided: bool = False
+    field_phase_rad: float = 0.0  # Gouy and off-axis phase at the beam center.
+
     @classmethod
     def from_waist(
         cls,
@@ -187,13 +194,12 @@ class GaussianBeam3D:
             strehl_sa=self.strehl_sa,
             thermal_phase_deg=self.thermal_phase_deg,
             z_mm=self.z_mm,
+            field_phase_rad=self.field_phase_rad,
+            guided=self.guided,
         )
 
     def propagate_free_space(self, length_mm: float) -> None:
-        self.qx = self.qx + length_mm
-        self.qy = self.qy + length_mm
-        self.x_mm += length_mm * self.theta_x_rad
-        self.y_mm += length_mm * self.theta_y_rad
+        self.apply_abcd((1.0, length_mm, 0.0, 1.0))
         self.z_mm += length_mm
 
     def apply_abcd(
@@ -203,12 +209,20 @@ class GaussianBeam3D:
     ) -> None:
         ax, bx, cx, dx = abcd_x
         ay, by, cy, dy = abcd_x if abcd_y is None else abcd_y
+        # Phase of the normalized paraxial field at the chief ray. Relative
+        # Gouy phases matter when different envelopes reach a common port.
+        self.field_phase_rad -= 0.5 * (np.angle(ax + bx / self.qx) + np.angle(ay + by / self.qy))
         self.qx = (ax * self.qx + bx) / (cx * self.qx + dx)
         self.qy = (ay * self.qy + by) / (cy * self.qy + dy)
         nx = ax * self.x_mm + bx * self.theta_x_rad
         ntx = cx * self.x_mm + dx * self.theta_x_rad
         ny = ay * self.y_mm + by * self.theta_y_rad
         nty = cy * self.y_mm + dy * self.theta_y_rad
+        self.field_phase_rad -= (
+            math.pi
+            / self.wavelength_mm
+            * (nx * ntx + ny * nty - self.x_mm * self.theta_x_rad - self.y_mm * self.theta_y_rad)
+        )
         self.x_mm, self.theta_x_rad, self.y_mm, self.theta_y_rad = nx, ntx, ny, nty
 
     def apply_lens(
@@ -243,10 +257,11 @@ class GaussianBeam3D:
         eta_sa = math.exp(-((2.0 * math.pi * sigma_w_waves) ** 2))
 
         # Apply lens ABCD on q_x, q_y and decentered ray deflection
-        self.qx = self.qx / (-self.qx / f_t + 1.0)
-        self.qy = self.qy / (-self.qy / f_s + 1.0)
-        self.theta_x_rad -= (self.x_mm - dx_mm) / f_t
-        self.theta_y_rad -= (self.y_mm - dy_mm) / f_s
+        self.x_mm -= dx_mm
+        self.y_mm -= dy_mm
+        self.apply_abcd((1., 0., -1/f_t, 1.), (1., 0., -1/f_s, 1.))
+        self.x_mm += dx_mm
+        self.y_mm += dy_mm
 
         self.power_fraction *= t_clip
         self.strehl_sa *= eta_sa
@@ -290,13 +305,11 @@ class GaussianBeam3D:
         c_s = c_m * cos_a
         d_t = (1.0 + b_m * c_t) / a_m if abs(a_m) > 1e-9 else d_m
         d_s = (1.0 + b_m * c_s) / a_m if abs(a_m) > 1e-9 else d_m
-        self.qx = (a_m * self.qx + b_m) / (c_t * self.qx + d_t)
-        self.qy = (a_m * self.qy + b_m) / (c_s * self.qy + d_s)
-        nx = a_m * (self.x_mm - dx_mm) + b_m * self.theta_x_rad + dx_mm
-        ntx = c_t * (self.x_mm - dx_mm) + d_t * self.theta_x_rad
-        ny = a_m * (self.y_mm - dy_mm) + b_m * self.theta_y_rad + dy_mm
-        nty = c_s * (self.y_mm - dy_mm) + d_s * self.theta_y_rad
-        self.x_mm, self.theta_x_rad, self.y_mm, self.theta_y_rad = nx, ntx, ny, nty
+        self.x_mm -= dx_mm
+        self.y_mm -= dy_mm
+        self.apply_abcd((a_m, b_m, c_t, d_t), (a_m, b_m, c_s, d_s))
+        self.x_mm += dx_mm
+        self.y_mm += dy_mm
         self.z_mm += float(lens.L)
         self.power_fraction *= t_clip
         self.strehl_sa *= eta_sa
@@ -333,10 +346,7 @@ class GaussianBeam3D:
         # In birefringent crystal, e-ray vs o-ray also gets slight longitudinal astigmatism dz = L*(1/n_e - 1/n_o)
         eff_l_x = length_mm / n_eff
         eff_l_y = length_mm / n_o
-        self.qx += eff_l_x
-        self.qy += eff_l_y
-        self.x_mm += eff_l_x * self.theta_x_rad
-        self.y_mm += eff_l_y * self.theta_y_rad
+        self.apply_abcd((1., eff_l_x, 0., 1.), (1., eff_l_y, 0., 1.))
         self.z_mm += length_mm
 
         t_out = circular_aperture_transmission(self.wx_mm(), self.wy_mm(), self.x_mm, self.y_mm, a_rad)
@@ -364,7 +374,12 @@ class GaussianBeam3D:
     ) -> dict[str, float]:
         """Kinematic mirror reflection: ray deflects by 2x mirror angle; elliptical projected aperture at 45 deg."""
         # At 45 deg incidence, effective horizontal aperture shrinks by cos(45 deg) = 0.7071
-        t_clip = circular_aperture_transmission(self.wx_mm(), self.wy_mm(), self.x_mm, self.y_mm, aperture_radius_mm * 0.7071)
+        t_clip = circular_aperture_transmission(
+            self.wx_mm(), self.wy_mm(), self.x_mm, self.y_mm, aperture_radius_mm * 0.7071
+        )
+        self.field_phase_rad -= (
+            4 * math.pi * 1e-3 / self.wavelength_mm * (self.x_mm * yaw_mrad + self.y_mm * pitch_mrad)
+        )
         self.theta_x_rad += 2.0 * yaw_mrad * 1e-3
         self.theta_y_rad += 2.0 * pitch_mrad * 1e-3
         self.power_fraction *= t_clip
@@ -411,14 +426,14 @@ def circular_aperture_transmission(
     return float(max(0.0, min(1.0, power)))
 
 
-def _overlap_1d_gaussian_smf(
+def _smf_overlap_amplitude(
     q1: complex,
     w_fiber_mm: float,
     x0_mm: float,
     theta0_rad: float,
     wavelength_mm: float = LAMBDA_810_MM,
-) -> float:
-    """Exact closed-form 1D complex overlap |<E_fiber | E_beam>|^2 for curved, offset, tilted Gaussian mode."""
+) -> complex:
+    """Complex projection onto a fiber waist for a curved, displaced, tilted Gaussian."""
     k = 2.0 * math.pi / wavelength_mm
     inv_q1 = 1.0 / q1
     w1_sq = -wavelength_mm / (math.pi * min(-1e-18, inv_q1.imag))
@@ -434,9 +449,29 @@ def _overlap_1d_gaussian_smf(
     #   I = sqrt(2/(w1*w2)) * (1/sqrt(a_sum)) * exp( (2*alpha1*x0 + i*k*theta0)^2 / (4*a_sum) - alpha1*x0^2 )
     b_lin = 2.0 * alpha1 * x0_mm + 1j * k * theta0_rad
     expo = (b_lin * b_lin) / (4.0 * a_sum) - alpha1 * (x0_mm * x0_mm)
-    prefactor = 2.0 / (w1 * w_fiber_mm * abs(a_sum))
-    eta_1d = prefactor * math.exp(max(-700.0, min(0.0, 2.0 * expo.real)))
-    return float(max(0.0, min(1.0, eta_1d)))
+    return np.sqrt(2.0 / (w1 * w_fiber_mm * a_sum)) * np.exp(expo)
+
+
+def _overlap_1d_gaussian_smf(q1, w_fiber_mm, x0_mm, theta0_rad, wavelength_mm=LAMBDA_810_MM):
+    return float(abs(_smf_overlap_amplitude(q1, w_fiber_mm, x0_mm, theta0_rad, wavelength_mm)) ** 2)
+
+
+def _transverse_overlap(left, right):
+    """Complex <right|left> at one reference plane for separable Gaussian modes."""
+    k = 2 * math.pi / left.wavelength_mm
+
+    def axis(q, r, t, qr, rr, tr):
+        a, b = 0.5j * k / q, (0.5j * k / qr).conjugate()
+        d = r - rr
+        linear = 2 * a * d - 1j * k * (t - tr)
+        exponent = linear**2 / (4 * (a + b)) - a * d**2 + 1j * k * t * d
+        return np.sqrt(2 * np.sqrt(a.real * b.real) / (a + b)) * np.exp(exponent)
+
+    return (
+        np.exp(1j * (left.field_phase_rad - right.field_phase_rad))
+        * axis(left.qx, left.x_mm, left.theta_x_rad, right.qx, right.x_mm, right.theta_x_rad)
+        * axis(left.qy, left.y_mm, left.theta_y_rad, right.qy, right.y_mm, right.theta_y_rad)
+    )
 
 
 def compute_smf_coupling_3d(
@@ -471,13 +506,19 @@ def compute_smf_coupling_3d(
     dtx_rad = b.theta_x_rad - align_tilt_mrad * 1e-3
     dty_rad = b.theta_y_rad
 
-    eta_x = _overlap_1d_gaussian_smf(b.qx, w_fiber_mm, dx_mm, dtx_rad, b.wavelength_mm)
-    eta_y = _overlap_1d_gaussian_smf(b.qy, w_fiber_mm, dy_mm, dty_rad, b.wavelength_mm)
+    ax = _smf_overlap_amplitude(b.qx, w_fiber_mm, dx_mm, -dtx_rad, b.wavelength_mm)
+    ay = _smf_overlap_amplitude(b.qy, w_fiber_mm, dy_mm, -dty_rad, b.wavelength_mm)
+    eta_x, eta_y = abs(ax) ** 2, abs(ay) ** 2
     eta_mode = eta_x * eta_y
     eta_total = eta_mode * b.strehl_sa * t_clip
 
     return {
-        "eta_total": round(eta_total, 6),
+        "overlap_phase_rad": float(
+            np.angle(ax * ay)
+            + b.field_phase_rad
+            + 2 * math.pi / b.wavelength_mm * (b.theta_x_rad * dx_mm + b.theta_y_rad * dy_mm)
+        ),
+        "eta_total": float(eta_total),
         "eta_mode_overlap": round(eta_mode, 6),
         "eta_x": round(eta_x, 6),
         "eta_y": round(eta_y, 6),
@@ -495,8 +536,12 @@ def trace_3d_gaussian_bench(
     initial_waist_um: float = 25.0,
     ambient_delta_temp_c: float = 0.0,
     thorlabs_lens_part: str | None = None,
+    *,
+    max_depth: int = 128,
+    power_cutoff: float = 1e-15,
+    max_branches: int = 4096,
 ) -> dict[str, Any]:
-    """Trace the primary optical path of a BenchState in full 3D astigmatic Gaussian ABCD space.
+    """Trace all branches on the grid with per-rail astigmatic ABCD envelopes.
 
     Uses real commercial Thorlabs NIR B-coated thick achromatic doublets from `raytracing.thorlabs`
     for collimation lenses, thick birefringent crystal dn/dT propagation, off-center aperture clipping,
@@ -515,7 +560,12 @@ def trace_3d_gaussian_bench(
     beam = GaussianBeam3D.from_waist(w0_x_mm=w0_mm, w0_y_mm=w0_mm)
 
     # Crystal thermal drift from ambient + PPKTP temperature detuning
-    dt_ppktp = float(src.params.get("crystal_temp_c", 25.0)) - float(src.params.get("target_temp_c", 25.0)) + ambient_delta_temp_c
+    dt_ppktp = (
+        -float(src.hidden_params.get("temp_offset_c", 0))
+        + float(src.params.get("crystal_temp_c", 25.0))
+        - float(src.params.get("target_temp_c", 25.0))
+        + ambient_delta_temp_c
+    )
     beam.apply_thick_crystal(length_mm=7.5, material="PPKTP", delta_temp_c=dt_ppktp, polarization="e")
 
     profile: list[dict[str, Any]] = [
@@ -536,127 +586,278 @@ def trace_3d_gaussian_bench(
     couplings: list[dict[str, Any]] = []
     lenses_used: list[dict[str, Any]] = []
 
-    cx, cy = src.x, src.y
-    cdir = emit_dir
-    visited = 0
-    while visited < 80:
-        visited += 1
-        dx, dy = cdir.delta()
-        cx += dx
-        cy += dy
+    # One independently propagated envelope per Jones path. The coordinate is local
+    # to each rail, so a BD grid shift does not become a lateral fiber misalignment.
+    engine = QuantumOpticsEngine()
+    vis = math.exp(-0.5 * (dt_ppktp / 2.2) ** 2)
+    phase_rad = math.radians(38 * dt_ppktp + src.hidden_params.get("phase_fault_deg", 0))
+    directions = {"signal": emit_dir}
+    rho_arms = {"signal": engine._build_single_input_rho(src, vis, phase_rad)}
+    if src.params.get("spdc_mode") == "entangled":
+        # Singles only: each emitted photon is the unit of resource.
+        pair = engine._build_two_photon_input_rho(src, vis, phase_rad).reshape(2, 2, 2, 2)
+        rho_arms = {"signal": pair.trace(axis1=1, axis2=3) / 2, "idler": pair.trace(axis1=0, axis2=2) / 2}
+        directions["idler"] = Direction(src.params.get("idler_dir", "S"))
+    source_visibility = float(src.params.get("initial_coherence", 1.0))
+    source_length = float(src.params.get("coherence_length_um", coherence_length_um(810.0, 30.0)))
+    if not 0 <= source_visibility <= 1 or not np.isfinite(source_length) or source_length <= 0:
+        raise ValueError("Invalid source coherence or coherence length")
+    if max_depth < 0 or max_branches < 1 or power_cutoff < 0 or not np.isfinite(power_cutoff):
+        raise ValueError("Invalid Gaussian tracing budget")
+    air_step = pitch * _N_AIR_810 * 1000
+    source_loss = 1 - beam.power_fraction
+    frontier = deque()
+    for arm, direction in directions.items():
+        dx, dy = direction.delta()
+        packet = _WavePacket(
+            src.x + dx,
+            src.y + dy,
+            direction,
+            arm,
+            np.eye(2, dtype=complex) * math.sqrt(beam.power_fraction),
+            geom_opl_um=air_step,
+            coherence=source_visibility,
+            mode_quality=1.0,
+            coherence_length_um=source_length,
+        )
+        frontier.append((packet, beam.copy(), f"{src.id}/{arm}"))
+    terminals = defaultdict(list)
+    incoming = defaultdict(list)
+    outgoing = defaultdict(list)
+    aperture_inputs = defaultdict(list)
+    absorption = defaultdict(list)
+    apd_branches = defaultdict(list)
+    fc_records = defaultdict(list)
+    fc_inputs = {}
+    processed = 0
+    first_detector_beam = None
+    primary_path = None
+
+    def power(records):
+        total = 0.0
+        for arm, rho in rho_arms.items():
+            selected = [(p, mode) for p, mode in records if p.arm == arm]
+            if not selected:
+                continue
+            packets, modes = zip(*selected)
+            gram = engine._overlap(packets)
+            for i, left in enumerate(modes):
+                for j in range(i):
+                    if gram[i, j]:
+                        # ABCD uses exp(-ikz); the Jones carrier uses exp(+ikz).
+                        gram[i, j] *= _transverse_overlap(left, modes[j]).conjugate()
+                        gram[j, i] = gram[i, j].conjugate()
+            mats = np.array([p.transfer for p in packets])
+            total += np.einsum("ij,iab,bc,jac->", gram, mats, rho, mats.conj()).real
+        return float(total)
+
+    while frontier:
+        pkt, beam, branch_id = frontier.popleft()
+        beam = beam.copy()  # Preserve upstream reference-plane records.
+        cx, cy = pkt.x, pkt.y
         if not (0 <= cx < bench.width and 0 <= cy < bench.height):
-            break
-
-        # Propagate across one M6 grid cell pitch
-        beam.propagate_free_space(pitch)
-        comp = grid.get((cx, cy))
-        if comp is None:
-            # Record intermediate free-space beam envelope for smooth caustic visualization
-            profile.append(
-                {
-                    "component_id": f"air_{cx}_{cy}",
-                    "type": "FREE_SPACE",
-                    "z_mm": round(beam.z_mm, 2),
-                    "wx_mm": round(beam.wx_mm(), 4),
-                    "wy_mm": round(beam.wy_mm(), 4),
-                    "aperture_mm": 12.7,
-                    "x_axis_um": round(beam.x_mm * 1000.0, 2),
-                    "y_axis_um": round(beam.y_mm * 1000.0, 2),
-                    "clipping_transmission": round(beam.power_fraction, 6),
-                    "strehl_sa": round(beam.strehl_sa, 6),
-                    "thermal_phase_deg": round(beam.thermal_phase_deg, 3),
-                }
-            )
+            terminals["escaped", cx, cy].append((pkt, beam))
             continue
-
-        ap_r = 12.7
-        if comp.type == ComponentType.LENS:
-            f_mm = float(comp.params.get("focal_length_mm", 100.0))
-            off_mm = float(comp.params.get("axial_offset_mm", 0.0)) + float(comp.hidden_params.get("defocus_fault_mm", 0.0))
-            dec_um = float(comp.params.get("decenter_um", 0.0)) + float(comp.hidden_params.get("decenter_fault_um", 0.0))
-            matched = match_thorlabs_nir_lens(f_mm, explicit_part=thorlabs_lens_part or comp.params.get("thorlabs_part"))
-            if abs(off_mm) > 1e-6:
-                beam.propagate_free_space(off_mm)
-            l_info = beam.apply_thorlabs_lens(
-                part_id=matched["part_id"],
-                tilt_deg=float(comp.params.get("tilt_deg", 0.0)),
-                decenter_x_um=dec_um,
-            )
-            ap_r = float(l_info["aperture_mm"])
-            lenses_used.append({"component_id": comp.id, **l_info})
-            if abs(off_mm) > 1e-6:
-                beam.propagate_free_space(-off_mm)
-        elif comp.type == ComponentType.BD:
-            wo = float(comp.params.get("walkoff_mm", 4.0))
-            mat = str(comp.params.get("material", "Calcite"))
-            l_c = wo * (9.42 if mat.lower() == "calcite" else 9.90)
-            ap_r = CRYSTAL_DB.get(mat, CRYSTAL_DB["Calcite"])["aperture_radius_mm"]
-            beam.apply_thick_crystal(length_mm=l_c, material=mat, delta_temp_c=ambient_delta_temp_c, polarization="e", aperture_radius_mm=ap_r)
-        elif comp.type in (ComponentType.PBS, ComponentType.BS):
-            beam.apply_thick_crystal(length_mm=25.4, material="BK7", delta_temp_c=ambient_delta_temp_c, polarization="o", aperture_radius_mm=12.7)
-        elif comp.type == ComponentType.MIRROR:
-            pitch_m = float(comp.params.get("tip_tilt_mrad", 0.0)) + float(comp.hidden_params.get("tilt_fault_mrad", 0.0))
-            yaw_m = float(comp.params.get("yaw_tilt_mrad", 0.0)) + float(comp.hidden_params.get("yaw_fault_mrad", 0.0))
-            beam.apply_mirror_tilt(pitch_mrad=pitch_m, yaw_mrad=yaw_m, aperture_radius_mm=12.7)
-            orient = str(comp.params.get("orientation", "/"))
-            refl_map = {
-                (Direction.E, "/"): Direction.N,
-                (Direction.N, "/"): Direction.E,
-                (Direction.W, "/"): Direction.S,
-                (Direction.S, "/"): Direction.W,
-                (Direction.E, "\\"): Direction.S,
-                (Direction.S, "\\"): Direction.E,
-                (Direction.W, "\\"): Direction.N,
-                (Direction.N, "\\"): Direction.W,
-            }
-            cdir = refl_map.get((cdir, orient), cdir)
-        elif comp.type in (ComponentType.HWP, ComponentType.QWP, ComponentType.DM, ComponentType.IF):
-            # 1-inch optic clear aperture clipping
-            t_c = circular_aperture_transmission(beam.wx_mm(), beam.wy_mm(), beam.x_mm, beam.y_mm, 12.7)
-            beam.power_fraction *= t_c
-        elif comp.type == ComponentType.FC:
-            ap_r = 4.0
-            ax = float(comp.params.get("align_x_um", comp.params.get("offset_um", 0.0))) + float(comp.hidden_params.get("offset_x_um", 0.0))
-            ay = float(comp.params.get("align_y_um", 0.0)) + float(comp.hidden_params.get("offset_y_um", 0.0))
-            at = float(comp.params.get("align_tilt_mrad", 0.0)) + float(comp.hidden_params.get("offset_tilt_mrad", 0.0))
-            f_col = float(comp.params.get("collimator_f_mm", comp.params.get("coupler_f_mm", 11.0)))
-            c_res = compute_smf_coupling_3d(beam, f_col_mm=f_col, mfd_um=5.0, align_x_um=ax, align_y_um=ay, align_tilt_mrad=at)
-            couplings.append({"component_id": comp.id, "z_mm": round(beam.z_mm, 2), **c_res})
-        elif comp.type == ComponentType.APD:
-            profile.append(
+        weight = power([(pkt, beam)])
+        if weight <= 0:
+            continue
+        if pkt.hops >= max_depth or weight < power_cutoff or processed >= max_branches:
+            terminals["truncated", cx, cy].append((pkt, beam))
+            continue
+        processed += 1
+        comp = grid.get((cx, cy))
+        kind = comp.type if comp else None
+        if beam.guided and kind in (None, ComponentType.SMF, ComponentType.APD):
+            beam.z_mm += pitch
+        else:
+            beam.guided = False
+            beam.propagate_free_space(pitch)
+        name = comp.id if comp else f"air_{cx}_{cy}"
+        if comp:
+            incoming[name].append((pkt, beam))
+        if kind == ComponentType.APD:
+            terminals["detected", name].append((pkt, beam))
+            apd_branches[name].append(
                 {
-                    "component_id": comp.id,
-                    "type": "APD",
-                    "z_mm": round(beam.z_mm, 2),
-                    "wx_mm": round(beam.wx_mm(), 4),
-                    "wy_mm": round(beam.wy_mm(), 4),
-                    "aperture_mm": 4.0,
-                    "x_axis_um": round(beam.x_mm * 1000.0, 2),
-                    "y_axis_um": round(beam.y_mm * 1000.0, 2),
-                    "clipping_transmission": round(beam.power_fraction, 6),
-                    "strehl_sa": round(beam.strehl_sa, 6),
-                    "thermal_phase_deg": round(beam.thermal_phase_deg, 3),
+                    "branch_id": branch_id,
+                    "branch_power": weight,
+                    "group_path_um": pkt.geom_opl_um + pkt.group_material_um,
                 }
             )
-            break
-
+            if pkt.arm == "signal" and (primary_path is None or branch_id < primary_path):
+                primary_path, first_detector_beam = branch_id, beam
+        # The FC's amplitude comes exclusively from the 3D overlap below.
+        children = (
+            []
+            if kind == ComponentType.APD
+            else engine._step_packet(pkt, None if kind == ComponentType.FC else comp, bench)
+        )
+        if kind == ComponentType.MIRROR:
+            # The geometric aperture and transverse integral account for tilt
+            # explicitly. Retain only the coating loss from the grid model.
+            coating = comp.params.get("reflectivity", 0.995) * comp.params.get("transmission", 1.0)
+            phase = comp.params.get("phase_shift_deg", 0.0) + comp.hidden_params.get("phase_fault_deg", 0.0)
+            children[0].transfer = (
+                math.sqrt(np.clip(coating, 0.0, 1.0)) * np.exp(1j * np.deg2rad(phase)) * pkt.transfer
+            )
+        if comp and children:
+            # Coating/fiber propagation loss is a separate port on each input.
+            # A lossless splitter must conserve power without a fitted residual.
+            norm = np.vdot(pkt.transfer, pkt.transfer).real
+            remaining = sum(np.vdot(out.transfer, out.transfer).real for out in children)
+            loss = max(0.0, 1 - remaining / norm)
+            if loss > 1e-15:
+                absorption[name, pkt.direction].append(
+                    (replace(pkt, transfer=math.sqrt(loss) * pkt.transfer), beam)
+                )
         profile.append(
             {
-                "component_id": comp.id,
-                "type": comp.type.value,
+                "component_id": name,
+                "type": kind.value if kind else "FREE_SPACE",
+                "branch_id": branch_id,
                 "z_mm": round(beam.z_mm, 2),
-                "wx_mm": round(beam.wx_mm(), 4),
-                "wy_mm": round(beam.wy_mm(), 4),
-                "aperture_mm": ap_r,
-                "x_axis_um": round(beam.x_mm * 1000.0, 2),
-                "y_axis_um": round(beam.y_mm * 1000.0, 2),
-                "clipping_transmission": round(beam.power_fraction, 6),
-                "strehl_sa": round(beam.strehl_sa, 6),
-                "thermal_phase_deg": round(beam.thermal_phase_deg, 3),
+                "wx_mm": beam.wx_mm(),
+                "wy_mm": beam.wy_mm(),
+                "x_axis_um": beam.x_mm * 1000,
+                "y_axis_um": beam.y_mm * 1000,
+                "aperture_mm": 4.0 if kind in (ComponentType.FC, ComponentType.APD) else 12.7,
+                "clipping_transmission": beam.power_fraction,
+                "strehl_sa": beam.strehl_sa,
+                "thermal_phase_deg": beam.thermal_phase_deg,
             }
         )
+        for i, child in enumerate(children):
+            b = beam.copy()
+            path = f"{branch_id}/{name}:{i}" if len(children) > 1 else branch_id
+            amplitude = 1.0
+            if kind == ComponentType.LENS:
+                p, h = comp.params, comp.hidden_params
+                focal = float(p.get("focal_length_mm", 100))
+                offset = p.get("axial_offset_mm", 0) + h.get("defocus_fault_mm", 0)
+                part = match_thorlabs_nir_lens(
+                    focal, explicit_part=thorlabs_lens_part or p.get("thorlabs_part")
+                )
+                b.propagate_free_space(offset)
+                info = b.apply_thorlabs_lens(
+                    part["part_id"],
+                    tilt_deg=p.get("tilt_deg", 0),
+                    decenter_x_um=p.get("decenter_um", 0) + h.get("decenter_fault_um", 0),
+                )
+                b.propagate_free_space(-offset)
+                lenses_used.append({"component_id": name, "branch_id": path, **info})
+            elif kind == ComponentType.BD:
+                material = comp.params.get("material", "Calcite")
+                length = comp.params.get("walkoff_mm", 4.0) * (9.42 if material.lower() == "calcite" else 9.90)
+                b.apply_thick_crystal(length, material, ambient_delta_temp_c, "e" if i else "o")
+            elif kind in (ComponentType.PBS, ComponentType.BS):
+                b.apply_thick_crystal(25.4, "BK7", ambient_delta_temp_c, "o")
+            elif kind == ComponentType.MIRROR:
+                b.apply_mirror_tilt(
+                    comp.params.get("tip_tilt_mrad", 0.0) + comp.hidden_params.get("tilt_fault_mrad", 0.0),
+                    comp.params.get("yaw_tilt_mrad", 0.0) + comp.hidden_params.get("yaw_fault_mrad", 0.0),
+                )
+            elif kind in (ComponentType.HWP, ComponentType.QWP, ComponentType.DM, ComponentType.IF):
+                b.power_fraction *= circular_aperture_transmission(b.wx_mm(), b.wy_mm(), b.x_mm, b.y_mm, 12.7)
+            elif kind == ComponentType.FC:
+                fc_inputs[path] = b
+                p, h = comp.params, comp.hidden_params
+                coupling = compute_smf_coupling_3d(
+                    b,
+                    f_col_mm=p.get("collimator_f_mm", p.get("coupler_f_mm", 11.0)),
+                    mfd_um=p.get("mfd_um", 5.0),
+                    align_x_um=p.get("align_x_um", p.get("offset_um", 0))
+                    + p.get("offset_x_um", 0)
+                    + h.get("offset_x_um", 0),
+                    align_y_um=p.get("align_y_um", 0) + h.get("offset_y_um", 0),
+                    align_tilt_mrad=p.get("align_tilt_mrad", 0) + h.get("offset_tilt_mrad", 0),
+                )
+                amplitude = math.sqrt(coupling["eta_total"]) * np.exp(-1j * coupling["overlap_phase_rad"])
+                fc_records[name].append(
+                    {
+                        "branch_id": path,
+                        "incident_branch_power": weight,
+                        "jones_transfer_re": pkt.transfer.real.tolist(),
+                        "jones_transfer_im": pkt.transfer.imag.tolist(),
+                        "z_mm": b.z_mm,
+                        "wx_mm": b.wx_mm(),
+                        "wy_mm": b.wy_mm(),
+                        "astigmatism_ratio": b.astigmatism_ratio(),
+                        "clipping_transmission": b.power_fraction,
+                        **coupling,
+                    }
+                )
+            # Apply each aperture increment once. The 3D field supplies spatial
+            # overlap; the packet Gram matrix supplies polarization and group delay.
+            transmitted = b.power_fraction / beam.power_fraction if beam.power_fraction else 0.0
+            if kind == ComponentType.BD and i:
+                child.transfer *= np.exp(1j * math.radians(b.thermal_phase_deg - beam.thermal_phase_deg))
+            child.mode_quality = 1.0
+            child.coherence = pkt.coherence if kind != ComponentType.IF else child.coherence
+            if comp:
+                phase, group = material_paths_mm(comp, kind == ComponentType.BD and bool(i))
+                child.material_opl_um += 1000 * phase
+                child.group_material_um += 1000 * group
+                if kind == ComponentType.MIRROR:
+                    child.geom_opl_um += 1000 * mirror_delay_mm(comp)
+                aperture_inputs[name].append((replace(child, geom_opl_um=child.geom_opl_um + air_step), b))
+                child.transfer = child.transfer * amplitude * math.sqrt(transmitted)
+                if kind == ComponentType.FC:
+                    # The accepted field is in the same normalized fiber mode
+                    # for every incident path. Its projection phase is in Jones.
+                    guided = GaussianBeam3D.from_waist(p.get("mfd_um", 5.0) * 0.0005)
+                    guided.guided = True
+                    guided.z_mm = b.z_mm
+                    guided.power_fraction = b.power_fraction
+                    b = guided
+                outgoing[name].append((child, b))
+            child.geom_opl_um += air_step
+            if kind == ComponentType.PBS and i and comp.params.get("beam_dump_reflected"):
+                terminals["dump", name].append((child, b))
+            else:
+                frontier.append((child, b, path))
+
+    apd_probs = {key[1]: power(ps) for key, ps in terminals.items() if key[0] == "detected"}
+    for name, branches in fc_records.items():
+        incident = power(incoming[name])
+        coupled = power(outgoing[name])
+        branch_eta = np.average(
+            [b["eta_total"] for b in branches], weights=[b["incident_branch_power"] for b in branches]
+        )
+        couplings.append(
+            {
+                **branches[0],
+                "component_id": name,
+                "branches": branches,
+                "eta_total": coupled / incident if incident > 1e-15 else float(branch_eta),
+                "coherent_efficiency": coupled / incident if incident > 1e-15 else None,
+                "incident_prob": incident,
+                "coupled_prob": coupled,
+            }
+        )
+    truncated = sum(power(ps) for key, ps in terminals.items() if key[0] == "truncated")
+    absorption_loss = sum(power(packets) for packets in absorption.values())
+    projection_loss = sum(power(aperture_inputs[name]) - power(children) for name, children in outgoing.items())
+    lost = source_loss + absorption_loss + projection_loss
+    escaped = sum(power(ps) for key, ps in terminals.items() if key[0] in ("escaped", "dump"))
+    closure = 1 - (sum(apd_probs.values()) + escaped + lost + truncated)
+
+    if primary_path is None:
+        primary_path = next((row["branch_id"] for row in reversed(profile) if "branch_id" in row), src.id)
+    primary_profile = [
+        row
+        for row in profile
+        if row.get("branch_id", src.id) == primary_path
+        or primary_path.startswith(row.get("branch_id", src.id) + "/")
+    ]
 
     # Compute actionable mode-matching recommendation for the lab experimentalist
+    beam = first_detector_beam or beam
+    total_length = beam.z_mm
+    # The legacy free-space caustic and focal-length advice describe the
+    # incident beam. The projected guided mode has a fixed circular waist.
+    for path, entrance in fc_inputs.items():
+        if primary_path == path or primary_path.startswith(path + "/"):
+            beam = entrance
     w_end_mm = 0.5 * (beam.wx_mm() + beam.wy_mm())
     # Ideal coupler focal length f_opt = (pi * w_beam * w_fiber) / lambda
     f_col_opt_mm = (math.pi * w_end_mm * 2.5e-3) / LAMBDA_810_MM
@@ -665,7 +866,7 @@ def trace_3d_gaussian_bench(
         f"末端光斑半径 w≈{w_end_mm:.2f} mm（像散比 {beam.astigmatism_ratio():.3f}）："
         f"匹配 780HP 单模光纤 (MFD=5.0 μm) 的最优非球面耦合透镜焦距为 f_col ≈ {f_col_opt_mm:.1f} mm；"
         + (
-            f"当前耦合效率 {first_eta*100:.1f}% 偏低，建议检查准直透镜距 PPKTP 晶体距离是否等于其焦距 f 并微调耦合器 Z 轴。"
+            f"当前耦合效率 {first_eta * 100:.1f}% 偏低，建议检查准直透镜距 PPKTP 晶体距离是否等于其焦距 f 并微调耦合器 Z 轴。"
             if couplings and first_eta < 0.70
             else "当前模式匹配良好。"
             if couplings
@@ -678,7 +879,7 @@ def trace_3d_gaussian_bench(
         "wavelength_nm": 810.0,
         "initial_waist_um": round(w0_mm * 1000.0, 1),
         "ambient_delta_temp_c": ambient_delta_temp_c,
-        "total_length_mm": round(beam.z_mm, 2),
+        "total_length_mm": round(total_length, 2),
         "final_wx_mm": round(beam.wx_mm(), 4),
         "final_wy_mm": round(beam.wy_mm(), 4),
         "astigmatism_ratio": round(beam.astigmatism_ratio(), 4),
@@ -688,7 +889,19 @@ def trace_3d_gaussian_bench(
         "recommended_coupler_f_mm": round(f_col_opt_mm, 2),
         "mode_matching_advice": mode_advice,
         "thorlabs_lenses_used": lenses_used,
+        "lenses_used": lenses_used,
+        "apd_arrival_probs": apd_probs,
+        "apd_branches": dict(apd_branches),
+        "source_visibility": source_visibility,
+        "source_aperture_loss_prob": source_loss,
+        "component_absorption_prob": absorption_loss,
+        "aperture_and_mode_loss_prob": projection_loss,
+        "truncated_branch_power": truncated,
+        "optical_loss_prob": lost,
+        "escaped_or_dumped_prob": escaped,
+        "closure_residual": closure,
         "thorlabs_catalog": list_thorlabs_nir_lenses(),
         "couplings": couplings,
-        "profile": profile,
+        "profile": primary_profile,
+        "branch_profile": profile,
     }

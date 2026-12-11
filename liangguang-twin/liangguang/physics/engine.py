@@ -143,6 +143,12 @@ def _get_param(comp: ComponentSpec, key: str, default=None):
     return default
 
 
+def calibrated_apd_qe(comp: ComponentSpec) -> float:
+    base = float(_get_param(comp, "quantum_efficiency", 0.65))
+    relative = float(_get_param(comp, "rel_efficiency", 1.0))
+    return max(0.0, min(1.0, base * relative * float(comp.hidden_params.get("rel_efficiency", 1.0))))
+
+
 def _terminal_analyzer(comp, direction, grid, bench):
     """An analyzer resolves both PBS ports at APDs without further path mixing."""
     if comp is None or comp.type != ComponentType.PBS or comp.params.get("beam_dump_reflected"):
@@ -185,6 +191,7 @@ class QuantumOpticsEngine:
         deterministic_counts: bool = False,
         path_trace: dict | None = None,
         blocked_incidence: tuple[str, Direction] | None = None,
+        *, full_precision: bool = False,
     ) -> SimulationResult:
         rng = np.random.default_rng(seed)
         int_time = float(integration_time_s if integration_time_s is not None else bench.integration_time_s)
@@ -249,6 +256,11 @@ class QuantumOpticsEngine:
         crystal_vis = math.exp(-0.5 * (delta_t / 2.2) ** 2)
         crystal_phase_rad = math.radians(38.0 * delta_t + float(src.hidden_params.get("phase_fault_deg", 0.0)))
 
+        source_coherence = float(_get_param(src, "initial_coherence", 0.74)) * crystal_vis
+        source_length = float(_get_param(src, "coherence_length_um", coherence_length_um(810.0, 30.0)))
+        if not 0 <= source_coherence <= 1 or not math.isfinite(source_length) or source_length <= 0:
+            raise ValueError("Invalid source coherence or coherence length")
+
         # Build input single-qubit or two-qubit density matrix
         rho_in_single = self._build_single_input_rho(src, crystal_vis, crystal_phase_rad)
         rho_in_two = self._build_two_photon_input_rho(src, crystal_vis, crystal_phase_rad)
@@ -272,7 +284,8 @@ class QuantumOpticsEngine:
                 transfer=np.eye(2, dtype=np.complex128),
 
                 pump_rate_hz=pump_leakage_base,
-                coherence=0.74 * crystal_vis,
+                coherence=source_coherence,
+                coherence_length_um=source_length,
                 mode_quality=float(src.hidden_params.get("initial_mode_quality", 1.0)),
             )
         )
@@ -290,7 +303,8 @@ class QuantumOpticsEngine:
                     transfer=np.eye(2, dtype=np.complex128),
 
                     pump_rate_hz=pump_leakage_base * 0.7,
-                    coherence=0.74 * crystal_vis,
+                    coherence=source_coherence,
+                    coherence_length_um=source_length,
                     mode_quality=float(src.hidden_params.get("initial_mode_quality", 1.0)),
                 )
             )
@@ -310,7 +324,7 @@ class QuantumOpticsEngine:
             np.eye(2, dtype=np.complex128),
             rho_arms["signal"],
             pump_leakage_base / max(effective_pair_rate, 1.0),
-            0.74 * crystal_vis,
+            source_coherence,
         )
         if spdc_mode == "entangled":
             idler_dir = Direction(str(_get_param(src, "idler_dir", "S")))
@@ -325,7 +339,7 @@ class QuantumOpticsEngine:
                 np.eye(2, dtype=np.complex128),
                 rho_arms["idler"],
                 (pump_leakage_base * 0.7) / max(effective_pair_rate, 1.0),
-                0.74 * crystal_vis,
+                source_coherence,
             )
 
         # Wavefront propagation with coherent merging at identical (x, y, dir, arm, has_if)
@@ -481,11 +495,7 @@ class QuantumOpticsEngine:
 
         for comp in apds:
             acc = detectors[comp.id]
-            base_qe = float(_get_param(comp, "quantum_efficiency", 0.65))
-            rel_eff = float(_get_param(comp, "rel_efficiency", 1.0)) * float(
-                comp.hidden_params.get("rel_efficiency", 1.0)
-            )
-            qe = max(0.0, min(1.0, base_qe * rel_eff))
+            qe = calibrated_apd_qe(comp)
             dark_hz = float(_get_param(comp, "dark_count_hz", 150.0))
             dead_ns = float(_get_param(comp, "dead_time_ns", 50.0))
 
@@ -534,11 +544,11 @@ class QuantumOpticsEngine:
                     x=comp.x,
                     y=comp.y,
                     arm=acc.arm,
-                    exact_prob=round(prob, 8),
+                    exact_prob=prob if full_precision else round(prob, 8),
                     h_prob=round(h_prob, 8),
                     v_prob=round(v_prob, 8),
                     signal_rate_hz=round(sig_rate, 3),
-                    pump_leakage_hz=round(pump_rate, 3),
+                    pump_leakage_hz=pump_rate if full_precision else round(pump_rate, 3),
                     dark_count_hz=round(dark_hz, 3),
                     total_rate_hz=round(obs_total, 3),
                     counts=sampled_counts,
