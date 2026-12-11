@@ -429,6 +429,33 @@ def _eval_s3_5_system_id_sub03pct() -> dict[str, Any]:
     }
 
 
+def _eval_s3_6_source_data(engine):
+    from liangguang.physics.published_source_data import (
+        calibrate_against_xue2020_published_exp, evaluate_xue2020_source_data,
+    )
+    panels = evaluate_xue2020_source_data(engine)["panels"]
+    fit = calibrate_against_xue2020_published_exp()
+    final = [panels["fig3"+letter] for letter in "bdfh"]
+    sim_error = max(p["max_abs_sim_error"] for p in final)
+    similarity = min(p["bhattacharyya"] for p in final)
+    hold = fit["holdout"]
+    before, after = hold["uncalibrated_tvd"], hold["calibrated_tvd"]
+    return dict(
+        id="S3-6-Xue2020-SourceData", paper_id="P07-Xiao2020-NHSE", citation="Xiao et al., Nature Physics 16, 761 (2020)",
+        evidence_type="published_source_data", evidence_label_zh="官方 Source Data 逐格点实测",
+        source_reference_detail=f"Fig. 3a–h · DOI {fit['doi']} · MOESM2",
+        unit="TVD", observable="第 6–7 步留出分布距离", hardware_profile="shared_coin_and_loss_offsets",
+        published_exp=None, published_err=None, ideal_twin=before, calibrated_twin_mean=after,
+        calibrated_twin_std=float(np.std([r["calibrated"]["tvd"] for r in hold["curves"]])),
+        ideal_gap_pct=before*100, calibrated_gap_pct=after*100, max_abs_sim_error=sim_error,
+        min_bhattacharyya=similarity, holdout_chi2_per_dof=hold["calibrated_chi2_per_dof"],
+        passed=sim_error < 1.5e-4 and similarity > .95 and fit["converged"],
+        note=f"官方 Simulation 最大逐点差 {sim_error:.6f}，末步最低 Bhattacharyya 系数 {similarity:.4f}。"
+             f"留出 TVD {before:.5f} → {after:.5f}，第 7 步 χ²/dof "
+             f"{hold['uncalibrated_chi2_per_dof']:.1f} → {hold['calibrated_chi2_per_dof']:.1f}。",
+    )
+
+
 def run_level3_sim2real_validation() -> dict[str, Any]:
     """Execute Level 3 Public Experimental Data Sim-to-Real Calibration & Sub-0.3% System-ID suite."""
     t0 = time.perf_counter()
@@ -440,6 +467,7 @@ def run_level3_sim2real_validation() -> dict[str, Any]:
         _eval_s3_3_xue2024_edge_burst_sim2real(engine),
         _eval_s3_4_fedrizzi2007_sim2real(engine),
         _eval_s3_5_system_id_sub03pct(),
+        _eval_s3_6_source_data(engine),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
     mean_gap_pct = float(np.mean([c["calibrated_gap_pct"] for c in checks if c["evidence_type"] == "published_experiment"]))

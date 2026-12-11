@@ -1142,6 +1142,16 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         """Run blind 27-parameter per-component lmfit System-ID demo (sub-0.3% unseen hold-out TVD)."""
         return generate_blind_lab_benchmark(seed=req.seed)
 
+    @app.get("/api/calibration/published-source-data")
+    def published_source_data():
+        from liangguang.physics.published_source_data import list_published_source_datasets
+        return list_published_source_datasets()
+
+    @app.post("/api/calibration/published-source-data/run")
+    def run_published_calibration():
+        from liangguang.physics.published_source_data import calibrate_against_xue2020_published_exp
+        return calibrate_against_xue2020_published_exp()
+
     @app.post("/api/calibration/system-id")
     def api_calibration_system_id(req: SystemIdCalibrationRequest) -> dict[str, Any]:
         """Fit per-component HWP/QWP/BD/APD parameters from collaborator CSV or JSON counts via lmfit."""

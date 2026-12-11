@@ -6,7 +6,7 @@
 
 - **13 类器件**覆盖 PPKTP 源、分色镜、滤光片、BD、HWP、QWP、PBS、BS、反射镜、透镜、光纤耦合器、SMF 和 APD。沙箱支持 16×9、24×9、28×9、32×12、36×14 五种面包板。逻辑图、毫米孔位图与光学元件 BOM 可以一并导出。
 - **21 个注册任务**包含 15 个 L1–L4 任务（校准 5、逆向设计 5、预算测量 3、综合流程 2）和 6 个 L5 空板盲测任务。此外，`CustomDesignTask` 可按种子生成目标态、POVM、分布、传输矩阵四族设计题。
-- **52 项物理验证**包含 11 项跨求解器与物理检查、36 项文献目标检查、3 项公开实测对照、1 项文献包络参考和 1 项合成标定留出。实验台另有 23 个薛鹏组论文模板。文献检查验证选定的可观测量，范围取决于各检查使用的参数、参考曲线和容差。
+- **53 项物理验证**包含 11 项跨求解器与物理检查、36 项文献目标检查、3 项公开实测标量对照、1 项官方 Source Data 逐格点对照、1 项文献包络参考和 1 项合成标定留出。实验台另有 23 个薛鹏组论文模板。文献检查验证选定的可观测量，范围取决于各检查使用的参数、参考曲线和容差。
 - **30 多个 MCP 工具**支持建台、编辑、计数、符合测量、扫描、提交、图编译、导出和高级物理模拟。高级模块覆盖 HOM、玻色采样、OAM 行走与 CGLMP、量子开关电池、因果 Bell、上下文性权衡。
 - **冻结基准**提供 L5 六题 × 三种策略的 18 行对照，以及 NumPy PPO 在设计和层析两个任务域的训练与留出结果。其结论限于报告给出的种子、动作集、求解预算与训练初始化。留出验证依赖私有划分密钥。蓝图给出仿真布局和装调参考，实际搭建仍需核对元件规格、安装间隙与现场标定。系统辨识结果随输入计数和噪声模型变化。
 
@@ -14,7 +14,7 @@
 
 ## M3 验收与学习基线
 
-193 项回归测试通过，Gymnasium 官方检查覆盖两个 JSON 模式、MultiDiscrete 和 Box 数值模式。物理验证为 52/52。L5 六题各取三个冻结种子，双层图搜索在 18/18 次达到可建造验收；同一报告还保留原始网格和图布局两条对照。
+197 项回归测试通过。Gymnasium 官方检查覆盖两个 JSON 模式、MultiDiscrete 和 Box 数值模式。物理验证为 53/53。L5 六题各取三个冻结种子，双层图搜索在 18/18 次达到可建造验收；同一报告还保留原始网格和图布局两条对照。
 
 PPO 每次训练 28 轮，每轮 24 条轨迹。表中为 5 个独立初始化在相同 32 个冻结目标上的通过率（%，均值 ± 样本标准差）。单波片使用 HWP，双波片先放固定 22° QWP 再放 HWP，表头角度均指后者的目标角度。128 个目标均经光路构造和终端验证。
 
@@ -79,5 +79,15 @@ liangguang mcp
 `liangguang-mcp` 也可作为 MCP stdio 启动命令。数据集导出另支持 raw、dpo 和 grpo。Web 服务的可写数据目录默认是工作目录下的 `data/`，可用 `LIANGGUANG_DATA_DIR` 更改。新评测写到 `benchmarks/runs/` 或 `benchmarks/quick/`。Studio 优先读取完整新报告，缺少运行结果时回退到发行包内的基准。
 
 `LIANGGUANG_FRONTEND_DIST` 与 `LIANGGUANG_BUNDLED_BENCHMARKS_DIR` 可分别指定静态页面和只读基准目录。`LIANGGUANG_BLUEPRINT_DIR` 指定 MCP 可导出蓝图的根目录，默认是 `data/blueprints`。用 `DELETE /api/sessions/{session_id}` 或 MCP 的 `close_session` 结束对应会话，即可释放其盲测限制。REST 服务最多保留 128 个会话，一小时无操作的会话在下次会话访问时过期。
+
+## 公开论文 Source Data 标定
+
+运行 `liangguang calibrate-published` 或在 Studio 的「前沿光学与标定 → System-ID 标定」运行实测标定。四个工作簿的逐行数值、缺失项、来源和 SHA-256 存在 `data/published_source_data/`。用 `python tools/import_published_source_data.py <原始工作簿目录>` 可重建。REST 的 `GET /api/calibration/published-source-data` 列出来源，`POST /api/calibration/published-source-data/run` 和 MCP 工具 `run_published_source_data_calibration` 返回拟合与逐点结果。
+
+Xiao 等图 3 的畴壁位于 −1 与 0 之间。左右两侧的 (θ₁, θ₂) 分别为 (0.5625π, π) 与 (0.0667π, 0)，初态为 −1 处的 H 或 V，γ 取 0 或 0.2746。台面按论文式 (1) 编排 HWP、BD 与 PPBS，探测强度乘以 exp(2γt)。训练只用第 1–5 步已报告的原始强度，拟合两个共享硬币角偏置和有损组的 γ 偏置。TVD 按共同实测格点归一化，每个面板和步数组合等权。第 7 步采用完整的 15 格点表。只有该步给出误差棒，χ² 按正误差棒逐点计算，无格点协方差可用。[论文图注](https://www.nature.com/articles/s41567-020-0836-6/figures/3)
+
+在 8 组留出分布中，3 组的 TVD 下降，5 组上升。平均 TVD 从 0.086081 降至 0.083787，第 7 步的对角 χ²/dof 从 350.52 升至 680.12。S3-6 检查官方理论列的逐点偏差、实测分布形状及拟合收敛。误差棒尺度上的残差仍然显著。
+
+Lin 等的 `evaluate_xue2022_tai_source_data()` 给出 7 个空间分布面板的实测与误差棒，并以式 (1) 计算无序强度为零的图 2c、2d 的逐点误差。白点为 V→V，黑点为 H→H 与 V→V 之和。[论文图注](https://www.nature.com/articles/s41467-022-30938-9/figures/2)
 
 许可见 [LICENSE](LICENSE)。

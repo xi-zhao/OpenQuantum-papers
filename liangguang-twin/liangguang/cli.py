@@ -207,10 +207,27 @@ def export(
 
 
 @app.command()
+def calibrate_published() -> None:
+    """Fit shared optical offsets on published steps 1–5 and evaluate steps 6–7."""
+    from liangguang.physics.published_source_data import calibrate_against_xue2020_published_exp
+
+    result = calibrate_against_xue2020_published_exp()
+    typer.echo(f"DOI {result['doi']}\nSource {result['url']}\nSHA-256 {result['sha256']}")
+    for key, label in (("train", "Train (1–5)"), ("holdout", "Holdout (6–7)")):
+        r = result[key]
+        typer.echo(f"{label}  TVD {r['uncalibrated_tvd']:.7f} → {r['calibrated_tvd']:.7f}")
+        if r["dof"]:
+            typer.echo(f"  χ²/dof (step 7, {r['dof']} positive errors) "
+                       f"{r['uncalibrated_chi2_per_dof']:.4f} → {r['calibrated_chi2_per_dof']:.4f}")
+        else:
+            typer.echo("  χ²/dof unavailable (no published error bars)")
+
+
+@app.command()
 def validate(
     out_dir: Path = typer.Option(lambda: data_dir() / "validation", help="Output directory for JSON + Markdown validation reports"),
 ) -> None:
-    """Run 52 checks: Level 1 (11 cross-solver), Level 2 (36 paper checks), Level 3 (5 sim-to-real)."""
+    """Run 53 checks: Level 1 (11 cross-solver), Level 2 (36 paper checks), Level 3 (6 sim-to-real)."""
     report = run_full_validation(output_dir=out_dir)
     l1 = report["level1"]
     l2 = report["level2"]

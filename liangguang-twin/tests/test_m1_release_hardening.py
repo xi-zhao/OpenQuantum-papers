@@ -35,6 +35,8 @@ def check_unpacked_wheel():
 
     assert Path(server.__file__).resolve().is_relative_to(Path(sys.argv[1]))
     client = TestClient(server.create_app())
+    assert len(client.get("/api/calibration/published-source-data").json()) == 2
+    assert client.post("/api/calibration/published-source-data/run").json()["converged"]
     home = client.get("/")
     assert home.status_code == 200 and "</html>" in home.text
     asset = re.search(r'src="(/assets/[^"]+\.js)"', home.text)[1]

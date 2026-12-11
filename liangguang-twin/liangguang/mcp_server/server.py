@@ -745,6 +745,13 @@ def run_system_id_calibration(csv_text: str | None = None, preset_id: str = "qua
     return json.dumps(res, ensure_ascii=False)
 
 
+@mcp.tool()
+def run_published_source_data_calibration() -> str:
+    """Fit Xiao et al. Fig. 3 steps 1–5 and return predictions for unseen steps 6–7."""
+    from liangguang.physics.published_source_data import calibrate_against_xue2020_published_exp
+    return json.dumps(calibrate_against_xue2020_published_exp(), ensure_ascii=False, allow_nan=False)
+
+
 def main() -> None:
     mcp.run()
 

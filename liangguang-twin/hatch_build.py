@@ -7,6 +7,10 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 class StudioBuildHook(BuildHookInterface):
     def initialize(self, version, build_data):
+        if self.target_name == "wheel":
+            build_data.setdefault("force_include", {})[str(Path(self.root) / "data/published_source_data")] = (
+                "liangguang/_bundled/published_source_data"
+            )
         frontend = Path(self.root) / "frontend"
         prebuilt = (Path(self.root) / "PKG-INFO").exists() or not (frontend / "package.json").exists()
         if prebuilt and (frontend / "dist/index.html").is_file():

@@ -21,7 +21,7 @@ import type {
   SessionResponse,
   SharedWorkspaceSummary,
   Sweep2DResult,
-  SystemIdResult,
+  SystemIdResult, PublishedCalibration,
   TaskSpec,
   TrajectorySummary,
   ValidationReport,
@@ -348,6 +348,9 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ seed }),
     }),
+
+  runPublishedCalibration: () =>
+    request<PublishedCalibration>('/api/calibration/published-source-data/run', { method: 'POST' }),
 
   runSystemIdCsv: (payload: { preset_id: string; csv_text: string; reg_weight?: number }) =>
     request<SystemIdResult>('/api/calibration/system-id', {

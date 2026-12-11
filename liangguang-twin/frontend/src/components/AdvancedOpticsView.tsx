@@ -10,7 +10,7 @@ import type {
   OamCglmpResult,
   OamWalkResult,
   QuantumSwitchBatteryResult,
-  SystemIdResult,
+  SystemIdResult, PublishedCalibration,
 } from '../types';
 
 export type AdvancedSubTab = 'gaussian' | 'hom_boson' | 'oam' | 'ico_switch' | 'system_id';
@@ -399,6 +399,81 @@ function OamCorrMatrixSvg({ data }: { data: OamCglmpResult }) {
         </g>
       ))}
     </svg>
+  );
+}
+
+function PublishedSourceCard() {
+  const [result, setResult] = useState<PublishedCalibration | null>(null);
+  const [selected, setSelected] = useState('fig3b-7');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+  const curves = result ? [...result.train.curves, ...result.holdout.curves] : [];
+  const curve = curves.find(c => selected === c.panel + '-' + c.step);
+  const peak = curve ? Math.max(...curve.points.flatMap(p => [p.experiment + (p.errorbar ?? 0), p.prediction, p.calibrated])) : 1;
+  const scale = 100 / peak;
+  const colors = ['var(--text-primary)', 'var(--accent-primary)', 'var(--status-pass)'];
+  async function run() {
+    setLoading(true);
+    setError('');
+    try {
+      setResult(await api.runPublishedCalibration());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '读取实测数据失败，请重试');
+    } finally {
+      setLoading(false);
+    }
+  }
+  return (
+    <section className="panel-surface" style={{ padding: 14, display: 'grid', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <strong>真实公开论文 Source Data 对标 · 薛鹏组 Nature Physics 2020</strong>
+        <button className="btn btn-primary" disabled={loading} onClick={run}>{loading ? '标定中…' : '运行实测标定'}</button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {result && <>
+        <div style={{ overflowWrap: 'anywhere' }}>
+          <a style={{ color: 'var(--optic-h)' }} href={'https://doi.org/' + result.doi}>DOI {result.doi}</a> · <a style={{ color: 'var(--optic-h)' }} href={result.url}>原始 Excel</a>
+          <div className="mono">SHA-256 {result.sha256}</div>
+        </div>
+        <div style={{ overflowX: 'auto' }}>
+          <table className="data-table">
+            <thead><tr>{['步数', '标定前 TVD', '标定后 TVD', '标定前 χ²/dof', '标定后 χ²/dof'].map(s => <th key={s}>{s}</th>)}</tr></thead>
+            <tbody>{(['train', 'holdout'] as const).map(key => {
+              const s = result[key];
+              return <tr key={key}><th>{key === 'train' ? '训练 · 1–5' : '留出 · 6–7'}</th>
+                <td>{s.uncalibrated_tvd.toFixed(5)}</td><td>{s.calibrated_tvd.toFixed(5)}</td>
+                <td>{s.uncalibrated_chi2_per_dof?.toFixed(2) ?? '—'}</td>
+                <td>{s.calibrated_chi2_per_dof?.toFixed(2) ?? '—'}</td></tr>;
+            })}</tbody>
+          </table>
+        </div>
+        <small>TVD 按实测格点归一化。χ² 使用原始强度及第 7 步非零误差棒。</small>
+        <label>逐格点强度 <select className="select" value={selected} onChange={e => setSelected(e.target.value)}>
+          {curves.map(c => <option key={c.panel + '-' + c.step} value={c.panel + '-' + c.step}>
+            {c.panel} · 第 {c.step} 步
+          </option>)}
+        </select></label>
+        {curve && <figure style={{ margin: 0 }}>
+          <figcaption>{['实测', '标定前', '标定后'].map((label, i) => <span key={label} style={{ color: colors[i], marginRight: 12 }}>{label}</span>)}</figcaption>
+          <svg viewBox="0 0 600 135" width="100%" role="img" aria-label={curve.panel + ' 逐格点强度，三列依次为实测、标定前和标定后'}>
+            {[0, .5, 1].map(f => <g key={f}>
+              <text x={32} y={110-f*100} textAnchor="end" fill="currentColor" fontSize="10">{(f*peak).toFixed(2)}</text>
+              <line x1={38} x2={590} y1={107-f*100} y2={107-f*100} stroke="var(--border-strong)" />
+            </g>)}
+            {curve.points.map((p, i) => {
+              const w = 545 / curve.points.length;
+              return <g key={p.position} transform={`translate(${42 + i*w},0)`}>
+                {[p.experiment, p.prediction, p.calibrated].map((v, j) =>
+                  <rect key={j} x={w*j/4} y={107-v*scale} width={w/4} height={v*scale} fill={colors[j]}><title>{v.toPrecision(5)}</title></rect>)}
+                {p.errorbar != null && <line x1={w/8} x2={w/8} y1={107-(p.experiment+p.errorbar)*scale}
+                  y2={107-(p.experiment-p.errorbar)*scale} stroke="var(--text-secondary)" />}
+                <text x={w*.375} y={125} textAnchor="middle" fill="currentColor" fontSize="11">{p.position}</text>
+              </g>;
+            })}
+          </svg>
+        </figure>}
+      </>}
+    </section>
   );
 }
 
@@ -1415,6 +1490,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ sessionId, initialSubTab =
       {/* SUB-TAB 5: SUB-0.3% PER-COMPONENT LAB SYSTEM-ID CALIBRATION */}
       {subTab === 'system_id' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+          <PublishedSourceCard />
           <div className="panel-surface" style={{ padding: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <div>

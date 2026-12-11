@@ -624,7 +624,7 @@ export interface ValidationPaperCheck {
 }
 
 export interface ValidationLevel3Check {
-  evidence_type: 'published_experiment' | 'literature_envelope' | 'synthetic_self_benchmark';
+  evidence_type: 'published_experiment' | 'literature_envelope' | 'synthetic_self_benchmark' | 'published_source_data';
   evidence_label_zh: string;
   source_reference_detail: string;
   unit: string;
@@ -1047,3 +1047,23 @@ export interface FrontierReport {
 
 export type DesignFamily = 'target_state' | 'target_povm' | 'target_distribution' | 'target_transfer';
 export type CustomDesignSpec = { family: DesignFamily } & Record<string, unknown>;
+
+export interface PublishedCurve {
+  panel: string;
+  step: number;
+  points: { position: number; experiment: number; errorbar: number | null; prediction: number; calibrated: number }[];
+}
+interface PublishedSplit {
+  uncalibrated_tvd: number;
+  calibrated_tvd: number;
+  uncalibrated_chi2_per_dof: number | null;
+  calibrated_chi2_per_dof: number | null;
+  curves: PublishedCurve[];
+}
+export interface PublishedCalibration {
+  doi: string;
+  sha256: string;
+  url: string;
+  train: PublishedSplit;
+  holdout: PublishedSplit;
+}

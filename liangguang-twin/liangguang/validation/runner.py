@@ -16,6 +16,8 @@ from liangguang.validation.level3_sim2real import run_level3_sim2real_validation
 def reference_value(check: dict[str, Any]) -> str:
     if check["evidence_type"] == "literature_envelope":
         return f"{check['envelope_center']} ± {check['envelope_half_width']}（包络）"
+    if check["evidence_type"] == "published_source_data":
+        return "Fig. 3 逐格点实测"
     if check["published_exp"] is None:
         return "—"
     return f"{check['published_exp']} ± {check['published_err']}"
@@ -93,6 +95,10 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
                 f"| `{s['ideal_twin']}` | `{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}` "
                 f"| `{s['calibrated_gap_pct']}%` | {status} |"
             )
+
+        for row in l3["checks"]:
+            if row["evidence_type"] == "published_source_data":
+                lines.extend(["", row["note"]])
 
     lines.extend(["", "### Level 2 论文复现细项说明", ""])
     for p in l2["papers"]:

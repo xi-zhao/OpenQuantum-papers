@@ -695,7 +695,7 @@ export function ValidationView({ loadablePaperIds, onOpenPaperOnBench }: Validat
                           <div style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>{s.citation} · {s.source_reference_detail}</div>
                           <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 2 }}>{s.note}</div>
                         </td>
-                        <td className="mono num-col">{s.evidence_type === 'literature_envelope' ? `${s.envelope_center} ± ${s.envelope_half_width}` : s.published_exp === null ? '—' : `${s.published_exp} ± ${s.published_err}`}</td>
+                        <td className="mono num-col">{s.evidence_type === 'published_source_data' ? 'Fig. 3 逐格点实测' : s.evidence_type === 'literature_envelope' ? `${s.envelope_center} ± ${s.envelope_half_width}` : s.published_exp === null ? '—' : `${s.published_exp} ± ${s.published_err}`}</td>
                         <td className="mono num-col" style={{ color: 'var(--text-secondary)' }}>{s.ideal_twin}</td>
                         <td className="mono num-col" style={{ color: '#38bdf8' }}>
                           {s.calibrated_twin_mean.toFixed(4)} ± {s.calibrated_twin_std.toFixed(4)}
