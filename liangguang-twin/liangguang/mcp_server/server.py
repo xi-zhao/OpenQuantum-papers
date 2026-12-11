@@ -38,6 +38,8 @@ from liangguang.physics.layout import compiled_payload, dual_blueprint, write_du
 from liangguang.physics.experiment_design import optimize_optical_graph_continuous
 from liangguang.core.types import Action, ActionType
 from liangguang.env.environment import LiangGuangEnv
+from liangguang.env.exploration import list_arenas
+from liangguang.env.exploration_sessions import DEFAULT_SERVICE
 from liangguang.physics.experiment_design import inverse_design_bench, list_sweepable_parameters, run_2d_parameter_sweep
 from liangguang.physics.gaussian_3d import trace_3d_gaussian_bench
 from liangguang.physics.lab_engineering import format_alignment_guide_markdown, generate_alignment_guide
@@ -855,6 +857,67 @@ def run_published_source_data_calibration() -> str:
     """Fit Xiao et al. Fig. 3 steps 1–5 and return predictions for unseen steps 6–7."""
     from liangguang.physics.published_source_data import calibrate_against_xue2020_published_exp
     return json.dumps(calibrate_against_xue2020_published_exp(), ensure_ascii=False, allow_nan=False)
+
+
+def _studio_exploration(method, path, local, payload=None):
+    root = os.environ.get("LIANGGUANG_EXPLORATION_API_URL")
+    if root:
+        import httpx
+
+        response = httpx.request(
+            method,
+            root.rstrip("/") + "/api/exploration/" + path,
+            json=payload,
+            timeout=60,
+            trust_env=False,
+        )
+        response.raise_for_status()
+        value = response.json()
+    else:
+        value = local()
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
+
+
+@mcp.tool()
+def list_exploration_arenas() -> str:
+    """List synthetic exploration arenas, budgets, controls and scientific actions."""
+    return _studio_exploration("GET", "arenas", list_arenas)
+
+
+@mcp.tool()
+def start_exploration_session(
+    arena_id: str, seed: int = 42, max_steps: int = 32, photon_budget: int = 100000
+) -> str:
+    """Open a blind synthetic laboratory and return the public bench and notebook."""
+    config = dict(
+        arena_id=arena_id, seed=seed, max_steps=max_steps, photon_budget=photon_budget
+    )
+    return _studio_exploration(
+        "POST", "sessions", lambda: DEFAULT_SERVICE.create(**config), config
+    )
+
+
+@mcp.tool()
+def exploration_step(session_id: str, action: dict[str, Any]) -> str:
+    """Execute one {action_type, params} action. Sealing closes the session."""
+    if len(session_id) != 32 or not all(c in "0123456789abcdef" for c in session_id):
+        raise ValueError("Invalid exploration session ID")
+    return _studio_exploration(
+        "POST",
+        f"sessions/{session_id}/step",
+        lambda: DEFAULT_SERVICE.step(session_id, action),
+        action,
+    )
+
+
+@mcp.tool()
+def get_exploration_notebook(session_id: str) -> str:
+    """Read the public notebook, remaining budget and replayable step history."""
+    if len(session_id) != 32 or not all(c in "0123456789abcdef" for c in session_id):
+        raise ValueError("Invalid exploration session ID")
+    return _studio_exploration(
+        "GET", f"sessions/{session_id}", lambda: DEFAULT_SERVICE.get(session_id)
+    )
 
 
 def main() -> None:

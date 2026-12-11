@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, computed_field
+from pydantic import BaseModel, ConfigDict, Field, computed_field
 
 from liangguang import __version__
 from liangguang.discovery import tracks as discovery
@@ -28,6 +28,8 @@ from liangguang.physics.layout import compiled_payload, dual_blueprint
 from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import Action, ActionType, BenchState, ComponentType
 from liangguang.env.environment import LiangGuangEnv
+from liangguang.env.exploration import DEFAULT_BUDGET, DEFAULT_STEPS, POLAR, list_arenas
+from liangguang.env.exploration_sessions import DEFAULT_SERVICE, Busy, ExplorationSessions, Missing, latest_traces
 from liangguang.physics.experiment_design import (
     inverse_design_bench,
     list_sweepable_parameters,
@@ -303,12 +305,60 @@ class SystemIdCalibrationRequest(BaseModel):
     max_nfev: int = Field(35, ge=1, le=80)
 
 
+class ExplorationConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    arena_id: str = POLAR
+    seed: int = Field(default=42, ge=0, lt=2**63)
+    max_steps: int = Field(default=DEFAULT_STEPS, ge=1, le=128)
+    photon_budget: int = Field(default=DEFAULT_BUDGET, ge=1, le=2_000_000)
+
+
 def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
     app = FastAPI(
         title="量光孪生 · LiangGuang Twin RLVR API",
         version=__version__,
         description="Free-space Quantum Optics Digital Twin, Deterministic RLVR Verifier, and Trajectory Pipeline",
     )
+
+    exploration = DEFAULT_SERVICE if trajectory_dir is None else ExplorationSessions()
+
+    def explore(call, *args, **kwargs):
+        try:
+            return call(*args, **kwargs)
+        except Missing as exc:
+            raise HTTPException(404, str(exc)) from exc
+        except Busy as exc:
+            raise HTTPException(409, str(exc)) from exc
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/exploration/arenas")
+    def exploration_arenas():
+        return list_arenas()
+
+    @app.post("/api/exploration/sessions")
+    def exploration_start(config: ExplorationConfig):
+        return explore(exploration.create, **config.model_dump())
+
+    @app.get("/api/exploration/sessions/{sid}")
+    def exploration_get(sid: str):
+        return explore(exploration.get, sid)
+
+    @app.post("/api/exploration/sessions/{sid}/step")
+    def exploration_step(sid: str, action: dict):
+        return explore(exploration.step, sid, action)
+
+    @app.post("/api/exploration/sessions/{sid}/run-demo")
+    def exploration_demo(sid: str):
+        return explore(exploration.demo, sid)
+
+    @app.get("/api/exploration/traces/latest")
+    def exploration_reference_traces():
+        return explore(latest_traces)
+
+    @app.delete("/api/exploration/sessions/{sid}")
+    def exploration_delete(sid: str):
+        return explore(exploration.delete, sid)
 
     app.add_middleware(
         CORSMiddleware,

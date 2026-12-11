@@ -102,6 +102,14 @@ liangguang discover --track track2a_correlated_drift_phase_sensing --seeds 42 --
 
 审计返回库存违规项、逐端口光子账本、3D 耦合和新颖性分类。绝对计数可提供 `incident_trials` 或 `flux_reference`，缺省时账本标记为名义光源预测。活跃盲测会话期间仅开放公开发现契约。[合作台标定与批次约定](docs/LAB_COLLABORATION_GUIDE.md)
 
+## 让 Agent 进入探索环境
+
+`GET /api/exploration/arenas` 返回三座合成实验台、强基线、预算和动作参数。`POST /api/exploration/sessions` 接受 `arena_id`、`seed`、`max_steps`、`photon_budget`。把 `{"action_type":"measure_pilot","params":{"trials":1200}}` 等 JSON 动作发给会话的 `/step`。对新会话调用 `/run-demo` 可运行完整示范，旁观者同时读取会话即可看到已完成的步骤。每个步骤保存中文说明、可加载的台面、预算、指标与干预差值。连续腔的毫米坐标和法线保存在 `bench_snapshot.graph_metadata.continuous_bench`。
+
+Python 入口为 `liangguang.env.exploration.ScientificExplorationEnv` 和 `GymnasiumExplorationEnv`。MCP 的 `list_exploration_arenas`、`start_exploration_session`、`exploration_step`、`get_exploration_notebook` 使用同一协议。若 stdio MCP 与 Studio 分属两个进程，在 MCP 进程中设置 `LIANGGUANG_EXPLORATION_API_URL=http://127.0.0.1:8000`（按实际服务端口调整），二者即可围观同一个会话。
+
+所有结果均标记为 `synthetic_hidden_bench`。在线种子固定先导随机流，每次重置另取私有确认随机流。封存后，裁判对每条强基线计算配对单侧 95% Student-t 下限，要求各项都超过预注册的 2% 优势门槛，并检验带符号机理与零模型。冻结示范使用独立的公开回放随机流。运行 `python -m liangguang.env.exploration` 可将三条轨迹重新生成到标准输出，`GET /api/exploration/traces/latest` 可读取封存版本。
+
 ## 安装与启动
 
 安装发行 wheel 需要 Python 3.11 或更高版本。GUI 与冻结基准已随 wheel 分发。

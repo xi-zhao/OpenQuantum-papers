@@ -189,34 +189,39 @@ def _score(by_id, sealed, report):
         flux_or_single_gain_null_rejected=gain,
         low_count_discard_null_rejected=low_count,
     )
+    verdict, reason = paired_confirmation_verdict(
+        len(by_id),
+        max(sealed["required_confirmation_rebuilds"], sealed["n_confirm_rebuilds"]),
+        primary,
+        target,
+        ok and gain and low_count,
+        pilot_overridden=sealed["pilot_gate_overridden"],
+    )
+    report.update(verdict=verdict, decision_reason=reason)
+
+
+def paired_confirmation_verdict(
+    completed,
+    required,
+    primary,
+    margin,
+    mechanism_and_controls,
+    *,
+    pilot_overridden=False,
+):
+    """Common decision rule after matching incident budgets and independent rebuilds."""
+    if completed < required:
+        return NULL, "insufficient independent rebuilds for the frozen plan"
     if (
-        len(by_id) < sealed["required_confirmation_rebuilds"]
-        or len(by_id) < sealed["n_confirm_rebuilds"]
-    ):
-        report["decision_reason"] = (
-            "insufficient independent rebuilds for the frozen plan"
-        )
-    elif (
         primary["lcb_95"] is None
-        or min(primary["lcb_95"], primary["lcb_alpha"]) <= target
+        or min(primary["lcb_95"], primary["lcb_alpha"]) <= margin
     ):
-        report["decision_reason"] = (
-            "primary confidence bound does not exceed the target"
-        )
-    elif sealed["pilot_gate_overridden"]:
-        report["decision_reason"] = (
-            "pilot gate overridden; confirmatory inference disabled"
-        )
-    elif ok and gain and low_count:
-        report.update(
-            verdict=CONFIRMED,
-            decision_reason="primary, signed intervention and both controls passed",
-        )
-    else:
-        report.update(
-            verdict=INSTRUMENT,
-            decision_reason="primary passed; mechanism or control failed",
-        )
+        return NULL, "primary confidence bound does not exceed the target"
+    if pilot_overridden:
+        return NULL, "pilot gate overridden; confirmatory inference disabled"
+    if mechanism_and_controls:
+        return CONFIRMED, "primary, signed intervention and both controls passed"
+    return INSTRUMENT, "primary passed; mechanism or control failed"
 
 
 def _audit(root, report, trusted_digest):

@@ -63,10 +63,12 @@ def _signature(rows):
 def simplify_and_prune_bench(bench, *, tolerance=1e-10, objective=None, retune=None, structural_only=False):
     """Only accept deletion against the ORIGINAL port operator or objective. Preserve port identities."""
     b = bench.model_copy(deep=True)
-    evaluator = CachedPortOperatorEvaluator()
-    ids, original = port_coefficients(b, evaluator)
-    original = normalized(original)
-    target = objective(b) if objective else None
+    if objective is None:
+        evaluator = CachedPortOperatorEvaluator()
+        ids, original = port_coefficients(b, evaluator)
+        original = normalized(original)
+    else:
+        target = objective(b)
     while True:
         links = edges(b)
         connected = {e.dst_node for e in links}
@@ -111,7 +113,11 @@ def simplify_and_prune_bench(bench, *, tolerance=1e-10, objective=None, retune=N
 
 def canonical_topology_hash(bench):
     b = simplify_and_prune_bench(bench, structural_only=True)
-    links = edges(b)
+    return canonical_connections(b, edges(b))
+
+
+def canonical_connections(b, links):
+    """Canonical directed connectivity for a solver-resolved optical network."""
     parents, children = defaultdict(list), defaultdict(list)
     for e in links:
         parents[e.dst_node].append(e.src_node)
@@ -196,7 +202,7 @@ def gaussian_coefficients(bench):
 
 
 class NoveltyAuditor:
-    def __init__(self, reference_catalog=None, drift_ensemble=DEFAULT_DRIFT, engine=None):
+    def __init__(self, reference_catalog=None, drift_ensemble=DEFAULT_DRIFT, engine=None, *, response_features=None):
         if reference_catalog is None:
             from liangguang.discovery.baselines import reference_catalog as catalog
 
@@ -205,8 +211,11 @@ class NoveltyAuditor:
         self.ensemble = tuple(drift_ensemble)
         self.evaluator = CachedPortOperatorEvaluator(engine)
         self.references = {}
+        self.response_features = response_features
 
     def _features(self, bench):
+        if self.response_features is not None:
+            return self.response_features(bench, self.ensemble)
         _, p = port_coefficients(bench, self.evaluator)
         responses = []
         for mode, seed in self.ensemble:

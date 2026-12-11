@@ -162,29 +162,7 @@ class AutoFalsifier:
                 applicability="no campaign intervention supplied",
             )
         else:
-            pred = intervention["sealed_prediction"]
-            lo, hi = pred["interval"]
-            measured = intervention.get("observed_delta")
-            sign = pred.get("predicted_sign", 0)
-            verified_delta = measured is not None and lo <= measured <= hi and np.sign(measured) == sign
-            valid = (
-                digest(pred) == intervention["commitment"]
-                and pred["batch"] != intervention["batch"]
-                and verified_delta
-                and bool(intervention["within_prediction"])
-                and intervention.get("sign_confirmed", True)
-            )
-            supported = intervention["positive_survives_controls"]
-            checks["signed_intervention"] = dict(
-                passed=bool(valid and (not claim.get("positive") or supported)), **intervention
-            )
-            if not checks["signed_intervention"]["passed"]:
-                checks["signed_intervention"]["reason"] = intervention.get(
-                    "failure_reason",
-                    "Signed holdout result disagrees with the sealed forecast"
-                    if not valid
-                    else "Advantage disappears under flux, complete-port or record-retention controls",
-                )
+            checks["signed_intervention"] = self.signed_intervention_gate(intervention, claim.get("positive"))
         return dict(
             falsification_passed=all(x["passed"] for x in checks.values()),
             checks=checks,
@@ -195,4 +173,63 @@ class AutoFalsifier:
             ],
             novelty_audit=novelty,
             photon_ledger=ledger,
+        )
+
+    @staticmethod
+    def signed_intervention_gate(intervention, positive=True):
+        pred = intervention["sealed_prediction"]
+        lo, hi = pred["interval"]
+        measured = intervention.get("observed_delta")
+        sign = pred.get("predicted_sign", 0)
+        verified_delta = (
+            measured is not None and lo <= measured <= hi and np.sign(measured) == sign
+        )
+        valid = (
+            digest(pred) == intervention["commitment"]
+            and pred["batch"] != intervention["batch"]
+            and verified_delta
+            and bool(intervention["within_prediction"])
+            and intervention.get("sign_confirmed", True)
+        )
+        supported = intervention["positive_survives_controls"]
+        result = dict(
+            passed=bool(valid and (not positive or supported)), **intervention
+        )
+        if not result["passed"]:
+            result["reason"] = intervention.get(
+                "failure_reason",
+                "Signed holdout result disagrees with the sealed forecast"
+                if not valid
+                else "Advantage disappears under flux, complete-port or record-retention controls",
+            )
+        return result
+
+    def audit_outcomes(
+        self, bench, distribution, solver_check, classification, intervention=None
+    ):
+        """Six gates for unconditional, discrete all-event sandbox claims."""
+        mass = np.asarray(list(distribution.values()), dtype=float)
+        closed = bool(
+            mass.size
+            and np.all(np.isfinite(mass))
+            and np.all(mass >= 0)
+            and mass.sum() <= 1 + 1e-7
+        )
+        checks = {
+            "inventory": audit_bench_against_inventory(bench, self.inventory),
+            "photon_accounting": dict(passed=closed, reason="全事件分布保留未收集结果"),
+            "matrix_solver": solver_check,
+            "single_pass": dict(
+                passed=True, reason="端点按入射试次定义，无条件相位信息主张"
+            ),
+            "novelty": dict(
+                passed=bool(classification), reason=classification or "缺少参照目录比对"
+            ),
+            "signed_intervention": self.signed_intervention_gate(intervention)
+            if intervention
+            else dict(passed=False, reason="等待封存后独立干预"),
+        }
+        return dict(
+            checks=checks,
+            falsification_passed=all(c["passed"] for c in checks.values()),
         )
