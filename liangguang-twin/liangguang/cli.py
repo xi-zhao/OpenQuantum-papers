@@ -93,9 +93,16 @@ def mcp() -> None:
 
 
 @app.command()
-def tasks(tier: Optional[str] = typer.Option(None, help="Filter by tier L1–L5"), include_frontier: bool = False) -> None:
+def tasks(
+    tier: Optional[str] = typer.Option(None, help="Filter by tier L1–L5 or MULTIDOF"),
+    include_frontier: bool = False,
+    include_multidof: bool = False,
+) -> None:
     """List curriculum tasks and optionally the six frontier challenges."""
-    specs = list_task_specs(include_frontier=include_frontier or (tier or "").upper() == "L5")
+    specs = list_task_specs(
+        include_frontier=include_frontier or (tier or "").upper() == "L5",
+        include_multidof=include_multidof or (tier or "").upper() == "MULTIDOF",
+    )
     if tier:
         specs = [s for s in specs if s.tier.value == tier.upper()]
     table = Table(title="LiangGuang Twin RLVR Curriculum")
@@ -184,10 +191,15 @@ def explore(
     out: Path | None = None,
 ):
     """列出开放世界，或运行合成隐藏实验台的参考探索。"""
-    from liangguang.env.exploration import ARENAS, TITLES, list_arenas, run_reference_exploration_demo
+    from liangguang.env.exploration import (
+        ALL_ARENAS as ARENAS,
+        TITLES,
+        list_arenas,
+        run_reference_exploration_demo,
+    )
 
     if list_worlds:
-        for world in list_arenas():
+        for world in list_arenas(include_multidof=True):
             typer.echo(f"{world['title']} ({world['arena_id']}) · {world['max_steps']} 步 · "
                        f"{world['photon_budget']} 光子试次 · 强基线 {', '.join(world['strong_baselines'])}")
         for action, title in TITLES.items():
@@ -228,6 +240,33 @@ def custom_sample(family: Family = "target_state", seed: int = 42, holdout_topol
     """Sample a reproducible custom design specification."""
     spec = sample_procedural_design_task(family, seed, holdout_topology)
     typer.echo(spec.model_dump_json(exclude_none=True))
+
+
+@app.command()
+def dof_demo(preset: str = typer.Option(..., "--preset"), out: Optional[Path] = None):
+    """Simulate a multi-DOF preset and optionally export its complete run sheet."""
+    from liangguang.physics.dof_analysis import MultiExperiment, readouts, simulate
+    from liangguang.physics.run_sheet import export_experiment_run_sheet
+
+    try:
+        bench = MultiExperiment(preset_id=preset).resolve()
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    sim = simulate(bench)
+    table = Table(title=preset)
+    table.add_column("Observable")
+    table.add_column("Simulation")
+    table.add_row("active_dofs", ", ".join(sim.active_dofs))
+    for key, value in readouts(sim).items():
+        table.add_row(key, json.dumps(value, ensure_ascii=False))
+    for detector in sim.apds:
+        table.add_row(detector.detector_id, f"{detector.exact_prob:.6g}")
+    console.print(table)
+    if out is not None:
+        bundle = export_experiment_run_sheet(bench, out)
+        typer.echo(json.dumps(bundle, ensure_ascii=False))
+        if bundle.get("export_ok") is False:
+            raise typer.Exit(1)
 
 
 @app.command()

@@ -2,6 +2,7 @@
 
 from liangguang.tasks.curriculum import (
     FRONTIER_TASK_REGISTRY,
+    MULTIDOF_TASK_REGISTRY,
     TASK_REGISTRY,
     TaskInstance,
     build_task_instance,
@@ -16,8 +17,12 @@ from .custom import (
 )
 
 __all__ = [
-    "CustomDesignTask", "CustomDesignSpec", "build_custom_design_task", "sample_procedural_design_task",
+    "CustomDesignTask",
+    "CustomDesignSpec",
+    "build_custom_design_task",
+    "sample_procedural_design_task",
     "FRONTIER_TASK_REGISTRY",
+    "MULTIDOF_TASK_REGISTRY",
     "TASK_REGISTRY",
     "TaskInstance",
     "build_task_instance",

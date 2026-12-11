@@ -23,6 +23,7 @@ from liangguang.core.types import (
     TaskSpec,
     TaskTier,
 )
+from liangguang.tasks.multidof_tasks import MULTIDOF_TASK_REGISTRY
 from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 from liangguang.physics.jones import bloch_to_rho, bloch_to_state, hwp_matrix, state_vector
 from liangguang.physics.presets import (
@@ -1209,12 +1210,20 @@ TASK_REGISTRY: dict[str, Callable[[int], TaskInstance]] = {
 
 
 def build_task_instance(task_id: str, seed: int = 42) -> TaskInstance:
-    builder = TASK_REGISTRY.get(task_id) or FRONTIER_TASK_REGISTRY.get(task_id)
+    builder = (
+        TASK_REGISTRY.get(task_id)
+        or FRONTIER_TASK_REGISTRY.get(task_id)
+        or MULTIDOF_TASK_REGISTRY.get(task_id)
+    )
     if builder is None:
         raise ValueError(f"Unknown task_id '{task_id}'")
     return builder(seed)
 
 
-def list_task_specs(seed: int = 42, include_frontier: bool = False) -> list[TaskSpec]:
+def list_task_specs(
+    seed: int = 42, include_frontier: bool = False, include_multidof: bool = False
+) -> list[TaskSpec]:
     registry = TASK_REGISTRY | FRONTIER_TASK_REGISTRY if include_frontier else TASK_REGISTRY
+    if include_multidof:
+        registry = registry | MULTIDOF_TASK_REGISTRY
     return [builder(seed).spec for builder in registry.values()]

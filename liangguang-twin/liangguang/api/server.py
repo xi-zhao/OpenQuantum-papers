@@ -73,6 +73,8 @@ from liangguang.physics.system_id import (
 from liangguang.tasks.custom import CustomDesignTask, CustomDesignSpec, diagnose_custom_spec_feasibility, Family, sample_procedural_design_task
 from liangguang.tasks.curriculum import TASK_REGISTRY, list_task_specs
 from liangguang.physics.continuous_ray import ContinuousBench, RayRequest, run_continuous_ray
+from liangguang.physics import dof_analysis as dof
+from liangguang.tasks.multidof_tasks import MULTIDOF_TASK_REGISTRY
 from liangguang.tasks.frontier import FRONTIER_TASK_REGISTRY
 from liangguang.trajectories.exporter import (
     export_dpo_jsonl,
@@ -348,8 +350,8 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             raise HTTPException(422, str(exc)) from exc
 
     @app.get("/api/exploration/arenas")
-    def exploration_arenas():
-        return list_arenas()
+    def exploration_arenas(include_multidof: bool = False):
+        return list_arenas(include_multidof=include_multidof)
 
     @app.get("/api/exploration/sessions")
     def exploration_sessions():
@@ -438,6 +440,22 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             del sessions[session_id]
         return {"closed": session_id}
 
+    @app.get("/api/dof/capabilities")
+    def dof_capabilities():
+        return dof.capabilities()
+
+    @app.post("/api/physics/multidof")
+    def simulate_multidof(req: dof.MultiExperiment):
+        return explore(dof.experiment, req)
+
+    @app.post("/api/physics/cv-gaussian")
+    def analyze_gaussian(req: dof.CVRequest):
+        return explore(dof.gaussian, req)
+
+    @app.post("/api/physics/photon-number")
+    def analyze_photon_number(req: dof.PhotonRequest):
+        return explore(dof.photon, req)
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {
@@ -449,6 +467,10 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
             "multidof_equipment_count": len(MULTIDOF_EQUIPMENT_TYPES),
             "tasks_count": len(TASK_REGISTRY),
             "frontier_tasks_count": len(FRONTIER_TASK_REGISTRY),
+            "multidof_tasks_count": len(MULTIDOF_TASK_REGISTRY),
+            "all_tasks_count": len(TASK_REGISTRY)
+            + len(FRONTIER_TASK_REGISTRY)
+            + len(MULTIDOF_TASK_REGISTRY),
             "total_tasks_count": len(TASK_REGISTRY) + len(FRONTIER_TASK_REGISTRY),
             "trajectory_stats": store.cached_stats(),
         }
@@ -577,8 +599,17 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         return list_paper_templates()
 
     @app.get("/api/tasks")
-    def get_tasks(seed: int = 42, tier: str | None = None, include_frontier: bool = False) -> list[dict[str, Any]]:
-        specs = list_task_specs(seed=seed, include_frontier=include_frontier or (tier or "").upper() == "L5")
+    def get_tasks(
+        seed: int = 42,
+        tier: str | None = None,
+        include_frontier: bool = False,
+        include_multidof: bool = False,
+    ) -> list[dict[str, Any]]:
+        specs = list_task_specs(
+            seed=seed,
+            include_frontier=include_frontier or (tier or "").upper() == "L5",
+            include_multidof=include_multidof or (tier or "").upper() == "MULTIDOF",
+        )
         if tier:
             specs = [s for s in specs if s.tier.value == tier.upper()]
         return [s.model_dump() for s in specs]

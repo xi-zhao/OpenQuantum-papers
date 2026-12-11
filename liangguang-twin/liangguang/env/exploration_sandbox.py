@@ -14,6 +14,10 @@ from liangguang.env.exploration_physics import ORIGIN, SANDBOX
 
 
 def inventory_for(arena, seed):
+    if arena == "multidof_discovery":
+        from .exploration_multidof import inventory
+
+        return inventory()
     inv = default_assumed_lab_inventory()
     stock = {i.item_id: i for i in inv.items}
     stock["MIRROR"].quantity = int(np.random.default_rng(seed).integers(5, 9))

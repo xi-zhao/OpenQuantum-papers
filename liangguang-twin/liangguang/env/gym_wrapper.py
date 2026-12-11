@@ -17,6 +17,9 @@ from gymnasium import spaces
 from liangguang.core.catalog import COMPONENT_CATALOG, CORE_EQUIPMENT_TYPES
 from liangguang.core.types import TaskTier, Action, ActionType, ComponentType, EpisodeTrajectory
 from liangguang.core.optical_graph import bench_to_optical_graph
+from liangguang.env.exploration import (
+    GymnasiumExplorationEnv as GymnasiumExplorationEnv,
+)
 from liangguang.env.environment import LiangGuangEnv, compact_observation
 
 
@@ -358,6 +361,9 @@ class GymnasiumOpticalEnv(gym.Env):
                 nodes[i, KINDS.index(c.type)] = 1
             angle = np.deg2rad(float(c.params.get("angle_deg", 0)))
             knobs = _knobs(c, obs.tier)
+            if obs.tier == TaskTier.MULTIDOF:
+                key = obs.target_metadata["controls"].get(c.id)
+                knobs = {key: None} if key else {}
             angle_ok = "angle_deg" in knobs
             orient_ok = bool(knobs.keys() & {"orientation", "displacement_dir", "emit_dir"})
             node_mask[:, i] = [
@@ -457,6 +463,10 @@ class GymnasiumOpticalEnv(gym.Env):
             submission == "estimate",
             submission == "chsh",
         ]
+        if obs.tier == TaskTier.MULTIDOF:
+            for verb in (0, 1, 2, 4, 8, 9, 10, 11, 12):
+                mask[verb] = False
+            node_mask[[0, 1, 3, 4]] = 0
         return dict(
             node_features=nodes.clip(-1, 1),
             adjacency=adjacency,
@@ -497,6 +507,24 @@ class GymnasiumOpticalEnv(gym.Env):
             params.update(x=x % bench.width, y=y % bench.height)
             if verb == 0:
                 params.update(id=f"numeric_{self._env.step_count + 1}", type=KINDS[kind].value)
+        elif verb == 3 and self._env.task.spec.tier == TaskTier.MULTIDOF:
+            key = self._env.task.spec.target_metadata["controls"].get(
+                params["component_id"]
+            )
+            if key:
+                if key == "spectral_phases_deg":
+                    value = dict(selected.params[key])
+                    bins = sorted(value, key=int)
+                    value[bins[x % len(bins)]] = setting * 2.0
+                elif key == "rf_mod_depth_rad":
+                    value = 2 * setting / 180
+                elif key == "displacement_dir":
+                    value = 1 if setting >= 90 else -1
+                elif key == "reflectivity":
+                    value = setting / 180
+                else:
+                    value = 2.0 * setting
+                params.update(param=key, value=value)
         elif verb == 3:
             knobs = _knobs(selected, self._env.task.spec.tier) if selected else {}
             if knobs:

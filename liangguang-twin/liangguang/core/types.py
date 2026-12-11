@@ -303,6 +303,7 @@ class TaskTier(str, Enum):
     L4 = "L4"
     L5 = "L5"
     SANDBOX = "SANDBOX"
+    MULTIDOF = "MULTIDOF"
 
 
 class TaskSpec(BaseModel):

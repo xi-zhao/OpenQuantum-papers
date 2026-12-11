@@ -38,6 +38,19 @@ def check_uncertainty(cov):
     return minimum
 
 
+def homodyne_frame(bench, cv, detector_ids=("alice", "bob")):
+    """Return the measured two-mode covariance in the actual local oscillator frames."""
+    indices, frames = [], []
+    for name in detector_ids:
+        mode = cv["detectors"][name]["mode"]
+        indices.extend((2 * mode, 2 * mode + 1))
+        frames.append(
+            rotation(bench.get_component(name).params.get("lo_phase_deg", 0)).T
+        )
+    frame = block_diag(*frames)
+    return frame @ np.array(cv["covariance"])[np.ix_(indices, indices)] @ frame.T
+
+
 def epr_metrics(cov):
     check_uncertainty(cov)
     cov = np.asarray(cov, dtype=float)

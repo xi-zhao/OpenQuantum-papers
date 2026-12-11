@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
@@ -74,6 +75,12 @@ def measurement_summary(obs: Observation) -> dict[str, Any]:
     }
 
 
+def compact_dof_readout(obs):
+    from liangguang.physics.dof_analysis import readouts
+
+    return {"active_dofs": obs.active_dofs, "dof_readouts": readouts(obs)}
+
+
 def compact_observation(obs: Observation) -> dict[str, Any]:
     hide = obs.hide_exact_probs
     return {
@@ -88,6 +95,11 @@ def compact_observation(obs: Observation) -> dict[str, Any]:
         "remaining_components": obs.remaining_components,
         "integration_used_s": obs.integration_used_s,
         **measurement_summary(obs),
+        **(
+            compact_dof_readout(obs)
+            if not hide and (obs.multidof or obs.active_dofs != ["pol", "path_2d"])
+            else {}
+        ),
         "grid": [obs.bench.width, obs.bench.height],
         **({"public_protocol": obs.target_metadata} if obs.tier == TaskTier.L5 else {}),
         "components": [
@@ -95,6 +107,7 @@ def compact_observation(obs: Observation) -> dict[str, Any]:
                 "id": c.id,
                 "type": c.type.value,
                 "xy": [c.x, c.y],
+                **({"z": c.z} if c.z else {}),
                 "params": c.params,
                 **({"locked": True} if c.locked else {}),
                 "locked_params": c.locked_params,
@@ -108,7 +121,18 @@ def compact_observation(obs: Observation) -> dict[str, Any]:
                 "id": a.detector_id,
                 "label": a.label,
                 "counts": a.counts,
-                **({} if hide else {"prob": round(a.exact_prob, 5), "stokes": [round(a.stokes.s1, 4), round(a.stokes.s2, 4), round(a.stokes.s3, 4)]}),
+                **(
+                    {}
+                    if hide
+                    else {
+                        "prob": round(a.exact_prob, 5),
+                        "stokes": [
+                            round(a.stokes.s1, 4),
+                            round(a.stokes.s2, 4),
+                            round(a.stokes.s3, 4),
+                        ],
+                    }
+                ),
             }
             for a in obs.apds
         ],
@@ -340,9 +364,21 @@ class LiangGuangEnv:
             max_steps=spec.max_steps,
             done=self.done,
             bench=self.bench.sanitized(),
+            **(
+                dict(
+                    active_dofs=self.last_sim.active_dofs,
+                    multidof=self.last_sim.multidof,
+                )
+                if not hide
+                else {}
+            ),
             beams=sanitized_beams,
-            dangling_beams=[b.model_copy(update={"pol_label": "SUPER", "intensity": 0.5}) if hide else b
-                            for b in geom.dangling_beams],
+            dangling_beams=[
+                b.model_copy(update={"pol_label": "SUPER", "intensity": 0.5})
+                if hide
+                else b
+                for b in geom.dangling_beams
+            ],
             port_accounting={} if hide else dict(self.last_sim.port_accounting),
             hide_exact_probs=hide,
             apds=sanitized_apds,
@@ -361,7 +397,7 @@ class LiangGuangEnv:
             last_scan=self.last_scan,
             last_chsh=self.last_chsh,
             task_prompt=self.task.task_prompt,
-            target_metadata=dict(spec.target_metadata),
+            target_metadata=deepcopy(spec.target_metadata),
             state_hash=_bench_hash(self.bench),
         )
 
@@ -406,6 +442,16 @@ class LiangGuangEnv:
         try:
             if rejection:
                 raise ValueError(rejection)
+            if spec.tier == TaskTier.MULTIDOF and at not in {
+                ActionType.SET_PARAM,
+                ActionType.BATCH_EDIT,
+                ActionType.MEASURE_COUNTS,
+                ActionType.MEASURE_COINCIDENCE,
+                ActionType.SUBMIT_SOLUTION,
+            }:
+                raise ValueError(
+                    "Use the listed calibration controls or acquire counts."
+                )
             if at == ActionType.APPLY_OPTICAL_GRAPH:
                 raw = p.get("graph", p.get("graph_json"))
                 graph = (
@@ -798,6 +844,14 @@ class LiangGuangEnv:
                 terminal_submit = True
                 msg = "Submitted optical bench solution for RLVR verification."
 
+            if spec.tier == TaskTier.MULTIDOF:
+                from liangguang.tasks.multidof_tasks import check_controls
+
+                check_controls(
+                    self.task.initial_bench,
+                    self.bench,
+                    spec.target_metadata["controls"],
+                )
             if guarded:
                 check_calibration(self.bench, spec.task_id)
                 if len(self.bench.components)>spec.max_total_components:

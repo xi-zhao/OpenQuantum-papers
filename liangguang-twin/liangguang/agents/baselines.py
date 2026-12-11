@@ -363,6 +363,10 @@ class PhysicsExpertAgent(BaseAgent):
             "l4_faulty_bench_to_qst": self._solve_l4_repair_qst,
             "l4_qw_engineering_and_verification": self._solve_l4_qw_eng,
         }
+        if obs.tier.value == "MULTIDOF":
+            from .multidof import calibration_action
+
+            return calibration_action(obs, self._mem)
         handler = dispatch.get(obs.task_id)
         if handler is None:
             return Action(action_type=ActionType.SUBMIT_SOLUTION, thought="无特定策略，提交当前状态。")

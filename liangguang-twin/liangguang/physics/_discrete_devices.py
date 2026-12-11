@@ -139,7 +139,12 @@ def scatter(engine, bench, comp, par, direction, z, mode):
             select = par["pol_selective"]
             delayed = EYE if select == "all" else POL[("H", "V").index(select)]
             yield branch(
-                mode._replace(t=mode.t + integer(par["delay_bins"])), amp * phase(par["phase_deg"]) * delayed
+                mode._replace(t=mode.t + integer(par["delay_bins"])),
+                amp
+                * phase(
+                    par["phase_deg"] + comp.hidden_params.get("delay_bias_deg", 0.0)
+                )
+                * delayed,
             )
             if select != "all":
                 yield branch(j=amp * (EYE - delayed))

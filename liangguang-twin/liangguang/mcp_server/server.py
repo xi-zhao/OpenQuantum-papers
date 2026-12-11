@@ -38,6 +38,7 @@ from liangguang.physics.layout import compiled_payload, dual_blueprint, write_du
 from liangguang.physics.experiment_design import optimize_optical_graph_continuous
 from liangguang.core.types import Action, ActionType
 from liangguang.env.environment import LiangGuangEnv
+from liangguang.physics import dof_analysis as dof
 from liangguang.env.exploration import list_arenas
 from liangguang.env.exploration_sessions import DEFAULT_SERVICE
 from liangguang.physics.experiment_design import inverse_design_bench, list_sweepable_parameters, run_2d_parameter_sweep
@@ -107,6 +108,69 @@ def _obs_payload(env: LiangGuangEnv, compact: bool = True) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 1. Discovery & Session Lifecycle
 # ---------------------------------------------------------------------------
+
+@mcp.tool()
+def list_dof_capabilities() -> str:
+    """List physical observables, compatible devices and presets by degree of freedom."""
+    return dof.tool_json(dof.capabilities())
+
+
+@mcp.tool()
+def list_multidof_tasks() -> str:
+    """Return the six calibration challenges and their editable controls."""
+    from liangguang.tasks.multidof_tasks import MULTIDOF_TASK_REGISTRY
+
+    return dof.tool_json(
+        [f(42).spec.model_dump(mode="json") for f in MULTIDOF_TASK_REGISTRY.values()]
+    )
+
+
+@mcp.tool()
+def simulate_multidof_experiment(
+    preset_id_or_bench_json: str, setting_overrides_json: str | None = None
+) -> str:
+    """Simulate a preset or serialized BenchState with optional per-device knob overrides."""
+    value = preset_id_or_bench_json.strip()
+    inputs = (
+        dict(bench=json.loads(value))
+        if value.startswith("{")
+        else dict(preset_id=value)
+    )
+    req = dof.MultiExperiment(
+        **inputs, setting_overrides=json.loads(setting_overrides_json or "{}")
+    )
+    sim = dof.simulate(req.resolve())
+    return dof.tool_json(
+        dict(
+            active_dofs=sim.active_dofs,
+            readouts=dof.readouts(sim),
+            detector_probs={d.detector_id: d.exact_prob for d in sim.apds},
+        )
+    )
+
+
+@mcp.tool()
+def analyze_cv_gaussian(
+    squeezing_db: float = 6.0,
+    loss_db: float = 0.0,
+    lo_phase_deg: float = 0.0,
+    squeeze_mode: str = "two_mode",
+    coherent_n: float = 0.0,
+) -> str:
+    """Compute homodyne sweeps, Wigner marginals, EPR diagnostics and the ideal MZI reference."""
+    return dof.tool_json(dof.gaussian(dof.CVRequest(**locals())))
+
+
+@mcp.tool()
+def analyze_photon_number_statistics(
+    source_kind: str = "tmsv",
+    param_value: float = 0.05,
+    detector_eff: float = 0.65,
+    n_photons: int = 4,
+) -> str:
+    """Compute wcs decoy bounds, tmsv threshold CHSH, fock counts or four-photon ghz fusion."""
+    return dof.tool_json(dof.photon(dof.PhotonRequest(**locals())))
+
 
 @mcp.tool()
 def list_tasks() -> str:
@@ -880,9 +944,13 @@ def _studio_exploration(method, path, local, payload=None):
 
 
 @mcp.tool()
-def list_exploration_arenas() -> str:
+def list_exploration_arenas(include_multidof: bool = False) -> str:
     """List synthetic exploration arenas, budgets, controls and scientific actions."""
-    return _studio_exploration("GET", "arenas", list_arenas)
+    return _studio_exploration(
+        "GET",
+        "arenas?include_multidof=" + str(include_multidof).lower(),
+        lambda: list_arenas(include_multidof),
+    )
 
 
 @mcp.tool()

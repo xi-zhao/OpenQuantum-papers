@@ -30,6 +30,7 @@ from liangguang.env.exploration_physics import (
 )
 from liangguang.env import exploration_sandbox as sandbox
 from liangguang.env import exploration_guidance as guide
+from liangguang.env import exploration_multidof as md
 from liangguang.phase2.adjudicate import CONFIRMED, INSTRUMENT, NULL, VIOLATION
 from liangguang.phase2.seal import commitment
 from liangguang.physics.continuous_ray import ContinuousBench
@@ -48,6 +49,7 @@ ARENAS = {
         ["balanced_mzi", "direct_collection", "hom", "oam", "continuous"],
     ),
 }
+ALL_ARENAS = {**ARENAS, md.ARENA: ("多自由度联合光学探索", list(md.TEMPLATES))}
 ACTIONS = {
     "propose_bench": "bench: BenchState | continuous_bench | template | operation + params (append_optic/branch_splitter: socket [x,y,E|S|W|N], kind; rewire_port: cid,orientation; share_physical_element: first,second; tune_knobs: cid,angle)",
     "prune_and_simplify": "删除归一化端口算符等价的冗余器件",
@@ -81,6 +83,7 @@ TITLES = dict(
 )
 REWARDS = {
     CONFIRMED: 1.0,
+    md.REPRODUCED: 0.4,
     INSTRUMENT: 0.4,
     NULL: 0.0,
     VIOLATION: -1.0,
@@ -118,13 +121,14 @@ class ExplorationStepRecord(TypedDict):
     reward: float
 
 
-def list_arenas():
+def list_arenas(include_multidof=False):
     return [
         dict(
             arena_id=k,
             title=name,
             strong_baselines=names,
             baseline_description={
+                md.ARENA: "在同一模板和入射预算下，与标称器件设置对照。",
                 POLAR: "同库存四面体、二叉分析器、BD 行走和三基切换。各方案使用相同入射预算，比较六个盲探针的 Bloch 重建 MSE。",
                 PHASE: "同预算比较无额外衰减、以中性干涉衰减器匹配通量、以及候选台面全端口收集。可指定低、中、高相关漂移区间。",
                 SANDBOX: "单光子亮端口路由与平衡 MZI、直接收集比较。其他物理族对照等臂 HOM、三步 q-plate 行走或双镜 Fabry–Pérot 透射。",
@@ -136,13 +140,14 @@ def list_arenas():
             data_origin=ORIGIN,
             max_steps=DEFAULT_STEPS,
             photon_budget=DEFAULT_BUDGET,
-            action_protocol=ACTIONS.copy(),
-            interventions=list(INTERVENTIONS),
+            action_protocol=ACTIONS | md.ACTION_HELP if k == md.ARENA else ACTIONS.copy(),
+            interventions=list(md.INTERVENTIONS if k == md.ARENA else INTERVENTIONS),
             confirmation_rebuilds=REBUILDS,
             confirmation_trials_per_arm=CONFIRM_TRIALS,
-            relative_improvement_margin=MARGIN,
+            **(dict(confirmation_endpoint="paired intervention effect", directional_alpha=.05)
+               if k == md.ARENA else dict(relative_improvement_margin=MARGIN)),
         )
-        for k, (name, names) in ARENAS.items()
+        for k, (name, names) in (ALL_ARENAS if include_multidof else ARENAS).items()
     ]
 
 
@@ -200,11 +205,13 @@ class ScientificExplorationEnv:
         self.arena_id = (options or {}).get(
             "arena_id", getattr(self, "arena_id", POLAR)
         )
-        if self.arena_id not in ARENAS:
+        if self.arena_id not in ALL_ARENAS:
             raise ValueError("Unknown arena_id")
         self._seed = integer(seed, 0, 2**63 - 1, "seed")
         self._confirmation_key = secrets.randbits(128)
-        self._pilot = np.random.default_rng([seed, list(ARENAS).index(self.arena_id)])
+        self._pilot = np.random.default_rng(
+            [seed, list(ALL_ARENAS).index(self.arena_id)]
+        )
         self.inventory = sandbox.inventory_for(self.arena_id, seed)
         self.generator = AtomicOpticalGenerator(self.inventory)
         self.generator.stock.update(
@@ -214,7 +221,11 @@ class ScientificExplorationEnv:
                 if i.item_id == i.component_type.value and i.quantity
             }
         )
-        self._bench = self.generator.start()
+        self._bench = (
+            md.template("franson")
+            if self.arena_id == md.ARENA
+            else self.generator.start()
+        )
         if self.arena_id == PHASE:
             self._bench.graph_metadata["read_all_ports"] = True
         self._guide_cache = None
@@ -259,6 +270,8 @@ class ScientificExplorationEnv:
     def _available(self):
         if self.done:
             return {}
+        if self.arena_id == md.ARENA:
+            return md.actions(self, self._summary())
         available = ACTIONS.copy()
         detectors = any(c.type == T.APD for c in self._bench.components)
         if not detectors or self.remaining < 24:
@@ -278,13 +291,19 @@ class ScientificExplorationEnv:
 
     def _summary(self):
         if self._guide_cache is None or self._guide_cache[0] is not self._bench:
-            summary = guide.describe(self, ARENAS[self.arena_id][1])
+            summary = (
+                md.summary(self)
+                if self.arena_id == md.ARENA
+                else guide.describe(self, ARENAS[self.arena_id][1])
+            )
             self._guide_cache = self._bench, summary
         return self._guide_cache[1]
 
     def observe(self, compact=False):
         """Read the public state; compact available_actions map names to executable params."""
         summary = self._summary()
+        if compact and self.arena_id == md.ARENA:
+            return md.compact(self, summary)
         obs = dict(
             arena_id=self.arena_id,
             data_origin=ORIGIN,
@@ -411,6 +430,8 @@ class ScientificExplorationEnv:
         return int(self._pilot.integers(2**63))
 
     def _sample(self, bench, n, rebuild, shot, intervention=None, band="middle"):
+        if self.arena_id == md.ARENA:
+            return md.measure(bench, n, rebuild, shot, intervention)
         if sandbox.family(bench) != "single_photon":
             return sandbox.sample(bench, n, rebuild, shot, intervention)
         return acquire(
@@ -418,6 +439,8 @@ class ScientificExplorationEnv:
         )
 
     def _proposed_bench(self, p):
+        if self.arena_id == md.ARENA:
+            return md.proposal(self, p)
         if len(p.keys() & {"bench", "continuous_bench", "template", "operation"}) != 1:
             raise guide.ActionError(
                 "MISSING_PARAM" if not p else "INVALID_PARAM",
@@ -539,6 +562,8 @@ class ScientificExplorationEnv:
 
     def _prune(self, p):
         check_fields(p, [])
+        if self.arena_id == md.ARENA:
+            return md.prune(self, p)
         before = self._bench
         b = (
             simplify_and_prune_bench(before)
@@ -567,7 +592,7 @@ class ScientificExplorationEnv:
         return row, f"使用 {n} 次入射试次取得绝对计数，全部曝光进入记录。"
 
     def _measurement_args(self, p, default):
-        if not any(c.type == T.APD for c in self._bench.components):
+        if not any(c.type in (T.APD, T.HOMODYNE) for c in self._bench.components):
             raise guide.ActionError(
                 "NO_DETECTOR", "Add an illuminated APD before acquisition"
             )
@@ -599,6 +624,8 @@ class ScientificExplorationEnv:
             )
 
     def _intervention_spec(self, p):
+        if self.arena_id == md.ARENA:
+            return md.spec(self._bench, p)
         spec = intervention_params(p)
         name = spec["intervention_type"]
         targets = self._summary()["intervenable_components"]
@@ -641,6 +668,8 @@ class ScientificExplorationEnv:
         return diff, summary
 
     def _compare(self, p):
+        if self.arena_id == md.ARENA:
+            return md.compare(self, p)
         check_fields(p, ["trials", "correlation_band"])
         n, band = self._measurement_args(p, 1200)
         kind = sandbox.family(self._bench)
@@ -721,7 +750,7 @@ class ScientificExplorationEnv:
     def _seal(self, p):
         from liangguang.env.exploration_verdict import adjudicate
 
-        return adjudicate(self, p)
+        return md.seal(self, p) if self.arena_id == md.ARENA else adjudicate(self, p)
 
     def step(self, action):
         if self.done:
@@ -819,7 +848,14 @@ class ScientificExplorationEnv:
                 else "INVALID_PARAM",
             )
             layout = self._summary()
-            example = guide.repair(self, layout, name, action)
+            example = (
+                dict(
+                    action_type="propose_bench",
+                    params=dict(template=layout["template"]),
+                )
+                if self.arena_id == md.ARENA
+                else guide.repair(self, layout, name, action)
+            )
             hint = f"Use the supplied {example['action_type']} example with its listed params."
             if (
                 name == "seal_and_submit_claim"
@@ -936,6 +972,18 @@ def demo_design(arena):
 
 def demo_action(obs, *, choose=None):
     arena = obs["arena_id"]
+    if arena == md.ARENA:
+        stages = (
+            "propose_bench",
+            "prune_and_simplify",
+            "measure_pilot",
+            "run_intervention",
+            "check_novelty_and_baselines",
+            "record_hypothesis",
+            "seal_and_submit_claim",
+        )
+        name = choose or stages[min(obs["step_index"], len(stages) - 1)]
+        return dict(action_type=name, params=obs["available_actions"][name])
     book = obs["lab_notebook"]
     n = obs["step_index"]
     kind = {
@@ -1093,6 +1141,10 @@ class GymnasiumExplorationEnv(gym.Env):
         self.lab = ScientificExplorationEnv(
             arena_id, max_steps=max_steps, photon_budget=photon_budget
         )
+        self._configure_spaces(arena_id)
+
+    def _configure_spaces(self, arena_id):
+        self.state_features = type(self).state_features
         self.action_names = (
             *("append_" + t for t in self.optics),
             *(f"angle_{x:+g}" for x in self.angles),
@@ -1104,11 +1156,35 @@ class GymnasiumExplorationEnv(gym.Env):
             "record_hypothesis",
             "seal_and_submit_claim",
         )
+        if arena_id == md.ARENA:
+            self.action_names = (
+                *("template_" + k for k in md.TEMPLATES),
+                *md.INTERVENTIONS,
+                "prune_and_simplify",
+                "measure_pilot",
+                "check_novelty_and_baselines",
+                "record_hypothesis",
+                "seal_and_submit_claim",
+                *(
+                    f"tune_{i}_{direction}"
+                    for i in range(64)
+                    for direction in ("up", "down")
+                ),
+            )
+            self.state_features = ("multidof", *self.state_features[1:])
         self.action_space = gym.spaces.Discrete(len(self.action_names))
         self.observation_space = gym.spaces.Dict(
             dict(
                 state_vec=gym.spaces.Box(-10.0, 10.0, shape=(24,), dtype=np.float32),
                 action_mask=gym.spaces.MultiBinary(len(self.action_names)),
+                **(
+                    dict(
+                        control_settings=gym.spaces.Box(-1.0, 1.0, (64, 4), np.float32),
+                        template=gym.spaces.Discrete(len(md.TEMPLATES)),
+                    )
+                    if arena_id == md.ARENA
+                    else {}
+                ),
             )
         )
         self._choices = {}
@@ -1161,6 +1237,23 @@ class GymnasiumExplorationEnv(gym.Env):
             for k, p in actions.items()
             if k in self.action_names
         }
+        if self.lab.arena_id == md.ARENA:
+            for t in md.TEMPLATES:
+                choices["template_" + t] = dict(
+                    action_type="propose_bench", params=dict(template=t)
+                )
+            if "run_intervention" in actions:
+                for name, ids in s["intervenable_components"].items():
+                    choices[name] = dict(
+                        action_type="run_intervention",
+                        params=dict(
+                            intervention_type=name,
+                            component_id=ids[0],
+                            trials=actions["run_intervention"]["trials"],
+                        ),
+                    )
+            choices.update(self._control_commands)
+            return choices
         choices.update(self._layout_macros(s))
         if "run_intervention" in actions:
             for name in INTERVENTIONS:
@@ -1186,7 +1279,7 @@ class GymnasiumExplorationEnv(gym.Env):
         cid = s["candidate_id"]
         diff = guide.last_for(lab._book["interventions"], cid)
         delta = diff.get("signed_delta", 0)
-        detectors = sum(c.type == T.APD for c in lab._bench.components)
+        detectors = sum(c.type in (T.APD, T.HOMODYNE) for c in lab._bench.components)
         m = obs["metrics"]
         classification = lab._book["novelty"].get(cid, {}).get("classification")
         novelty = {
@@ -1197,9 +1290,24 @@ class GymnasiumExplorationEnv(gym.Env):
         inventory = s["inventory_remaining"]
         # Bounds of squared distance between Bloch vectors, phase estimate/truth,
         # or the sandbox routing score, respectively.
-        mse_scale = {POLAR: 4.0, PHASE: 1.1**2, SANDBOX: 1.0}[lab.arena_id]
+        if lab.arena_id == md.ARENA:
+            inventory = {
+                i.item_id: dict(
+                    remaining=inventory[i.item_id],
+                    used=i.quantity - inventory[i.item_id],
+                )
+                for i in lab.inventory.items
+            }
+        mse_scale = {md.ARENA: 1.0, POLAR: 4.0, PHASE: 1.1**2, SANDBOX: 1.0}[
+            lab.arena_id
+        ]
         vec = [
-            *(a == lab.arena_id for a in ARENAS),
+            *(
+                a == lab.arena_id
+                for a in (
+                    (md.ARENA, PHASE, SANDBOX) if lab.arena_id == md.ARENA else ARENAS
+                )
+            ),
             obs["budget_remaining"]["steps"] / lab.max_steps,
             lab.remaining / lab.photon_budget,
             len(lab._bench.components) / 64,
@@ -1221,6 +1329,13 @@ class GymnasiumExplorationEnv(gym.Env):
             ),
             "best_baseline" in m,
         ]
+        extra = {}
+        if lab.arena_id == md.ARENA:
+            controls, self._control_commands = md.numeric_controls(lab._bench)
+            extra.update(
+                control_settings=controls,
+                template=list(md.TEMPLATES).index(s["template"]),
+            )
         self._choices = self._macros(obs)
         mask = np.array(
             [name in self._choices for name in self.action_names], dtype=np.int8
@@ -1228,13 +1343,17 @@ class GymnasiumExplorationEnv(gym.Env):
         return dict(
             state_vec=np.clip(np.asarray(vec, dtype=np.float32), -10, 10),
             action_mask=mask,
+            **extra,
         )
 
     def reset(self, *, seed=None, options=None):
         super().reset(seed=seed)
+        previous = self.lab.arena_id
         obs = self.lab.reset(
             seed if seed is not None else int(self.np_random.integers(2**63)), options
         )
+        if (previous == md.ARENA) != (self.lab.arena_id == md.ARENA):
+            self._configure_spaces(self.lab.arena_id)
         compact = self.lab.observe(True)
         encoded = self._encode(compact)
         return encoded, dict(

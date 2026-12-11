@@ -68,6 +68,30 @@ class RLVRVerifier:
         gt = task.ground_truth
         submitted = submitted_payload or {}
 
+        if gt.get("verifier_type") == "multidof":
+            from liangguang.tasks.multidof_tasks import check_controls
+
+            try:
+                check_controls(
+                    task.initial_bench, bench, spec.target_metadata["controls"]
+                )
+            except ValueError as exc:
+                return VerificationReport(
+                    task_id=spec.task_id,
+                    seed=task.seed,
+                    passed=False,
+                    hard_constraints_passed=False,
+                    physics_score=0,
+                    efficiency_score=0,
+                    total_reward=-1,
+                    summary=str(exc),
+                    violations=[
+                        ConstraintViolation(
+                            code="LOCKED_BENCH_TAMPERED", message=str(exc)
+                        )
+                    ],
+                )
+
         sim = sim_override or self.engine.simulate(
             bench,
             seed=task.seed + 7919,
@@ -116,7 +140,14 @@ class RLVRVerifier:
         physics_score = 0.0
         physics_passed = False
 
-        if vtype in ("custom", "frontier"):
+        if vtype == "multidof":
+            from .multidof import evaluate
+
+            values, physics_passed = evaluate(spec.task_id, bench)
+            metrics.update(values)
+            thresholds.update(spec.target_metadata["thresholds"])
+            physics_score = float(physics_passed)
+        elif vtype in ("custom", "frontier"):
             from .frontier import evaluate_frontier
             frontier = evaluate_frontier(task, bench, self.engine)
             metrics.update(frontier)

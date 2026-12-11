@@ -5,7 +5,7 @@
 ## 实验与评测范围
 
 - **13 类基础器件**覆盖 PPKTP 源、分色镜、滤光片、BD、HWP、QWP、PBS、BS、反射镜、透镜、光纤耦合器、SMF 和 APD。沙箱支持 16×9、24×9、28×9、32×12、36×14 五种面包板。逻辑图、毫米孔位图与光学元件 BOM 可以一并导出。
-- **21 个注册任务**包含 15 个 L1–L4 任务（校准 5、逆向设计 5、预算测量 3、综合流程 2）和 6 个 L5 空板盲测任务。此外，`CustomDesignTask` 可按种子生成目标态、POVM、分布、传输矩阵、双光子 HOM 与 OAM 行走六族设计题。
+- **27 个注册任务**包含 15 个 L1–L4 任务（校准 5、逆向设计 5、预算测量 3、综合流程 2）、6 个 L5 空板盲测任务和 6 个多自由度校准任务。此外，`CustomDesignTask` 可按种子生成目标态、POVM、分布、传输矩阵、双光子 HOM 与 OAM 行走六族设计题。
 - **63 项物理验证**包含 21 项跨求解器与物理检查、36 项文献目标检查、3 项公开实测标量对照、1 项官方 Source Data 逐格点对照、1 项文献包络参考和 1 项合成标定留出。实验台提供 24 项论文模板及 8 项多自由度实验模板。后者使用 10 类扩展器件，支持空间行走、OAM、时间箱、频率箱、超纠缠和连续变量实验。文献检查验证选定的可观测量，范围取决于各检查使用的参数、参考曲线和容差。
 - **30 多个 MCP 工具**支持建台、编辑、计数、符合测量、扫描、提交、图编译、导出和高级物理模拟。高级模块覆盖 HOM、玻色采样、OAM 行走与 CGLMP、量子开关电池、因果 Bell、上下文性权衡。
 - **冻结基准**提供 L5 六题 × 三种策略的 18 行对照、四族设计与 L3 层析的五初始化 NumPy PPO 证据，以及六道公开论文盲测和连续腔附题。其结论限于报告给出的种子、动作集、求解预算与训练初始化。盲测验收器保留独立的探针流，冻结 PPO 实验在本次调用内固定探针，便于跨机器复核。蓝图给出仿真布局和装调参考，实际搭建仍需核对元件规格、安装间隙与现场标定。系统辨识结果随输入计数和噪声模型变化。
@@ -19,6 +19,14 @@
 高斯求解使用 ℏ = 2，模式按 (x₁, p₁, x₂, p₂, …) 排列，真空方差为 1 SNU。压缩角指定短轴方向，位移为复振幅 α，每个零拍探测器按本振相位和量子效率采样。电子噪声功率以相对于真空方差的 dB 值输入，同次模拟中的各通道保留联合采样相关性。`multidof["cv"]` 包含协方差矩阵、单标准差 Wigner 椭圆与 EPR 诊断。理想相位匹配 MZI 的解析参考和实际纯态分束器输出的差分相位 QFI 分别保存在 `ideal_mzi_reference` 和 `differential_phase_qfi`。
 
 在 Studio 的「多自由度实验」中选择台面，或运行 `liangguang run-sheet --preset dof_franson_time_bin --out ./franson`。Franson 操作单含全时隙直方图和四组双端中央时隙设置；CGLMP 操作单列出两臂全部 36 个投影。
+
+## 多自由度 Agent 入口
+
+运行 `liangguang tasks --tier MULTIDOF` 可查看六项挑战。`LiangGuangEnv.reset(task_id=...)` 返回可编辑的器件和参数，`PhysicsExpertAgent` 可通过同一动作接口求解。Franson 验收使用双端中央时间窗，并逐端口检查两个边峰。Bell 态分析按四种输入中最低的判别准确率计分，压缩台可通过实际本振象限的 Duan–Simon 判据，或通过分束器输出的差分相位 QFI 与总输入光子数 SQL 之比。
+
+`GET /api/dof/capabilities` 为每个自由度提供可直接提交至 `POST /api/physics/multidof` 的请求。任务目录接受 `include_multidof=true` 和 `include_frontier=true`。独立的高斯与光子数分析分别用 `/api/physics/cv-gaussian`、`/api/physics/photon-number`。MCP 提供相同的目录和物理分析入口。运行 `liangguang dof-demo --preset dof_qfp_freq_hadamard --out ./qfp` 可同时查看门保真度、子空间成功率并生成蓝图和操作单。
+
+`ScientificExplorationEnv("multidof_discovery")` 和 `GymnasiumExplorationEnv(arena_id="multidof_discovery")` 提供六种台面。Agent 可按紧凑观测的 `available_actions` 测量、干预和登记假说，也可通过 `propose_bench` 提交带模板标识的台面。封存后在六次独立重装上检验干预效应。探索目录使用 `include_multidof=true` 列出第四个场景。
 
 ## 从光路到操作单
 
