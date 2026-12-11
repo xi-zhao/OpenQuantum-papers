@@ -27,6 +27,9 @@ except ImportError:  # pragma: no cover - mcp 1.x fallback
     from mcp.server.fastmcp.exceptions import ToolError
     from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[no-redef]
 
+from liangguang.discovery.ledger import FluxReference
+from liangguang.discovery.readiness import audit_discovery_readiness, discovery_tracks
+from liangguang.discovery.tracks import read_discovery_rehearsal
 from liangguang.paths import data_dir
 from liangguang.core.catalog import COMPONENT_CATALOG
 from fastapi.encoders import jsonable_encoder
@@ -70,9 +73,13 @@ _STORE = TrajectoryStore()
 _WORKSPACES = SharedWorkspaceStore()
 
 
+class BlindEpisodeError(ToolError, ValueError):
+    """Expose the blind gate to MCP clients and preserve local ValueError handling."""
+
+
 def _forbid_blind_access():
     if any(env.task.spec.blind_mode and not env.done for env in list(_SESSIONS.values())):
-        raise ValueError("Unavailable during an active blind episode.")
+        raise BlindEpisodeError("Unavailable during an active blind episode.")
 
 
 def _blueprint_directory(output_dir):
@@ -120,6 +127,35 @@ def get_paper_generalization_report() -> str:
     from liangguang.agents.paper_generalization import read_paper_report
     _forbid_blind_access()
     return json.dumps(read_paper_report(), ensure_ascii=False)
+
+
+@mcp.tool()
+def list_discovery_tracks() -> str:
+    """List public offline contracts, known controls, stock assumptions and laboratory gates."""
+    return json.dumps(discovery_tracks(), ensure_ascii=False)
+
+
+@mcp.tool()
+def get_discovery_rehearsal_report() -> str:
+    """Read the latest offline rehearsal summary or the frozen release results."""
+    _forbid_blind_access()
+    report = read_discovery_rehearsal(summary=True)
+    _forbid_blind_access()
+    return json.dumps(report, ensure_ascii=False)
+
+
+@mcp.tool()
+def audit_bench_discovery_readiness(session_id: str, incident_trials: int | None = None,
+                                   flux_reference: FluxReference | None = None) -> str:
+    """Audit inventory, absolute photons, Gaussian coupling and novelty on a free bench."""
+    _forbid_blind_access()
+    env = _get_session(session_id)
+    if not env._is_sandbox():
+        raise ValueError("Discovery audit requires a free bench")
+    result = audit_discovery_readiness(env.bench.model_copy(deep=True), incident_trials=incident_trials,
+                                      flux_reference=flux_reference)
+    _forbid_blind_access()
+    return json.dumps(result, ensure_ascii=False)
 
 
 @mcp.tool()

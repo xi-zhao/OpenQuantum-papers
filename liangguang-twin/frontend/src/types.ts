@@ -1094,3 +1094,23 @@ export interface PaperReport {
   tasks: PaperResult[];
   supplement: PaperResult;
 }
+
+export interface DiscoveryCampaign {
+  task_id: string;
+  seed: number;
+  stop_reason: string;
+  candidate_mse: number | null;
+  baseline_mse: number;
+  eval_count: number;
+  pruned_count: number;
+  intervention_passed: boolean;
+  curve: {rho: number; delta: number; neutral_mse: number; complete_mse: number}[];
+  crossover: string | null;
+}
+
+export interface DiscoverySummary {
+  source: 'latest_run' | 'frozen';
+  evidence_status: string;
+  scope: string;
+  campaigns: DiscoveryCampaign[];
+}

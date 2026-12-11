@@ -1,4 +1,4 @@
-# 量光孪生 · LiangGuang Twin v1.1
+# 量光孪生 · LiangGuang Twin v2.0.0
 
 量光孪生提供一个自由空间量子光学实验台。研究者在 Web Studio 拖放器件，Agent 通过 Python、Gymnasium、REST 或 MCP 在同一物理模型中搭建、测量并提交光路。环境记录轨迹，由数值验证器计算奖励。
 
@@ -40,7 +40,7 @@ OAM 场以 810 nm 传播。相邻器件的孔位距离决定传播长度，节�
 
 ## 多初始化 PPO 与留出目标
 
-v1.1 回归集包含 256 项测试。Gymnasium 官方检查覆盖两种 JSON 模式、MultiDiscrete 和 Box 数值模式。L5 六题各取三个冻结种子，双层图搜索在 18/18 次达到双蓝图验收。原始网格与图布局对照可在同一报告中查阅。
+v2.0 回归集包含 302 项测试。Gymnasium 官方检查覆盖两种 JSON 模式、MultiDiscrete 和 Box 数值模式。L5 六题各取三个冻结种子，双层图搜索在 18/18 次达到双蓝图验收。原始网格与图布局对照可在同一报告中查阅。
 
 目标态与层析的 PPO 每次训练 28 轮，每轮 24 条轨迹。表中为 5 个独立初始化在相同 32 个冻结目标上的通过率（%，均值 ± 样本标准差）。单波片使用 HWP，双波片先放固定 22° QWP 再放 HWP，表头角度均指后者的目标角度。128 个目标均经光路构造和终端验证。
 
@@ -80,12 +80,34 @@ L3 主动层析每次最多采三组计数，所有臂共用最小二乘读出�
 
 命令行评测可通过 `liangguang eval --agents llm --llm-model MODEL --llm-base-url URL --llm-timeout-s 10 --llm-max-parse-retries 1` 接入兼容服务。解析重试耗尽或 HTTP 超时会提交当前实验台，诊断随轨迹与评测报告返回。GRPO 组用 `has_group_variance` 标记奖励是否有变化，DPO 的跨种子后备配对默认每任务最多 64 对。
 
+## v2.0 自主发现内核与双赛道离线盲演练
+
+内核在假设实物库存上用原子操作生成光路，按拓扑、理想测量算符和漂移响应裁剪等价候选。候选和强基线分别完成调参，再用独立批次检验留出 MSE 与预先封存的带符号机理预言。绝对光子账本保留未探测事件，三维传播跟踪各端口的耦合与损耗。
+
+种子 42、101 各运行一次四端口抗漂移偏振重建（Track 1）和相关漂移相位估计（Track 2A），每次预算 32。四次均以 `no_resolvable_advantage` 停止。Track 2A 两个种子的带符号预言均通过，五个相关系数上均未检测到优势交叉。结论限于假设库存、合成漂移与这些预算。实体台适配、实际优势和新物理均待合作台实测。[冻结报告](data/benchmarks/v2_discovery_rehearsal.md)
+
+```sh
+liangguang discover --track all --seeds 42,101 --max-evals 32
+liangguang discover --track track2a_correlated_drift_phase_sensing --seeds 42 --max-evals 4 --out /tmp/phase-rehearsal
+```
+
+默认输出位于 `$LIANGGUANG_DATA_DIR/benchmarks/runs/`，未设置环境变量时使用 `data/benchmarks/runs/`。每次写入 JSON、Markdown，并打印停止原因与文件 SHA-256。Studio「评测中心 → 自主发现」展示最近一次运行，空卷自动使用发行版冻结报告。
+
+| 任务 | REST | MCP |
+|---|---|---|
+| 查阅赛道契约、强基线与实台门禁 | `GET /api/discovery/tracks` | `list_discovery_tracks` |
+| 查阅演练 | `GET /api/discovery/rehearsal`，可加 `?summary=true` | `get_discovery_rehearsal_report` |
+| 运行演练 | `POST /api/discovery/rehearsal/run`，每进程一个任务，每次最多 4 个种子，每个赛道和种子最多 32 次评估 | 使用 CLI 或 REST |
+| 审计台面 | `POST /api/discovery/audit-inventory`，提交 `bench` 或自由台 `session_id` | `audit_bench_discovery_readiness` |
+
+审计返回库存违规项、逐端口光子账本、3D 耦合和新颖性分类。绝对计数可提供 `incident_trials` 或 `flux_reference`，缺省时账本标记为名义光源预测。活跃盲测会话期间仅开放公开发现契约。[合作台标定与批次约定](docs/LAB_COLLABORATION_GUIDE.md)
+
 ## 安装与启动
 
 安装发行 wheel 需要 Python 3.11 或更高版本。GUI 与冻结基准已随 wheel 分发。
 
 ```sh
-python -m pip install ./liangguang_twin-1.1.0-py3-none-any.whl
+python -m pip install ./liangguang_twin-2.0.0-py3-none-any.whl
 liangguang serve
 ```
 
@@ -99,7 +121,7 @@ uv pip install -e '.[dev]'
 uv build
 ```
 
-v1.1 在空工作目录从解包 wheel 启动验收。实体光学台搭建与 Docker 容器运行尚待独立实测。Docker Compose 默认将端口映射到本机回环。首次构建后，挂载空的 `./data` 也能查看前端和冻结报告。Compose 中的 OpenAI 兼容凭据可按需配置，本地物理模拟无需凭据。
+v2.0.0 通过 Uvicorn 回环 HTTP 在空工作目录和独立数据卷中验收解包 wheel。实体光学台搭建与 Docker 容器运行尚待独立实测。Docker Compose 默认将端口映射到本机回环。首次构建后，挂载空的 `./data` 也能查看前端和冻结报告。Compose 中的 OpenAI 兼容凭据可按需配置，本地物理模拟无需凭据。
 
 ```sh
 docker compose up --build

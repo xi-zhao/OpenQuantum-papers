@@ -5,8 +5,6 @@ from dataclasses import asdict, dataclass
 from itertools import product
 import json
 import math
-import os
-from pathlib import Path
 from time import perf_counter
 
 import numpy as np
@@ -14,7 +12,7 @@ import numpy as np
 from liangguang.agents.baselines import OpenAICompatibleLLMAgent
 from liangguang.agents.frontier_benchmark import BudgetSpent, Meter, _tree, _walk_search
 from liangguang.env.environment import LiangGuangEnv
-from liangguang.paths import data_dir
+from liangguang.paths import check_output, data_dir, frozen_dirs
 from liangguang.physics.bench_examples import pair_interferometer, qplate_chain
 from liangguang.core.types import BenchState, ComponentSpec
 from liangguang.physics.continuous_ray import (
@@ -448,33 +446,12 @@ def run_paper_generalization_benchmark(
     )
 
 
-def frozen_dirs():
-    root = Path(__file__).resolve().parents[1]
-    bundled = root / "_bundled/benchmarks"
-    return (
-        Path(os.environ.get("LIANGGUANG_BUNDLED_BENCHMARKS_DIR", bundled)),
-        bundled,
-        root.parent / "data/benchmarks",
-    )
-
-
 def read_paper_report(directory=None):
     for root in (directory or data_dir() / "benchmarks/runs", *frozen_dirs()):
         path = root / BASENAMES[0]
         if path.is_file():
             return json.loads(path.read_text(encoding="utf-8"))
     raise FileNotFoundError(BASENAMES[0])
-
-
-def check_output(directory, *, freeze=False):
-    directory = Path(directory).resolve()
-    if not freeze and directory in {
-        d.resolve() for d in (*frozen_dirs(), data_dir() / "benchmarks")
-    }:
-        raise ValueError(
-            "Choose a run directory outside the frozen benchmark directory"
-        )
-    return directory
 
 
 def save_report(report, directory, *, freeze=False):

@@ -1,3 +1,4 @@
+import { DiscoveryPanel } from './DiscoveryPanel';
 import { FrontierScorecard, PaperGeneralizationCard, RLLearningProofCard } from './FrontierPanels';
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
@@ -95,6 +96,7 @@ export function BenchmarksView({ tasks, onLoad }: { tasks: TaskSpec[]; onLoad: (
         <FrontierScorecard onLoad={onLoad} />
         <RLLearningProofCard />
         <PaperGeneralizationCard />
+        <DiscoveryPanel />
 
         {/* Benchmark Runner Bar */}
         <div className="panel-surface" style={{ marginBottom: 16 }}>

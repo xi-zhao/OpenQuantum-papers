@@ -10,6 +10,8 @@ import numpy as np
 from scipy.optimize import brentq
 from scipy.stats import t as student_t
 
+from liangguang.paths import check_output, data_dir, frozen_dirs
+from liangguang.trajectories.store import atomic_write, _history_lock
 from liangguang.core.types import BenchState, ComponentType as T
 from liangguang.discovery.baselines import polar_baselines, phase_baselines, neutral_readout
 from liangguang.discovery.inventory import default_assumed_lab_inventory, audit_bench_against_inventory
@@ -508,13 +510,67 @@ def track2a_correlated_drift_phase_sensing():
     )
 
 
-def run_v2_offline_rehearsal(seeds=(42, 101), *, max_evals=32, output_dir=None):
+TRACKS = {
+    factory.__name__: factory
+    for factory in (track1_drift_4port_polarimetry, track2a_correlated_drift_phase_sensing)
+}
+REPORT_NAME = "v2_discovery_rehearsal"
+
+
+def _rehearsal_summary(report, source):
+    campaigns = []
+    for run in report["campaigns"]:
+        prediction = run["falsification_report"]["checks"]["signed_intervention"]
+        best = run["best_candidate"]
+        campaigns.append(
+            dict(
+                task_id=run["task_id"],
+                seed=run["seed"][0],
+                stop_reason=run["stop_reason"],
+                candidate_mse=best["holdout"]["mse"] if best else None,
+                baseline_mse=min(b["holdout"]["mse"] for b in run["strong_baselines"].values()),
+                eval_count=run["eval_count"],
+                pruned_count=sum(r["status"] == "pruned" for r in run["candidates_evaluated"]),
+                intervention_passed=prediction["passed"],
+                curve=[
+                    {key: row[key] for key in ("rho", "delta", "neutral_mse", "complete_mse")}
+                    for row in prediction.get("curve", [])
+                ],
+                crossover=prediction.get("crossover"),
+            )
+        )
+    return dict(
+        source=source, evidence_status=report["evidence_status"], scope=report["scope"], campaigns=campaigns
+    )
+
+
+def read_discovery_rehearsal(directory=None, *, summary=False):
+    runs = Path(directory) if directory is not None else data_dir() / "benchmarks/runs"
+    for root in (runs, *frozen_dirs()):
+        path = root / f"{REPORT_NAME}.json"
+        if path.is_file():
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if summary:
+                return _rehearsal_summary(report, "latest_run" if root == runs else "frozen")
+            return report
+    raise FileNotFoundError(REPORT_NAME)
+
+
+def run_v2_offline_rehearsal(seeds=(42, 101), *, max_evals=32, output_dir=None, track="all"):
+    if track != "all" and track not in TRACKS:
+        raise ValueError(f"Unknown track {track}. Choose all or one of {', '.join(TRACKS)}")
+    factories = TRACKS.values() if track == "all" else [TRACKS[track]]
+    seeds = tuple(seeds)
+    if not seeds or any(seed < 0 for seed in seeds) or len(set(seeds)) != len(seeds):
+        raise ValueError("Supply distinct, nonnegative seeds")
+    if output_dir is not None:
+        out = check_output(output_dir)
     runs = [
         run_discovery_campaign(
             c(), default_assumed_lab_inventory(), seeds=(seed,), max_evals=max_evals
         ).model_dump()
         for seed in seeds
-        for c in (track1_drift_4port_polarimetry, track2a_correlated_drift_phase_sensing)
+        for c in factories
     ]
     # Published equatorial mixture, using the Hermitian quadrature measurement at theta=0.
     # The S1 all-event referee must recover (2p-1)^2 for the two Fig. 2 mixtures.
@@ -563,12 +619,9 @@ def run_v2_offline_rehearsal(seeds=(42, 101), *, max_evals=32, output_dir=None):
         ),
     )
     if output_dir is not None:
-        out = Path(output_dir)
-        out.mkdir(parents=True, exist_ok=True)
         payload = serialize(report)
-        (out / "v2_discovery_rehearsal.json").write_bytes(payload)
         lines = [
-            "# 双赛道离线盲演练",
+            "# 双赛道离线盲演练" if track == "all" else f"# 离线盲演练 · {track}",
             "",
             EVIDENCE,
             "",
@@ -616,7 +669,9 @@ def run_v2_offline_rehearsal(seeds=(42, 101), *, max_evals=32, output_dir=None):
                     )
                 lines.extend(["", str(test["crossover"])])
             lines.extend(["", f"复跑命令 `{run['replay_command']}`。"])
-        (out / "v2_discovery_rehearsal.md").write_text("\n".join(lines) + "\n")
+        with _history_lock(out / REPORT_NAME):
+            atomic_write(out / f"{REPORT_NAME}.md", "\n".join(lines) + "\n")
+            atomic_write(out / f"{REPORT_NAME}.json", payload.decode())
     return report
 
 
@@ -626,18 +681,15 @@ def serialize(report):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    contracts = {
-        f().task_id: f for f in (track1_drift_4port_polarimetry, track2a_correlated_drift_phase_sensing)
-    }
-    parser.add_argument("--track", choices=contracts)
+    parser.add_argument("--track", choices=TRACKS)
     parser.add_argument("--seeds", default="42,101")
     parser.add_argument("--max-evals", type=int, default=32)
-    parser.add_argument("--output-dir", type=Path, default=OUT)
+    parser.add_argument("--output-dir", type=Path, default=data_dir() / "benchmarks/runs")
     args = parser.parse_args()
     seeds = tuple(map(int, args.seeds.split(",")))
     if args.track:
         campaign = run_discovery_campaign(
-            contracts[args.track](), default_assumed_lab_inventory(), seeds=seeds, max_evals=args.max_evals
+            TRACKS[args.track](), default_assumed_lab_inventory(), seeds=seeds, max_evals=args.max_evals
         )
         print(serialize(campaign.model_dump()).decode(), end="")
     else:

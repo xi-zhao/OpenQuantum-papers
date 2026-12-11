@@ -1087,3 +1087,11 @@ body,
     grid-template-columns: repeat(2, 1fr);
   }
 }
+
+.discovery-panel { min-width: 0; margin-bottom: 16px; }
+.discovery-panel h2 { font-size: 1.1rem; }
+.discovery-panel h3 { font-size: 0.95rem; }
+.discovery-panel p, .discovery-panel li { line-height: 1.6; }
+.discovery-panel ol { padding-inline-start: 1.5rem; }
+.discovery-scan { display: flex; align-items: baseline; flex-wrap: wrap; gap: 1rem; margin-top: 1rem; }
+.discovery-scroll { max-width: 100%; overflow-x: auto; }

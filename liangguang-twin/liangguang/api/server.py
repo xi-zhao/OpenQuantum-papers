@@ -16,6 +16,10 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, computed_field
 
+from liangguang import __version__
+from liangguang.discovery import tracks as discovery
+from liangguang.discovery.ledger import FluxReference
+from liangguang.discovery.readiness import audit_discovery_readiness, discovery_tracks
 from liangguang.paths import data_dir
 from liangguang.agents.baselines import create_agent
 from liangguang.agents.benchmark import run_benchmark
@@ -126,6 +130,22 @@ class LindbladRequest(BaseModel):
 
 class ImportBenchRequest(BaseModel):
     bench: BenchState
+
+
+class DiscoveryRunRequest(BaseModel, extra="forbid"):
+    track: Literal["all", "track1_drift_4port_polarimetry", "track2a_correlated_drift_phase_sensing"] = "all"
+    seeds: list[int] = Field(default=[42, 101], min_length=1, max_length=4)
+    max_evals: int = Field(default=32, ge=1, le=32)
+
+
+class DiscoveryAuditRequest(BaseModel, extra="forbid"):
+    bench: BenchState | None = None
+    session_id: str | None = None
+    incident_trials: int | None = Field(default=None, ge=0, strict=True)
+    flux_reference: FluxReference | None = None
+
+
+_discovery_run_lock = BoundedSemaphore(1)
 
 
 class PaperBenchmarkRequest(BaseModel):
@@ -286,7 +306,7 @@ class SystemIdCalibrationRequest(BaseModel):
 def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Path | None = None) -> FastAPI:
     app = FastAPI(
         title="量光孪生 · LiangGuang Twin RLVR API",
-        version="1.1.0",
+        version=__version__,
         description="Free-space Quantum Optics Digital Twin, Deterministic RLVR Verifier, and Trajectory Pipeline",
     )
 
@@ -353,7 +373,7 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     def health() -> dict[str, Any]:
         return {
             "status": "ok",
-            "version": "1.1.0",
+            "version": __version__,
             "active_sessions": len(sessions),
             "equipment_count": len(COMPONENT_CATALOG),
             "tasks_count": len(TASK_REGISTRY),
@@ -472,6 +492,57 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
 
     paper_lock = BoundedSemaphore(1)
     paper_runs = bench_history_file.parent / "runs"
+
+    @app.get("/api/discovery/tracks")
+    def get_discovery_tracks():
+        return discovery_tracks()
+
+    @app.get("/api/discovery/rehearsal")
+    def get_discovery_rehearsal(summary: bool = False):
+        forbid_blind_access()
+        try:
+            report = discovery.read_discovery_rehearsal(paper_runs, summary=summary)
+        except FileNotFoundError as exc:
+            raise HTTPException(404, "Discovery rehearsal unavailable") from exc
+        forbid_blind_access()
+        return report
+
+    @app.post("/api/discovery/rehearsal/run")
+    def run_discovery(req: DiscoveryRunRequest = DiscoveryRunRequest()):
+        forbid_blind_access()
+        if not _discovery_run_lock.acquire(blocking=False):
+            raise HTTPException(429, "A discovery rehearsal is already running")
+        try:
+            if paper_runs.resolve() != paper_runs.parent.resolve() / "runs":
+                raise ValueError("Discovery output must stay in the configured runs directory")
+            report = discovery.run_v2_offline_rehearsal(
+                req.seeds, max_evals=req.max_evals, track=req.track, output_dir=paper_runs
+            )
+            forbid_blind_access()
+            return report
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        finally:
+            _discovery_run_lock.release()
+
+    @app.post("/api/discovery/audit-inventory")
+    def audit_discovery(req: DiscoveryAuditRequest):
+        forbid_blind_access()
+        if (req.bench is None) == (req.session_id is None):
+            raise HTTPException(422, "Supply exactly one bench or session_id")
+        bench = req.bench
+        if req.session_id is not None:
+            env = get_env(req.session_id)
+            if not env._is_sandbox():
+                raise HTTPException(403, "Discovery audit requires a free bench")
+            bench = env.bench.model_copy(deep=True)
+        try:
+            result = audit_discovery_readiness(bench, incident_trials=req.incident_trials,
+                                              flux_reference=req.flux_reference)
+            forbid_blind_access()
+            return result
+        except (ValueError, KeyError, TypeError, StopIteration) as exc:
+            raise HTTPException(422, f"Invalid discovery bench or reference: {exc}") from exc
 
     @app.get("/api/benchmarks/paper-generalization")
     def paper_generalization():

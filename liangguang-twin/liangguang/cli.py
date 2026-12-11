@@ -11,7 +11,7 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
-from liangguang.paths import data_dir
+from liangguang.paths import check_output, data_dir
 from liangguang.agents.benchmark import run_benchmark
 from liangguang.tasks.curriculum import list_task_specs
 from liangguang.tasks.custom import Family, sample_procedural_design_task
@@ -127,6 +127,32 @@ def frontier_eval(tasks: str = "l5_bian_sic_povm,l5_gao_yang_lee_mzi", seeds: st
     console.print((out / "l5_ablation_report.md").read_text())
 
 
+@app.command()
+def discover(
+    track: str = typer.Option("all", help="all, track1_drift_4port_polarimetry or track2a_correlated_drift_phase_sensing"),
+    seeds: str = typer.Option("42,101", help="Comma-separated seeds, each run independently"),
+    max_evals: int = typer.Option(32, min=1, help="Candidate budget per track and seed"),
+    out: Optional[Path] = typer.Option(None, help="Run directory (default: data volume / benchmarks/runs)"),
+):
+    """Run an offline discovery rehearsal on the selected track(s)."""
+    import hashlib
+    from liangguang.discovery.tracks import REPORT_NAME, run_v2_offline_rehearsal
+
+    directory = out or data_dir() / "benchmarks/runs"
+    try:
+        report = run_v2_offline_rehearsal(
+            tuple(map(int, seeds.split(","))), track=track, max_evals=max_evals, output_dir=directory
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    typer.echo(f"evidence_status={report['evidence_status']}")
+    for run in report["campaigns"]:
+        typer.echo(f"{run['task_id']} seed={run['seed'][0]} stop_reason={run['stop_reason']}")
+    for ext in ("json", "md"):
+        path = directory / f"{REPORT_NAME}.{ext}"
+        typer.echo(f"{path}  SHA-256 {hashlib.sha256(path.read_bytes()).hexdigest()}")
+
+
 @app.command(name="paper-bench")
 def paper_bench(
     solvers: str = typer.Option("random_blind,structured_blind", "--solvers", "--agents"),
@@ -137,7 +163,7 @@ def paper_bench(
     out: Optional[Path] = None,
 ):
     """Evaluate six public paper targets and the continuous-cavity supplement."""
-    from liangguang.agents.paper_generalization import check_output, run_paper_generalization_benchmark, save_report
+    from liangguang.agents.paper_generalization import run_paper_generalization_benchmark, save_report
     try:
         directory = check_output(out or data_dir() / "benchmarks/runs")
         report = run_paper_generalization_benchmark(

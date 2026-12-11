@@ -58,3 +58,13 @@ batch_B_01,holdout,12,25419,73491,19011,33228,5
 - 例如将第二行的 `apd_1` 改为 `-1`、`NaN`，或将 `integration_time_s` 改为 `0`，服务会指出数据行和列名。删除 `apd_3` 或写错器件 ID 会收到表头第 1 行错误。
 - 以 `converged` 核对优化器状态。TVD 是各归一化通道概率绝对差之和的一半。训练自由度为独立观测数减自由拟合参数数目，留出组态使用已拟合参数。自由度不足时约化 χ² 为空。固定参数和无法从观测辨识的参数均无拟合标准误，有值时为本拟合及其正则化条件下的局部标准误。
 - 交付合作方数据时请一并提供预设或台面布局、器件和通道 ID、波片快轴参考、采集批次、计数与曝光时间。保留原始文件，以独立留出 TVD 记录本次台面的标定效果。
+
+## v2.0 自主发现真台盲测上台门禁清单
+
+冻结演练使用假设库存与合成漂移。合作台进入确认批次前，请按同一套器件、端口和批次 ID 交付以下五项输入。
+
+1. **实物清点。** 每个库存批号填写 `item_id`、`component_type`、`quantity`、`fixed_params`、`tunable_bounds`、`shared_element_allowed`。用 `physical_id` 标注多光路共用的同一实物。以 `provenance` 区分实测 `measured`、厂家规格 `spec` 与情景假设 `assumed`，在 `source_note` 中注明原始记录、规格书版本或假设依据。序列号、有效孔径等未核实字段列入 `unknown_fields`。
+2. **逐端口绝对标定。** 建议每条记录包含 `batch_id, timestamp, component_id, input_port, output_port, wavelength_nm, transmission, coupling_efficiency, detector_qe`。透过率、耦合与 QE 均为相对各自输入参考面的无量纲比例，附参考面定义、原始计数与估计不确定度。记录所有端口、未收集通道和光阱。
+3. **通量与曝光。** 每次曝光保留各 APD 原始计数、积分时间和输入态标签。将曝光秒数写入台面的 `integration_time_s`。已知入射试次可传 `{"incident_trials":1200}`。参考探测器测量可传 `{"flux_reference":{"reference_counts":960,"reference_efficiency":0.8,"exposure_s":0.024}}`，对应输入参考面 50000 Hz。已标定输入通量可直接传 `{"flux_reference":{"incident_flux_hz":50000}}`。三者任选其一，并保留零点击试次。
+4. **探测器背景与死时间。** 按 APD ID 记录遮光曝光、暗计数率 `dark_count_hz`、死时间 `dead_time_ns`、工作点与标定时间，另测开泵漏光。保留空窗与饱和记录，使计数率校正可以独立复算。
+5. **先导与确认重装批次。** 先导批次估算漂移、相关系数、批间方差和所需统计功效。开启确认数据前冻结候选、强基线、通量预算、干预方向、MSE 定义、停止准则和分析版本。随后独立重装，以全新批次交错采集候选与对照，记录绝对时间戳、重装 ID、曝光顺序及入射试次。先导批次只用于设计与定标，确认批次独立判分，两批数据绝不复用。
