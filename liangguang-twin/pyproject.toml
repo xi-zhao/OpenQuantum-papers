@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "liangguang-twin"
-version = "2.1.0"
+version = "2.2.0"
 description = "量光孪生 (LiangGuang Twin) — Free-space Quantum Optics Digital Twin & RLVR Environment Platform"
 readme = "README.md"
 requires-python = ">=3.11"

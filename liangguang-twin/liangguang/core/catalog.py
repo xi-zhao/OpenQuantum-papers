@@ -92,6 +92,11 @@ COMPONENT_CATALOG: dict[ComponentType, ComponentMeta] = {
                 options=["H", "V", "D", "A", "R", "L"],
             ),
             ParamSchema(
+                name="nonmax_angle_deg", label="施密特混合角", label_en="Schmidt mixing angle",
+                kind="float", default=45.0, min_val=0, max_val=90, step=0.01, unit="°",
+                description="非最大纠缠纯态的振幅 cos(θ)、sin(θ)。",
+            ),
+            ParamSchema(
                 name="entangled_state",
                 label="双光子目标态",
                 label_en="Two-Photon State",

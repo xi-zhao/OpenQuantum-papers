@@ -511,7 +511,7 @@ class QuantumOpticsEngine:
             inferred = {}
             for edge in bench_to_optical_graph(bench).edges:
                 inferred.setdefault(edge.dst_node, set()).add(edge.arm)
-            declared = bench.graph_metadata.get("detector_arms", {})
+            declared = {**bench.graph_metadata.get("detector_arms", {}), **bench.graph_metadata.get("protocol", {}).get("readouts", {}).get("detector_arms", {})}
             for key, acc in detectors.items():
                 if acc.arm == "auto":
                     arms = inferred.get(key, set())
@@ -594,10 +594,10 @@ class QuantumOpticsEngine:
                     exact_prob=prob if full_precision else round(prob, 8),
                     h_prob=round(h_prob, 8),
                     v_prob=round(v_prob, 8),
-                    signal_rate_hz=round(sig_rate, 3),
+                    signal_rate_hz=sig_rate if full_precision else round(sig_rate, 3),
                     pump_leakage_hz=pump_rate if full_precision else round(pump_rate, 3),
-                    dark_count_hz=round(dark_hz, 3),
-                    total_rate_hz=round(obs_total, 3),
+                    dark_count_hz=dark_hz if full_precision else round(dark_hz, 3),
+                    total_rate_hz=obs_total if full_precision else round(obs_total, 3),
                     counts=sampled_counts,
                     integration_time_s=int_time,
                     visibility_local=round(vis_local, 6),
@@ -795,10 +795,24 @@ class QuantumOpticsEngine:
         crystal_vis: float,
         crystal_phase_rad: float,
     ) -> np.ndarray:
-        if "nonmax_angle_deg" in src.hidden_params:
-            # Non-maximally entangled SPDC state cos(a)|HV> - sin(a)|VH> (controlled by 405nm pump HWP)
-            a_rad = math.radians(float(src.hidden_params["nonmax_angle_deg"]))
-            ket = np.array([0.0, math.cos(a_rad), -math.sin(a_rad), 0.0], dtype=np.complex128)
+        if "nonmax_angle_deg" in src.hidden_params or "nonmax_angle_deg" in src.params:
+            # A pump rotation sets the Schmidt amplitudes in the selected Bell basis.
+            angle = float(src.hidden_params.get("nonmax_angle_deg", src.params.get("nonmax_angle_deg", 45)))
+            if not math.isfinite(angle):
+                raise ValueError("Schmidt mixing angle must be finite.")
+            a_rad = math.radians(angle)
+            state_name = str(
+                src.hidden_params.get(
+                    "hidden_entangled_state", _get_param(src, "entangled_state", "psi_minus")
+                )
+            )
+            ket = bell_state_vector(state_name).copy()
+            if "nonmax_angle_deg" in src.hidden_params:
+                # Historical calibrated pumps use the signed HV/VH convention.
+                ket = np.array([0, math.cos(a_rad), -math.sin(a_rad), 0], dtype=np.complex128)
+            elif state_name.startswith(("psi_", "phi_")):
+                ket[:2] *= math.sqrt(2) * math.cos(a_rad)
+                ket[2:] *= math.sqrt(2)*math.sin(a_rad)
         else:
             state_name = str(src.hidden_params.get("hidden_entangled_state", _get_param(src, "entangled_state", "psi_minus")))
             ket = bell_state_vector(state_name)

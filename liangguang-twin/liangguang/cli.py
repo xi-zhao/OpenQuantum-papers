@@ -241,6 +241,26 @@ def dual_blueprint(preset: str = typer.Option("quantum_walk_3step", "--preset", 
     typer.echo(json.dumps(files, ensure_ascii=False))
 
 
+@app.command()
+def run_sheet(
+    preset: str = typer.Option("he2026_hardy_kcbs", "--preset"),
+    out: Path = typer.Option(..., "--out"),
+    board_width_mm: Optional[float] = None,
+    board_height_mm: Optional[float] = None,
+):
+    """Publish one version of the alignment drawings, BOM and all settings."""
+    from liangguang.physics.presets import build_preset
+    from liangguang.physics.run_sheet import export_experiment_run_sheet
+
+    if (board_width_mm is None) != (board_height_mm is None):
+        raise typer.BadParameter("Specify width and height together.")
+    board = None if board_width_mm is None else [board_width_mm, board_height_mm]
+    result = export_experiment_run_sheet(build_preset(preset), out, board_size_mm=board)
+    typer.echo(json.dumps(result, ensure_ascii=False))
+    if result.get("export_ok") is False:
+        raise typer.Exit(1)
+
+
 @app.command(name="eval")
 def evaluate(
     agents: str = typer.Option("random,heuristic,expert", help="Comma-separated agent names"),

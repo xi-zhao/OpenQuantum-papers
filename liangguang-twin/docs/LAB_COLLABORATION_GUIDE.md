@@ -24,6 +24,23 @@
 
 Jones 向量按 (H,V) 排列。非零光强 S₀ 下，归一化的 (s₁,s₂,s₃) 对应 (Z,X,Y)，即 H−V、D−A、R−L 的归一化强度差。软件定义 D=(H+V)/√2、R=(H+iV)/√2。用已知输入态核对仪器的圆偏振符号和旋钮方向，再登记快轴读数。
 
+## 多组态交付与打印
+
+24 项论文模板中，`he2026_hardy_kcbs` 提供 Fig. 3 的 11 块 BD、8 台 APD 与十组采集计划。在 Studio 中选「一屏全览」，点击模块标题聚焦，滚轮缩放，中键或 Alt 拖动平移。元件检视列出编译所得 M6 孔位、实际束轴和支架净宽。活跃组态的绝对快轴角与符合读数同步显示。
+
+```sh
+liangguang run-sheet --preset he2026_hardy_kcbs --out ./hardy-kcbs
+```
+
+1. 用 `schematic.svg` 核对上下两条恢复支路、固定与可调波片、探测器接线。按 `bom.json` 准备实物，共享 BD 对应一行。
+2. 台幅默认为 1500 × 900 mm。可用 `--board-width-mm` 和 `--board-height-mm` 传入现场尺寸。以 A4 横向、100% 实际大小打印 `tiled_pages`。先用尺核对页脚 100 mm 线段，再按页码对齐相邻页重复的十字标记。整幅毫米图另附侧视高度和料表。
+3. `run_sheet.html` 可直接打印。逐段核对束高、走离、端口、相干性与符合计数，在实测栏填写积分窗内的原始数。第一个 Δ 从基准算起，此后相对上一组。每组角度均为绝对设置值。DB6 的理想投影为零，浮点计算保留干涉相消余量，偶然符合按两端总单计数率和符合窗计算。
+4. 核对版本哈希。可通过会话的 `GET run-sheet?format=json|md|html` 下载操作单，`POST select-setting` 传入 `{"setting_id":"A2-C3"}` 切换。分页 ZIP 由 `GET dual-blueprint?tiled=zip` 下载。这三个路径均以 `/api/sessions/{session_id}/` 开头。
+
+### 自定义协议
+
+在 `BenchState.graph_metadata.protocol` 或 `OpticalGraph.protocol` 写入 `schema_version: 1`。模块通过 `members` 关联节点；`hardware_roles` 以稳定物号关联 `fixed` 或 `adjustable`。`node_annotations` 中的 `tunable_params: ["angle_deg"]` 声明可调参数，`settings[].overrides` 逐组给出 0–180° 绝对角。`readouts` 可声明臂、符合对、结果分组和观测目标；线性观测量的每一项给出组态、符合对集合和权重，分母为该组全部真符合率之和。`checkpoints` 逐段记录注入态、操作、观测、目标、容差及依据。缺少组态时输出基准快照。完整声明见内置模板和协议模型。[协议模型](../liangguang/core/protocol.py) · [模板](../liangguang/physics/he2026.py)
+
 ## 打印与装调
 
 在已安装项目的源码目录运行以下命令。激活项目虚拟环境后也可直接使用 `liangguang`。

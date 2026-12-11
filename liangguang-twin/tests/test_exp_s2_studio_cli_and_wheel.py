@@ -81,7 +81,7 @@ def test_release_wheel_over_loopback(tmp_path):
     package = tmp_path / "wheel"
     cwd = tmp_path / "empty"
     cwd.mkdir()
-    with ZipFile(build / "liangguang_twin-2.1.0-py3-none-any.whl") as archive:
+    with ZipFile(build / "liangguang_twin-2.2.0-py3-none-any.whl") as archive:
         archive.extractall(package)
         for ext in ("json", "md"):
             name = f"{STEM}.{ext}"
@@ -120,6 +120,14 @@ with socket.socket() as sock:
                         pass
                 sleep(0.05)
             assert root.status_code == 200
+            session = client.post(url + "/api/sessions", json={"preset_id":"he2026_hardy_kcbs"})
+            assert session.status_code == 200
+            session_url = url + "/api/sessions/" + session.json()["session_id"]
+            for fmt in ("json","md","html"):
+                response = client.get(session_url + "/run-sheet",params={"format":fmt})
+                assert response.status_code == 200
+            assert client.post(session_url + "/select-setting",json={"setting_id":"A2-C3"}).status_code == 200
+            assert client.get(session_url + "/dual-blueprint?tiled=zip").status_code == 200
             js = re.search(r'src="(/assets/[^"]+\.js)"', root.text)[1]
             for path in (
                 js,
@@ -144,7 +152,7 @@ with socket.socket() as sock:
                     assert all(t["done"] and t["history"][-1]["verdict_card"] for t in traces)
                     assert response.json() == json.loads((FROZEN / TRACE_NAME).read_bytes())
                 if path == "/api/health":
-                    assert response.json()["version"] == "2.1.0"
+                    assert response.json()["version"] == "2.2.0"
                 if path == "/api/discovery/rehearsal":
                     assert response.json() == json.loads((FROZEN / f"{STEM}.json").read_bytes())
     finally:

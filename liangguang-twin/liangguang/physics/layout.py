@@ -17,6 +17,7 @@ from xml.etree import ElementTree as ET
 
 from pydantic import Field
 
+from liangguang.core.protocol import validate_protocol
 from liangguang.core.optical_graph import (
     STOCK,
     LayoutConflict,
@@ -54,6 +55,8 @@ class PlacedPhysicalOptic(StrictModel):
     mount_footprint_mm: tuple[float, float]
     clear_aperture_mm: float
     transverse_axis: int = 1
+    walkoff_offset_mm: float | None = None
+    hardware_role: str = "fixed"
     aperture_center_mm: tuple[float, float] = (0.0, 0.0)
     aperture_center_y_mm: float = 0.0
     transverse_clearance_mm: float | None = None
@@ -377,6 +380,7 @@ def _place(graph, bench, result, beam_radius, anchors=None):
     for c in bench.components:
         groups[c.params.get("physical_id", c.id)].append(c)
     ref = result.opl_summary.get("reference_id")
+    _, _, roles, _ = validate_protocol(graph)
     axes, sizes = {}, {}
     for pid, cs in groups.items():
         rays = {d for c in cs for d in incidences[c.id]}
@@ -448,6 +452,8 @@ def _place(graph, bench, result, beam_radius, anchors=None):
                 hole_mm=tuple(25 * v for v in hole),
                 beam_axes_mm=[(*beams[q.id], 100.0) for q in cs],
                 transverse_axis=t,
+                walkoff_offset_mm=4 * c.params.get("displacement_dir", 1) if c.type == T.BD else None,
+                hardware_role=roles.get(pid,"fixed"),
                 mount_footprint_mm=sizes[pid],
                 clear_aperture_mm=aperture,
                 aperture_center_mm=tuple(
@@ -804,7 +810,221 @@ def _svg(width, height, title, mm=False, dark=False):
     return svg
 
 
+def _schematic_edges(graph, owners, roles):
+    """Keep drawable channels through aligned fixed plates and polarizing exits.
+
+    Mechanical checks still trace every entrance. A fixed zero-degree plate
+    cannot populate a V walkoff channel from a purely H input, for example.
+    Adjustable plates retain both output polarizations across the schedule.
+    """
+    if graph.family == "reciprocal_loop":
+        return graph.edges
+    order = TopologicalSorter()
+    outgoing, incoming = defaultdict(list), defaultdict(set)
+    for edge in graph.edges:
+        outgoing[edge.src_node].append(edge)
+        order.add(edge.dst_node, edge.src_node)
+    nodes = {n.node_id: n for n in graph.nodes}
+    entrances = set(open_inputs(graph))
+    visible = []
+    for key in order.static_order():
+        n = nodes[key]
+        pol = incoming[key]
+        if n.type == T.PPKTP or key in entrances:
+            pol = {"H", "V"}
+        if not pol:
+            continue
+        if n.type in (T.QWP, T.HWP):
+            angle = n.params.get("angle_deg", 0) + n.params.get("zero_offset_deg", 0)
+            if (
+                roles.get(owners[key].physical_id) == "adjustable"
+                or angle % 45
+                or n.params.get("retardance_err_deg")
+                or n.params.get("tilt_deg")
+            ):
+                pol = {"H", "V"}
+            elif angle % 90:
+                pol = {"V" if p == "H" else "H" for p in pol} if n.type == T.HWP else {"H", "V"}
+        for edge in outgoing[key]:
+            output = pol
+            if n.type == T.BD:
+                e_pol = n.params.get("displaced_pol", "V")
+                projected = e_pol if edge.src_port == "e" else ("H" if e_pol == "V" else "V")
+                output = pol & {projected}
+            if output:
+                visible.append(edge)
+                incoming[edge.dst_node].update(output)
+    return visible
+
+
+def _paper_schematic(graph, layout, sim):
+    """Draw each physical optic once, retaining one auditable anchor per incidence."""
+    protocol, _, roles, _ = validate_protocol(graph)
+    comps = {c.id: c for c in layout.bench.components}
+    cols = sorted({c.x for c in comps.values()})
+    rails = sorted({c.y for c in comps.values()})
+    xy = {c.id: (48 + cols.index(c.x) * 64, 105 + rails.index(c.y) * 60) for c in comps.values()}
+    width, bottom = max(700, 145 + 64 * len(cols)), 140 + 60 * len(rails)
+    checkpoints = [] if protocol.modules else layout.stage_checkpoints
+    svg = _svg(width, bottom + 74 + 18 * len(checkpoints), "实验排布 · 非机械比例")
+    _label(svg, 26, 29, "实验排布 · 非机械比例 · 物号对应 1:1 安装图", 17)
+    palette = [
+        ("#eff7f1", "#5d8768"),
+        ("#fdf5e9", "#ac8954"),
+        ("#edf4fa", "#6889a4"),
+        ("#f8f0f7", "#9a7996"),
+        ("#f3f3fc", "#8283a5"),
+    ]
+    for i, m in enumerate(sorted(protocol.modules, key=lambda m: m.order)):
+        pts = [xy[n] for n in m.members]
+        left, top = min(x for x, y in pts) - 27, min(y for x, y in pts) - 54
+        right, base = max(x for x, y in pts) + 31, max(y for x, y in pts) + 36
+        fill, stroke = palette[i % len(palette)]
+        _element(
+            svg,
+            "rect",
+            x=left,
+            y=top,
+            width=right - left,
+            height=base - top,
+            fill=fill,
+            stroke=stroke,
+            stroke_dasharray="5 4",
+            data_module_id=m.id,
+        )
+        _label(svg, left + 7, top + 17, m.label, 16, fill="#314d52")
+    owners = {n: o for o in layout.physical_optics for n in o.logical_node_ids}
+    edges = _schematic_edges(graph, owners, roles)
+    for edge in edges:
+        src, dst = xy[edge.src_node], xy[edge.dst_node]
+        is_bd = owners[edge.src_node].type == T.BD
+        color = {"o": "#2176a2", "e": "#b94c49"}.get(edge.src_port, "#667b86")
+        if is_bd:
+            t = owners[edge.src_node].transverse_axis
+            k = 1 - t
+            # The extraordinary beam leaves the exit face parallel to the ordinary one.
+            end = list(src)
+            end[k] += math.copysign(21, dst[k] - src[k])
+            end[t] = dst[t]
+            _line(svg, src, end, color, 2)
+            src = end
+        _line(svg, src, dst, color, 2)
+        if is_bd:
+            # Label the first split of each physical crystal; parallel lanes share these exits.
+            if edge.src_node == owners[edge.src_node].logical_node_ids[0]:
+                _label(svg, src[0] + 4, src[1] - 4, edge.src_port, 9, fill=color)
+    counts = {a.detector_id: a.counts for a in sim.apds} if sim else {}
+    for o in layout.physical_optics:
+        ns = o.logical_node_ids
+        pts = [xy[n] for n in ns]
+        x, y = pts[0]
+        group = _element(svg, "g", data_group=o.physical_id)
+        for nid in ns:
+            _element(group, "g", data_logical_id=nid, data_physical_id=o.physical_id)
+        if o.type == T.BD:
+            exits = [xy[e.dst_node][o.transverse_axis] for e in edges if e.src_node in ns]
+            across = [pt[o.transverse_axis] for pt in pts] + exits
+            lo, hi = min(across) - 10, max(across) + 10
+            horizontal = o.transverse_axis == 1
+            _element(
+                group,
+                "rect",
+                x=x - 7 if horizontal else lo,
+                y=lo if horizontal else y - 7,
+                width=29 if horizontal else hi - lo,
+                height=hi - lo if horizontal else 29,
+                fill="#7895aa",
+                fill_opacity=".23",
+                stroke="#718d9b",
+            )
+            _label(
+                group,
+                x + 9 if horizontal else lo,
+                hi + 13 if horizontal else y + 32,
+                o.physical_id,
+                12,
+                text_anchor="middle",
+            )
+        elif o.type in (T.HWP, T.QWP):
+            adjustable = o.hardware_role == "adjustable"
+            left, right = min(px for px, py in pts), max(px for px, py in pts)
+            top, base = min(py for px, py in pts), max(py for px, py in pts)
+            _element(
+                group,
+                "rect",
+                x=left - 4,
+                y=top - 15,
+                width=right - left + 8,
+                height=base - top + 30,
+                fill="#a36021" if adjustable else "#fff7e9",
+                stroke="#8b581f",
+            )
+            angle = comps[ns[0]].params.get("angle_deg", 0)
+            _label(group, x, y - 19, o.physical_id, 13, text_anchor="middle")
+            _label(group, x + 8, y + 13, f"{angle:.1f}°", 10)
+        elif o.type == T.MIRROR:
+            sign = -1 if comps[ns[0]].params.get("orientation", "/") == "/" else 1
+            _line(group, (x - 7, y - 7 * sign), (x + 7, y + 7 * sign), "#354a54", 4)
+            _label(group, x, y + 25, o.physical_id, 11, text_anchor="middle")
+        else:
+            _element(
+                group,
+                "rect",
+                x=x - 11,
+                y=y - 8,
+                width=22,
+                height=16,
+                rx=2,
+                fill="#284455" if o.type == T.APD else "#e4ebef",
+                stroke="#536979",
+            )
+            _label(group, x, y + 24, o.physical_id, 12, text_anchor="middle")
+            if ns[0] in counts:
+                _label(group, x, y + 36, f"{counts[ns[0]]} counts", 10, text_anchor="middle")
+    for node, label in protocol.readouts.port_labels.items():
+        x, y = xy[node]
+        _label(svg, x - 6, y + 22, label, 12, fill="#3d6056", text_anchor="end")
+    pairs = protocol.readouts.coincidence_pairs
+    if pairs and any(c.params.get("spdc_mode") == "entangled" for c in comps.values()):
+        detectors = sorted({n for pair in pairs for n in pair})
+        bus = width - 90
+        for n in detectors:
+            x, y = xy[n]
+            _line(svg, (x + 12, y), (bus, y), "#89949b", 0.9, stroke_dasharray="3 3")
+        ys = [xy[n][1] for n in detectors]
+        _line(svg, (bus, min(ys)), (bus, max(ys)), "#89949b", 0.9)
+        _label(svg, bus + 7, (min(ys) + max(ys)) / 2, "&", 24)
+        for arm in ("signal", "idler"):
+            ys_arm = [xy[n][1] for n in detectors if protocol.readouts.detector_arms.get(n) == arm]
+            if ys_arm:
+                _label(
+                    svg,
+                    bus - 4,
+                    min(ys_arm) - 9,
+                    protocol.readouts.arm_labels.get(arm, arm),
+                    15,
+                    text_anchor="end",
+                )
+    for i, (name, color) in enumerate(
+        [
+            ("可调波片", "#a36021"),
+            ("固定波片", "#fff7e9"),
+            ("宽口径 BD · o / e", "#b2c3cf"),
+            ("探测器", "#284455"),
+            ("& 符合逻辑", "#e4ebef"),
+        ]
+    ):
+        left = 25 + i * 131
+        _element(svg, "rect", x=left, y=bottom, width=8, height=16, fill=color, stroke="#536979")
+        _label(svg, left + 14, bottom + 13, name, 12)
+    for i, cp in enumerate(checkpoints):
+        _label(svg, 25, bottom + 42 + 18 * i, f"S{cp['station_index']} · {', '.join(cp['physical_ids'])}", 12)
+    return ET.tostring(svg, encoding="unicode")
+
+
 def render_schematic_svg(graph, layout, sim=None):
+    if layout.feasible and layout.bench and layout.physical_optics:
+        return _paper_schematic(graph, layout, sim)
     nodes = {n.node_id: n for n in graph.nodes}
     stages = {n: (v.stage_hint or 0) for n, v in nodes.items()}
     rows = {n: (v.rail or 0) for n, v in nodes.items()}
@@ -948,6 +1168,10 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
                 _line(board, a, elbow, "#b54c5a")
                 a = elbow
             _line(board, a, b, "#18869c")
+            angle = math.atan2(b[1] - a[1], b[0] - a[0])
+            mx, my = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
+            for sign in (-1, 1):
+                _line(board, (mx,my), (mx-2*math.cos(angle+sign*.5),my-2*math.sin(angle+sign*.5)), "#18869c")
     for i, o in enumerate(opts, 1):
         x, y = o.hole_mm
         dx, dy = o.mount_footprint_mm
@@ -963,7 +1187,23 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
             stroke_width=0.55,
             data_mount_id=o.physical_id,
         )
-        _label(board, x, y - dy / 2 + 3.5, str(i), 3)
+        _label(board, x, y - dy / 2 + 3.5, f"{i} · M6 {o.hole_xy[0]},{o.hole_xy[1]}", 2.5)
+        if o.walkoff_offset_mm is not None:
+            t = o.transverse_axis
+            k = 1 - t
+            origin = list(o.beam_axes_mm[0][:2])
+            origin[k] += 4
+            displaced = origin.copy()
+            displaced[t] += o.walkoff_offset_mm
+            _line(board,origin,displaced,"#4a5866",0.3,data_walkoff_mm=o.walkoff_offset_mm)
+            for pt in (origin,displaced):
+                start,end=pt.copy(),pt.copy()
+                start[k]-=1
+                end[k]+=1
+                _line(board,start,end,"#4a5866",0.3)
+            _label(board, x, y+dy/2, f"o/e · {abs(o.walkoff_offset_mm):g} mm", 2.7)
+        if o.narrow_strip_spec:
+            _label(board,x,y+dy/2,f"净宽 {o.clear_aperture_mm:g} mm",2.7)
         if o.type == T.BD or o.narrow_strip_spec:
             ends = [
                 tuple(
@@ -1003,6 +1243,46 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
     for i, (o, line) in enumerate(zip(opts, lines), 1):
         _label(svg, 12, base + 38 + 7 * i, f"{i}.  {line}", 3.7, data_physical_id=o.physical_id)
     return ET.tostring(svg, encoding="unicode")
+
+
+def render_tiled_physical_mm_pages(layout, sim=None, paper="A4"):
+    """Landscape A4. Adjacent windows share 12 mm and identical registration crosses."""
+    if paper != "A4" or not layout.feasible or not layout.physical_optics:
+        raise ValueError("A4 tiling requires a feasible populated layout.")
+    source = ET.fromstring(render_physical_mm_blueprint_svg(layout, sim))
+    page_w, page_h = 297, 210
+    w, h = 273, 170
+    dx, dy = w - 12, h - 12
+    bw, bh = layout.breadboard_mm
+    cols = max(1, math.ceil((bw - 12) / dx))
+    rows = max(1, math.ceil((bh - 12) / dy))
+    # Select the actual board drawing, including its M6 grid definition.
+    defs = next(e for e in source if e.tag.endswith("}defs"))
+    board = next(e for e in source if e.get("transform") == "translate(18 30)")
+    board.set("transform", "translate(12.5 12.5)")
+    pages = []
+    for row in range(rows):
+        for col in range(cols):
+            svg = _svg(page_w, page_h, "1:1 安装图 · A4", True)
+            _element(svg, "style").text="@page{size:A4 landscape;margin:0}"
+            svg.append(defs)
+            x, y = dx * col, dy * row
+            frame = _element(
+                svg, "svg", x=12, y=19, width=w, height=h, viewBox=f"{x} {y} {w} {h}", overflow="hidden"
+            )
+            frame.append(board)
+            for a in (x + 6, x + w - 6):
+                for b in (y + 6, y + h - 6):
+                    cross = _element(frame, "g", data_registration=f"{a},{b}")
+                    _line(cross, (a - 3, b), (a + 3, b), "#141414", 0.35)
+                    _line(cross, (a, b - 3), (a, b + 3), "#141414", 0.35)
+            _label(svg, 12, 12, f"A4 · 行 {row + 1}/{rows} · 列 {col + 1}/{cols} · 原点 ({x}, {y}) mm", 4)
+            _line(svg, (12, 198), (112, 198), "#171717", 0.5)
+            for a in (12, 112):
+                _line(svg, (a, 196), (a, 200), "#171717", 0.5)
+            _label(svg, 117, 200, "100 mm · 按实际大小 100% 打印 · 重叠 12 mm", 3.5)
+            pages.append(ET.tostring(svg, encoding="unicode"))
+    return pages
 
 
 def compiled_payload(graph, stage_travel_mm=25.0, *, board_size_mm=None):
@@ -1048,7 +1328,7 @@ def _verify_blueprint(rows, schematic, physical, logical_ids):
         raise ValueError("Logical nodes, physical owners and SVG labels disagree.")
 
 
-def dual_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
+def compile_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
     logical_ids = [c.id for c in bench.components]
     try:
         graph = bench_to_optical_graph(bench)
@@ -1083,7 +1363,11 @@ def dual_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
         physical_layout_summary=layout.model_dump(exclude={"bench"}),
         export_ok=layout.feasible,
         errors=[c.model_dump() for c in layout.conflicts],
-    )
+    ), layout
+
+
+def dual_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
+    return compile_blueprint(bench, sim, theme, board_size_mm=board_size_mm)[0]
 
 
 @contextmanager
@@ -1095,7 +1379,7 @@ def _publish_lock(path):
         yield
 
 
-def write_dual_blueprint(data: dict, root: Path, prefix: str) -> dict:
+def write_dual_blueprint(data: dict, root: Path, prefix: str, *, run_sheet=None, pages=None) -> dict:
     summary = data["physical_layout_summary"]
     failure = dict(
         export_ok=False, errors=list(data.get("errors", [])), required_board_mm=summary.get("required_mm")
@@ -1135,15 +1419,30 @@ def write_dual_blueprint(data: dict, root: Path, prefix: str) -> dict:
             files["physical_mm_svg"].read_text(),
             logical_ids,
         )
+        if run_sheet is not None:
+            from liangguang.physics.run_sheet import render_run_sheet
+
+            for fmt in ("json", "md", "html"):
+                path = stage / f"run_sheet.{fmt}"
+                path.write_text(render_run_sheet(run_sheet, fmt), encoding="utf-8")
+                files[f"run_sheet_{fmt}"] = path
+            directory = stage / "tiled_pages"
+            directory.mkdir()
+            for index, page in enumerate(pages, 1):
+                (directory / f"A4-{index:03}.svg").write_text(page, encoding="utf-8")
+            files["tiled_pages"] = directory
         # Stable filenames all traverse the same atomic generation pointer. Callers
         # receive immutable paths so a later publish cannot split a multi-file read.
         published_paths = {key: str(path.resolve()) for key, path in files.items()}
         current = root / f".{prefix}.current"
         with _publish_lock(root / f".{prefix}.lock"):
             aliases = {
-                root / f"{prefix}_{path.name}": Path(current.name) / path.name for path in files.values()
+                root / (path.name if run_sheet is not None else f"{prefix}_{path.name}"): Path(current.name) / path.name
+                for path in files.values()
             }
             legacy = [p for p in aliases if p.exists() and not p.is_symlink()]
+            if legacy and run_sheet is not None:
+                raise ValueError("Output directory contains files owned by another export.")
             if legacy and not current.exists():
                 old = Path(tempfile.mkdtemp(prefix=f".{prefix}-legacy-", dir=root))
                 for alias in legacy:

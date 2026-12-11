@@ -235,6 +235,12 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             )
         )
 
+    from liangguang.core.protocol import validate_protocol
+
+    try:
+        validate_protocol(graph)
+    except ValueError as exc:
+        issue("INVALID_PROTOCOL", [], str(exc))
     calibration = graph.protocol.get("mount_calibration_groups", {})
     if not isinstance(calibration, dict):
         issue("INVALID_SETTING", [], "Mount calibration groups must map node IDs to group labels.")

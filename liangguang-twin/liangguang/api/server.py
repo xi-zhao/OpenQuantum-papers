@@ -197,6 +197,10 @@ class Gaussian3DRequest(BaseModel):
     thorlabs_lens_part: str | None = None
 
 
+class SettingRequest(BaseModel):
+    setting_id: str
+
+
 class HomRequest(BaseModel):
     crystal_length_mm: float = 15.0
     pump_fwhm_nm: float = 0.8
@@ -445,19 +449,84 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         except (ValueError, TypeError, OverflowError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/sessions/{session_id}/run-sheet")
+    def session_run_sheet(session_id: str, format: Literal["json", "md", "html"] = "json"):
+        from liangguang.physics.run_sheet import compile_experiment_run_sheet, render_run_sheet
+
+        env = get_env(session_id)
+        if not env._is_sandbox():
+            raise HTTPException(403, "Run sheets require a sandbox session.")
+        sheet = compile_experiment_run_sheet(env.bench)
+        if format == "json":
+            return sheet
+        return Response(
+            render_run_sheet(sheet, format), media_type="text/html" if format == "html" else "text/markdown"
+        )
+
+    @app.post("/api/sessions/{session_id}/select-setting")
+    def session_select_setting(session_id: str, req: SettingRequest):
+        from liangguang.physics.engine import QuantumOpticsEngine
+        from liangguang.physics.run_sheet import select_setting
+
+        with session_lock:
+            env = get_env(session_id)
+            if not env._is_sandbox():
+                raise HTTPException(403, "Selecting settings requires a sandbox session.")
+            try:
+                trial = select_setting(env.bench, req.setting_id)
+                sim = QuantumOpticsEngine(intensity_cutoff=0).simulate(
+                    trial, seed=env.seed, full_precision=True, deterministic_counts=True
+                )
+            except ValueError as exc:
+                raise HTTPException(422, str(exc)) from exc
+            env.bench, env.last_sim = trial, sim
+            return {
+                "session_id": session_id,
+                "observation": env.observe().model_dump(),
+                "verification": env.verify().model_dump(),
+            }
+
     @app.get("/api/sessions/{session_id}/dual-blueprint")
     def get_dual_blueprint(
         session_id: str,
         theme: str = Query("print", pattern="^(print|dark)$"),
         board_size_mm: list[float] | None = Query(None),
-    ) -> dict[str, Any]:
+        board_width_mm: float | None = Query(None, gt=0),
+        board_height_mm: float | None = Query(None, gt=0),
+        tiled: Literal["json", "zip"] | None = None,
+    ):
         env = get_env(session_id)
+        if board_width_mm is not None or board_height_mm is not None:
+            if board_size_mm or board_width_mm is None or board_height_mm is None:
+                raise HTTPException(422, "Specify one width and height pair in mm.")
+            board_size_mm = [board_width_mm, board_height_mm]
         data = dual_blueprint(
             env.observe().bench,
             env.last_sim if env._is_sandbox() else None,
             theme,
             board_size_mm=board_size_mm,
         )
+        if tiled:
+            from io import BytesIO
+            from zipfile import ZipFile, ZIP_DEFLATED
+            from liangguang.physics.layout import PhysicalLayoutResult, render_tiled_physical_mm_pages
+
+            if not data["export_ok"]:
+                raise HTTPException(422, data["errors"])
+            pages = render_tiled_physical_mm_pages(
+                PhysicalLayoutResult.model_validate(data["physical_layout_summary"])
+            )
+            if tiled == "zip":
+                buffer = BytesIO()
+                with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+                    for i, page in enumerate(pages, 1):
+                        archive.writestr(f"A4-{i:03}.svg", page)
+                return Response(
+                    buffer.getvalue(),
+                    media_type="application/zip",
+                    headers={"Content-Disposition": 'attachment; filename="tiled_pages.zip"'},
+                )
+            data["tiled_pages"] = pages
         if not data["export_ok"]:
             # Older Studio clients always open both panes. Show the same
             # annotated, non-scale logic preview in the second pane.

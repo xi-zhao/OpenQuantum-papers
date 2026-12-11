@@ -51,8 +51,15 @@ export interface ComponentSpec {
   locked_params: string[];
 }
 
+export interface ExecutionProtocol {
+  active_setting?: string;
+  modules?: { id: string; label: string; members: string[]; order: number }[];
+  settings?: { id: string; label: string }[];
+  hardware_roles?: Record<string, 'adjustable' | 'fixed'>;
+}
+
 export interface BenchState {
-  graph_metadata?: Record<string, unknown>;
+  graph_metadata?: Record<string, unknown> & {protocol?: ExecutionProtocol};
   width: number;
   height: number;
   grid_pitch_mm: number;
@@ -1007,10 +1014,25 @@ export interface ContextualityTradeoffResult {
   sweep: Array<{ theta_deg: number; chi_kcbs: number; s_chsh: number; monogamy_sum: number }>;
 }
 
+export interface PlacedOptic {
+  hardware_role: 'fixed' | 'adjustable';
+  walkoff_offset_mm?: number;
+  physical_id: string;
+  type: ComponentType;
+  logical_node_ids: string[];
+  hole_mm: number[];
+  hole_xy: number[];
+  beam_axes_mm: number[][];
+  narrow_strip_spec?: {clear_width_mm: number; adjustment_margin_mm: number};
+}
+
 export interface DualBlueprint {
+  export_ok: boolean;
   schematic_svg: string;
   physical_mm_svg: string;
   physical_layout_summary: {
+    breadboard_mm: number[];
+    physical_optics: PlacedOptic[];
     metrics: {logical_node_count: number; physical_optic_count: number};
     conflicts: {code: string; message: string}[];
   };

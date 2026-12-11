@@ -2,18 +2,10 @@ import { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { DesignKey, DualBlueprint, FrontierReport, LearningMetrics, LearningProof, PaperReport } from '../types';
 
-export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; step: number }) {
-  const [drawings, setDrawings] = useState<DualBlueprint | null>(null);
-  const [error, setError] = useState('');
+export function DualBlueprintPanel({ sessionId, drawings, error, sandbox }: {
+  sessionId: string; drawings: DualBlueprint | null; error: string; sandbox: boolean;
+}) {
   const [physical, setPhysical] = useState(true);
-  useEffect(() => {
-    let active = true;
-    setDrawings(null);
-    setError('');
-    api.getDualBlueprint(sessionId).then(d => { if (active) setDrawings(d); })
-      .catch(e => { if (active) setError(String(e)); });
-    return () => { active = false; };
-  }, [sessionId, step]);
   if (!drawings) return <p role="status">{error || '正在生成光路蓝图…'}</p>;
   const layout = drawings.physical_layout_summary;
   const conflictGroups = Object.values(
@@ -32,6 +24,7 @@ export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; ste
       <span>装调蓝图</span>
       <span className="pill mono">{layout.metrics.logical_node_count} 逻辑 → {layout.metrics.physical_optic_count} 实物</span>
     </div>
+    <p>{layout.breadboard_mm.join(' × ')} mm · {drawings.export_ok ? '可安装' : '布局待解决'} · BOM {layout.physical_optics.length} 件</p>
     {conflictGroups.length > 0 && (
       <div
         style={{
@@ -72,7 +65,12 @@ export function DualBlueprintPanel({ sessionId, step }: { sessionId: string; ste
     />
     <div className="toolbar-group" style={{ marginTop: 8, flexWrap: 'wrap' }}>
       <a className="btn btn-sm" href={schematic} download="schematic.svg">下载逻辑图 SVG</a>
-      <a className="btn btn-sm" href={physicalUrl} download="physical_mm.svg">下载 1:1 真 mm 蓝图 SVG</a>
+      {drawings.export_ok && <>
+        <a className="btn btn-sm" href={physicalUrl} download="physical_mm.svg">下载 1:1 毫米图</a>
+        <a className="btn btn-sm" href={`/api/sessions/${sessionId}/dual-blueprint?tiled=zip`} download>100% A4 分页蓝图</a>
+      </>}
+      {sandbox && ['html','md'].map(format => <a key={format} className="btn btn-sm"
+        href={`/api/sessions/${sessionId}/run-sheet?format=${format}`} download={`run_sheet.${format}`}>执行单 {format.toUpperCase()}</a>)}
     </div>
   </section>;
 }

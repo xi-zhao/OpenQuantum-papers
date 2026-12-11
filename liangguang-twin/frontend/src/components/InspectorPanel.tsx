@@ -4,6 +4,7 @@ import { api } from '../api';
 import type {
   AlignmentGuide,
   BenchState,
+  DualBlueprint,
   ComponentMeta,
   Gaussian3DResult,
   InverseDesignResult,
@@ -19,6 +20,8 @@ import { IconLock } from './OpticIcons';
 export type InspectorTabId = 'detect' | 'params' | 'lab' | 'design' | 'rlvr';
 
 interface InspectorPanelProps {
+  blueprint: DualBlueprint | null;
+  blueprintError: string;
   sessionId: string;
   obs: Observation;
   verification: VerificationReport | null;
@@ -51,6 +54,7 @@ interface InspectorPanelProps {
 }
 
 export function InspectorPanel({
+  blueprint, blueprintError,
   sessionId,
   obs,
   verification,
@@ -99,7 +103,7 @@ export function InspectorPanel({
     ])
       .catch(() => {})
       .finally(() => setLoadingGuide(false));
-  }, [activeTab, sessionId, obs.step, obs.bench.components.length]);
+  }, [activeTab, sessionId, obs.step, obs.state_hash]);
 
   // L3 submission inputs
   const [s1In, setS1In] = useState('0.00');
@@ -130,6 +134,7 @@ export function InspectorPanel({
   const isQstTask = obs.task_id === 'l3_single_qubit_qst' || obs.task_id === 'l4_faulty_bench_to_qst';
   const isPhaseTask = obs.task_id === 'l3_adaptive_phase_estimation';
   const isBellCertTask = obs.task_id === 'l3_two_qubit_bell_certification';
+  const optic = blueprint?.export_ok ? blueprint.physical_layout_summary.physical_optics.find(o => selectedId && o.logical_node_ids.includes(selectedId)) : undefined;
   const isEntangled = simMeta?.spdc_mode === 'entangled' || obs.coincidences.length > 0;
 
   const handleSubmitStokesQst = () => {
@@ -484,9 +489,12 @@ export function InspectorPanel({
                   )}
                 </div>
                 <div style={{ fontSize: 11, color: '#7dd3fc', marginBottom: 8 }} className="mono">
-                  物理 M6 坐标：X={(selectedComp.x * (obs.bench.grid_pitch_mm || 25)).toFixed(0)} mm · Y=
-                  {(selectedComp.y * (obs.bench.grid_pitch_mm || 25)).toFixed(0)} mm · Z=
-                  {(obs.bench.beam_height_mm || 100).toFixed(0)} mm
+                  {optic ? <>
+                    {optic.physical_id} · M6 孔 ({optic.hole_xy.join(', ')}) · {optic.hole_mm.join(' × ')} mm<br />
+                    束轴 XYZ {optic.beam_axes_mm.map(axis => '(' + axis.join(', ') + ')').join(' / ')} mm
+                    {optic.walkoff_offset_mm != null && <><br />e 光横向走离 {optic.walkoff_offset_mm} mm</>}
+                    {optic.narrow_strip_spec && <><br />窄条净宽 {optic.narrow_strip_spec.clear_width_mm} mm · 横调余量 {optic.narrow_strip_spec.adjustment_margin_mm.toFixed(2)} mm</>}
+                  </> : '尚无已验证的物理孔位'}
                 </div>
 
                 {selectedMeta.param_schemas.map((ps) => {
@@ -758,7 +766,7 @@ export function InspectorPanel({
         {/* TAB 4: PHYSICAL MANUFACTURABILITY, STEP-BY-STEP BUILD GUIDE & 1:1 BLUEPRINT */}
         {activeTab === 'lab' && (
           <>
-            <DualBlueprintPanel sessionId={sessionId} step={obs.step} />
+            <DualBlueprintPanel sessionId={sessionId} drawings={blueprint} error={blueprintError} sandbox={obs.tier === 'SANDBOX'} />
             {manufacturability && (
               <div className="section-block">
                 <div className="section-title">

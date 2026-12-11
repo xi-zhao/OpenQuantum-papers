@@ -22,6 +22,7 @@ import { TrajectoriesView } from './components/TrajectoriesView';
 import { ValidationView } from './components/ValidationView';
 import type {
   BenchState,
+  DualBlueprint,
   CanvasOverlays,
   ComponentMeta,
   ComponentType,
@@ -62,6 +63,17 @@ export default function App() {
 
   const [sessionId, setSessionId] = useState<string>('');
   const [obs, setObs] = useState<Observation | null>(null);
+  const [blueprint, setBlueprint] = useState<DualBlueprint | null>(null);
+  const [blueprintError, setBlueprintError] = useState('');
+  useEffect(() => {
+    let active = true;
+    setBlueprint(null);
+    setBlueprintError('');
+    if (sessionId && obs) api.getDualBlueprint(sessionId)
+      .then(data => { if (active) setBlueprint(data); })
+      .catch(error => { if (active) setBlueprintError(String(error)); });
+    return () => { active = false; };
+  }, [sessionId, obs?.bench]);
   const [verification, setVerification] = useState<VerificationReport | null>(null);
   const [simMeta, setSimMeta] = useState<SimulationMeta | undefined>(undefined);
   const [manufacturability, setManufacturability] = useState<ManufacturabilityReport | null>(null);
@@ -549,7 +561,7 @@ export default function App() {
                     ))}
                   </optgroup>
                   {paperTemplates.length > 0 && (
-                    <optgroup label={`薛鹏组 2015–2026 论文光路 (${paperTemplates.length})`}>
+                    <optgroup label={`2015–2026 论文光路 (${paperTemplates.length})`}>
                       {paperTemplates.map((pt) => (
                         <option key={pt.paper_id} value={pt.paper_id}>
                           {pt.name}
@@ -637,8 +649,9 @@ export default function App() {
                   </button>
                   <a
                     className="btn btn-primary"
-                    href={`/api/sessions/${sessionId}/blueprint.svg?theme=print`}
-                    download="LiangGuang_M6_Blueprint_Print.svg"
+                    href={blueprint?.export_ok ? 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(blueprint.physical_mm_svg) : undefined}
+                    aria-disabled={!blueprint?.export_ok}
+                    download="physical_mm.svg"
                     style={{ textDecoration: 'none' }}
                   >
                     1:1 搭建蓝图 SVG
@@ -822,6 +835,18 @@ export default function App() {
               <div className="canvas-stage">
                 <OpticalBenchCanvas
                   bench={obs.bench}
+                  physicalOptics={blueprint?.physical_layout_summary.physical_optics}
+                  schematicSvg={blueprint?.schematic_svg}
+                  settingsDisabled={busy || obs.tier !== 'SANDBOX'}
+                  onSetting={async (id) => {
+                    setBusy(true);
+                    try {
+                      const result = await api.selectSetting(sessionId, id);
+                      setObs(result.observation);
+                      setVerification(result.verification);
+                    } catch (error) { showToast(String(error), 'err'); }
+                    finally { setBusy(false); }
+                  }}
                   beams={obs.beams}
                   apds={obs.apds}
                   selectedId={selectedId}
@@ -849,16 +874,16 @@ export default function App() {
               <footer className="status-strip">
                 <div className="toolbar-group">
                   <span className="status-kv">
-                    平台 <strong className="mono">{obs.bench.width}×{obs.bench.height} M6 面包板</strong>
+                    台幅 <strong className="mono">{blueprint?.export_ok ? blueprint.physical_layout_summary.breadboard_mm.join(' × ') + ' mm' : '待编译'}</strong>
                   </span>
                   <span className="status-kv">
-                    器件数 <strong className="mono">{obs.bench.components.length}</strong>
+                    实物数 <strong className="mono">{blueprint?.export_ok ? blueprint.physical_layout_summary.physical_optics.length : '—'}</strong>
                   </span>
                   <span className="status-kv">
-                    M6 坐标{' '}
+                    逻辑格{' '}
                     <strong className="mono">
                       {hoverCell
-                        ? `(${hoverCell.x}, ${hoverCell.y}) · (${hoverCell.x * (obs.bench.grid_pitch_mm || 25)}, ${hoverCell.y * (obs.bench.grid_pitch_mm || 25)}) mm`
+                        ? `(${hoverCell.x}, ${hoverCell.y})`
                         : '(--, --)'}
                     </strong>
                   </span>
@@ -885,6 +910,8 @@ export default function App() {
 
             {/* Right Rail: Analytics / Parameters / Manufacturability & Blueprint / Inverse Design / RLVR */}
             <InspectorPanel
+              blueprint={blueprint}
+              blueprintError={blueprintError}
               sessionId={sessionId}
               obs={obs}
               verification={verification}

@@ -7,6 +7,7 @@ import type {
   ComponentSpec,
   ComponentType,
   ManufacturabilityReport,
+  PlacedOptic,
 } from '../types';
 
 const CELL = 56;
@@ -15,6 +16,10 @@ const PAD_Y = 28;
 
 interface OpticalBenchCanvasProps {
   bench: BenchState;
+  physicalOptics?: PlacedOptic[];
+  schematicSvg?: string;
+  onSetting?: (id: string) => void;
+  settingsDisabled?: boolean;
   beams: BeamSegment[];
   apds: APDReadout[];
   selectedId: string | null;
@@ -43,7 +48,7 @@ function beamColor(pol: BeamSegment['pol_label']): string {
   }
 }
 
-function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout) {
+function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout, hardwareRole?: 'fixed' | 'adjustable') {
   const p = comp.params || {};
   switch (comp.type) {
     case 'PPKTP':
@@ -112,7 +117,7 @@ function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout) {
       const ang = Number(p.angle_deg ?? 0);
       return (
         <g>
-          <rect x={-5} y={-18} width={10} height={36} rx={2} fill="rgba(251,191,36,0.16)" stroke="#fbbf24" strokeWidth={1.5} />
+          <rect x={-5} y={-18} width={10} height={36} rx={2} fill={hardwareRole === 'adjustable' ? '#c99235' : 'rgba(251,191,36,0.16)'} stroke="#fbbf24" strokeWidth={1.5} />
           <line x1={-8} y1={0} x2={8} y2={0} stroke="#fde68a" strokeWidth={1.3} transform={`rotate(${ang})`} />
           <text y={-21} textAnchor="middle" fill="#fde68a" fontSize={8} fontFamily="var(--font-mono)">
             {ang.toFixed(1)}°
@@ -124,7 +129,7 @@ function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout) {
       const ang = Number(p.angle_deg ?? 0);
       return (
         <g>
-          <rect x={-4.5} y={-17} width={9} height={34} rx={2} fill="rgba(251,146,60,0.16)" stroke="#fb923c" strokeWidth={1.5} />
+          <rect x={-4.5} y={-17} width={9} height={34} rx={2} fill={hardwareRole === 'adjustable' ? '#c99235' : 'rgba(251,146,60,0.16)'} stroke="#fb923c" strokeWidth={1.5} />
           <circle r={3.5} fill="none" stroke="#fed7aa" strokeWidth={1.1} />
           <text y={-20} textAnchor="middle" fill="#fdba74" fontSize={8} fontFamily="var(--font-mono)">
             Q {ang.toFixed(0)}°
@@ -266,7 +271,7 @@ function renderBenchSymbol(comp: ComponentSpec, apdReadout?: APDReadout) {
 }
 
 export function OpticalBenchCanvas({
-  bench,
+  bench, physicalOptics, schematicSvg, onSetting, settingsDisabled,
   beams,
   apds,
   selectedId,
@@ -285,13 +290,50 @@ export function OpticalBenchCanvas({
   const [hoverCell, setHoverCell] = useState<{ x: number; y: number } | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
 
-  const svgW = PAD_X * 2 + bench.width * CELL;
-  const svgH = PAD_Y * 2 + bench.height * CELL;
-  const isWideBench = bench.width > 18;
+  const [paperMode, setPaperMode] = useState(false);
+  const paper = React.useMemo(() => {
+    if (!schematicSvg || !paperMode) return null;
+    const doc = new DOMParser().parseFromString(schematicSvg,'image/svg+xml');
+    const root=doc.documentElement;
+    return {
+      width:Number(root.getAttribute('width')), height:Number(root.getAttribute('height')),
+      url:'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(schematicSvg),
+      modules:Array.from(doc.querySelectorAll('rect[data-module-id]')).map(el => ({
+        id:el.getAttribute('data-module-id'), x:Number(el.getAttribute('x')),y:Number(el.getAttribute('y')),
+        w:Number(el.getAttribute('width')), h:Number(el.getAttribute('height')),
+      })),
+    };
+  }, [schematicSvg, paperMode]);
+  const svgW = paper?.width || PAD_X * 2 + bench.width * CELL;
+  const svgH = paper?.height || PAD_Y * 2 + bench.height * CELL;
+  type View = {x: number; y: number; w: number; h: number};
+  const [viewport, setViewport] = useState<View | null>(null);
+  const pan = useRef<{x:number; y:number; view:View; scale:number} | null>(null);
+  const view = viewport ?? {x:0, y:0, w:svgW, h:svgH};
+  const protocol = bench.graph_metadata?.protocol;
+  const zoom = (factor: number, px=view.x+view.w/2, py=view.y+view.h/2) => {
+    const ratio = Math.max(0.08*svgW/view.w, Math.min(svgW/view.w, factor));
+    setViewport({x:px+(view.x-px)*ratio,y:py+(view.y-py)*ratio,w:view.w*ratio,h:view.h*ratio});
+  };
+  React.useEffect(() => {
+    const svg=svgRef.current;
+    if (!svg) return;
+    const wheel=(event: WheelEvent) => {
+      const matrix=svg.getScreenCTM();
+      if (!matrix) return;
+      event.preventDefault();
+      const p=new DOMPoint(event.clientX,event.clientY).matrixTransform(matrix.inverse());
+      zoom(Math.exp(Math.sign(event.deltaY)*0.16),p.x,p.y);
+    };
+    svg.addEventListener('wheel',wheel,{passive:false});
+    return () => svg.removeEventListener('wheel',wheel);
+  }, [view.x,view.y,view.w,view.h,svgW]);
+  React.useEffect(() => { setViewport(null); }, [svgW,svgH]);
 
   const cx = (gx: number) => PAD_X + gx * CELL + CELL / 2;
   const cy = (gy: number) => PAD_Y + gy * CELL + CELL / 2;
 
+  const roles = new Map(physicalOptics?.flatMap(o => o.logical_node_ids.map(id => [id,o.hardware_role] as const)));
   const apdMap = new Map(apds.map((a) => [a.detector_id, a]));
   const compByCell = new Map(bench.components.map((c) => [`${c.x},${c.y}`, c]));
   const showBuildOrder = Boolean(overlays?.buildOrder && manufacturability);
@@ -302,10 +344,10 @@ export function OpticalBenchCanvas({
 
   const eventToGrid = (clientX: number, clientY: number): { x: number; y: number } | null => {
     const svg = svgRef.current;
-    if (!svg) return null;
-    const rect = svg.getBoundingClientRect();
-    const sx = ((clientX - rect.left) / rect.width) * svgW;
-    const sy = ((clientY - rect.top) / rect.height) * svgH;
+    if (!svg || paper) return null;
+    const matrix=svg.getScreenCTM();
+    if (!matrix) return null;
+    const {x:sx,y:sy}=new DOMPoint(clientX,clientY).matrixTransform(matrix.inverse());
     const gx = Math.floor((sx - PAD_X) / CELL);
     const gy = Math.floor((sy - PAD_Y) / CELL);
     if (gx < 0 || gx >= bench.width || gy < 0 || gy >= bench.height) return null;
@@ -367,19 +409,54 @@ export function OpticalBenchCanvas({
   };
 
   return (
-    <div className="breadboard-frame" style={isWideBench ? { overflowX: 'auto', alignItems: 'flex-start' } : undefined}>
+    <div className="breadboard-frame">
+      <div className="bench-view-controls">
+        <button className="btn btn-sm" onClick={() => setViewport(null)}>一屏全览</button>
+        <button className="btn btn-sm" onClick={() => {
+          const w=svgRef.current?.clientWidth || svgW;
+          const h=svgRef.current?.clientHeight || svgH;
+          setViewport({x:view.x+view.w/2-w/2,y:view.y+view.h/2-h/2,w,h});
+        }}>100% 细节</button>
+        {protocol?.modules?.length && schematicSvg ? <button className="btn btn-sm" aria-pressed={paperMode}
+          onClick={() => {setPaperMode(!paperMode); setViewport(null);}}>{paperMode ? '返回编辑' : '论文排布'}</button> : null}
+        <button className="btn btn-sm" aria-label="放大" onClick={() => zoom(.8)}>+</button>
+        <button className="btn btn-sm" aria-label="缩小" onClick={() => zoom(1.25)}>−</button>
+        {onSetting && Array.isArray(protocol?.settings) && protocol.settings.length > 0 &&
+          <select className="select" aria-label="实验组态" disabled={settingsDisabled}
+            value={protocol.active_setting ?? ''}
+            onChange={event => onSetting(event.target.value)}>
+            <option value="" disabled>基准设置</option>
+            {protocol.settings.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
+          </select>}
+      </div>
       <svg
         ref={svgRef}
         className="breadboard-svg"
-        style={isWideBench ? { minWidth: Math.min(1480, svgW * 0.85), width: '100%' } : undefined}
-        viewBox={`0 0 ${svgW} ${svgH}`}
+        style={{aspectRatio: svgW / svgH, maxHeight: '68vh'}}
+        viewBox={`${view.x} ${view.y} ${view.w} ${view.h}`}
+        aria-description="滚轮缩放，中键或 Alt 加拖动平移"
+        onPointerDownCapture={event => {
+          if (event.button !== 1 && !event.altKey) return;
+          event.preventDefault(); event.stopPropagation();
+          const svg=event.currentTarget;
+          pan.current={x:event.clientX,y:event.clientY,view,scale:svg.getScreenCTM()?.a || 1};
+          svg.setPointerCapture(event.pointerId);
+        }}
+        onPointerMove={event => {
+          const p=pan.current;
+          if (p) setViewport({...p.view,x:p.view.x-(event.clientX-p.x)/p.scale,y:p.view.y-(event.clientY-p.y)/p.scale});
+        }}
+        onLostPointerCapture={() => { pan.current=null; }}
+        onPointerUp={event => {
+          if (pan.current) { pan.current=null; event.currentTarget.releasePointerCapture(event.pointerId); }
+        }}
         onMouseMove={handleMouseMove}
         onMouseLeave={handleMouseLeave}
         onMouseUp={handleMouseUp}
         onDragOver={handleDragOver}
         onDrop={handleDrop}
         role="img"
-        aria-label={`${bench.width} × ${bench.height} M6 光学面包板`}
+        aria-label={paper ? '实验排布原理图' : `实验编辑网格 ${bench.width} × ${bench.height}`}
       >
         <defs>
           <filter id="beamGlow" x="-20%" y="-20%" width="140%" height="140%">
@@ -391,6 +468,7 @@ export function OpticalBenchCanvas({
           </filter>
         </defs>
 
+        <g display={paper ? 'none' : undefined}>
         {/* Anodized breadboard plate */}
         <rect x={0} y={0} width={svgW} height={svgH} fill="#080b10" />
         <rect
@@ -455,6 +533,26 @@ export function OpticalBenchCanvas({
           })
         )}
 
+        {Array.isArray(protocol?.modules) && protocol.modules.map(module => {
+          const nodes=bench.components.filter(c => module.members?.includes(c.id));
+          if (!nodes.length) return null;
+          const x=Math.min(...nodes.map(c=>cx(c.x)))-26, y=Math.min(...nodes.map(c=>cy(c.y)))-35;
+          const w=Math.max(...nodes.map(c=>cx(c.x)))-x+26,h=Math.max(...nodes.map(c=>cy(c.y)))-y+30;
+          const focus=() => setViewport({x:x-30,y:y-30,w:w+60,h:h+60});
+          return <g key={module.id} role="button" tabIndex={0} aria-label={`聚焦 ${module.label}`}
+            onClick={focus} onKeyDown={e => { if (e.key==='Enter') focus(); }}>
+            <rect x={x} y={y} width={w} height={h} fill="#8db6ae" fillOpacity=".05" pointerEvents="stroke"
+              stroke="#80aaa2" strokeDasharray="6 4" />
+            <text x={x+5} y={y+14} fill="#bfe3db" fontSize="13" style={{cursor:'zoom-in'}}>{module.label}</text>
+          </g>;
+        })}
+        {physicalOptics?.filter(o=>o.type === 'BD' && o.logical_node_ids.length>1).map(o => {
+          const parts=bench.components.filter(c=>o.logical_node_ids.includes(c.id));
+          if (!parts.length) return null;
+          const x=cx(parts[0].x)-23, y=Math.min(...parts.map(c=>cy(c.y))), end=Math.max(...parts.map(c=>cy(c.y)));
+          return <g key={o.physical_id} pointerEvents="none"><path d={`M${x+4},${y} h-4 V${end} h4`} fill="none" stroke="#86bddd"/>
+            <text x={x-2} y={(y+end)/2} textAnchor="end" fill="#bee3fb" fontSize={11}>{o.physical_id}</text></g>;
+        })}
         {/* Coherent optical beams */}
         <g filter="url(#beamGlow)" pointerEvents="none">
           {beams.map((b, idx) => {
@@ -681,7 +779,7 @@ export function OpticalBenchCanvas({
                   strokeDasharray="3 2"
                 />
               )}
-              {renderBenchSymbol(comp, apdData)}
+              {renderBenchSymbol(comp, apdData, roles.get(comp.id) ?? protocol?.hardware_roles?.[String(comp.params.physical_id ?? comp.id)])}
 
               {/* Step-by-step build order number badge */}
               {buildOrd !== undefined && (
@@ -725,6 +823,16 @@ export function OpticalBenchCanvas({
             pointerEvents="none"
           />
         )}
+        </g>
+        {paper && <>
+          <image width={paper.width} height={paper.height} href={paper.url} />
+          {paper.modules.map(m => {
+            const focus = () => setViewport({x:m.x-10,y:m.y-10,w:m.w+20,h:m.h+20});
+            return <rect key={m.id} role="button" tabIndex={0} aria-label={`聚焦 ${protocol?.modules?.find(mod => mod.id===m.id)?.label}`}
+              x={m.x} y={m.y} width={m.w} height={m.h} fill="transparent" style={{cursor:'zoom-in'}}
+              onClick={focus} onKeyDown={e => { if (e.key==='Enter') focus(); }} />;
+          })}
+        </>}
       </svg>
     </div>
   );

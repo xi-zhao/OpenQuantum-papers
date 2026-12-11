@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from liangguang.physics.he2026 import build_he2026
 from liangguang.physics.jones import qwp_matrix, hwp_matrix
 from liangguang.physics.optical_path import balance_reference
 from liangguang.physics.paper_benches import (
@@ -773,9 +774,25 @@ XUE_PAPER_TEMPLATES: dict[str, PaperTemplateSpec] = {
 }
 
 
+PAPER_TEMPLATES = dict(XUE_PAPER_TEMPLATES)
+PAPER_TEMPLATES["he2026_hardy_kcbs"] = PaperTemplateSpec(
+    "he2026_hardy_kcbs",
+    2026,
+    "arXiv:2612.00049v1",
+    "Hardy 非局域性与 KCBS 上下文共存",
+    "2026 · Hardy–KCBS 共存",
+    "纠缠与量子基础",
+    ["PPKTP", "IF", "MIRROR", "HWP", "BD", "APD"],
+    "Fig. 3：双臂、11 块 BD 与两条相干恢复支路。",
+    "Table 1 Point 3 · K 与鲁棒 Hardy 裕量",
+    "xue_csrc_bd",
+    build_he2026,
+)
+
+
 def list_paper_templates() -> list[dict[str, Any]]:
-    """Return metadata for all 23 Peng Xue group 13-device paper templates (sorted newest first)."""
-    specs = sorted(XUE_PAPER_TEMPLATES.values(), key=lambda s: (-s.year, s.paper_id))
+    """Return metadata for the complete paper template registry (sorted newest first)."""
+    specs = sorted(PAPER_TEMPLATES.values(), key=lambda s: (-s.year, s.paper_id))
     return [
         {
             "id": s.paper_id,
@@ -797,11 +814,11 @@ def list_paper_templates() -> list[dict[str, Any]]:
 
 
 def build_paper_bench(paper_id: str) -> BenchState:
-    """Build the interactive 13-device BenchState for any of the 23 Peng Xue papers."""
-    if paper_id not in XUE_PAPER_TEMPLATES:
-        raise ValueError(f"Unknown paper template '{paper_id}'. Available: {sorted(XUE_PAPER_TEMPLATES.keys())}")
-    return XUE_PAPER_TEMPLATES[paper_id].builder()
+    """Build a new bench for one registered paper template."""
+    if paper_id not in PAPER_TEMPLATES:
+        raise ValueError(f"Unknown paper template '{paper_id}'. Available: {sorted(PAPER_TEMPLATES)}")
+    return PAPER_TEMPLATES[paper_id].builder()
 
 
 def is_paper_template(preset_or_paper_id: str) -> bool:
-    return preset_or_paper_id in XUE_PAPER_TEMPLATES
+    return preset_or_paper_id in PAPER_TEMPLATES

@@ -75,6 +75,9 @@ export const api = {
   getDiscoverySummary: () => request<DiscoverySummary>('/api/discovery/rehearsal?summary=true'),
   getPaperBenchmark: () => request<PaperReport>('/api/benchmarks/paper-generalization'),
   getFrontierTasks: () => request<TaskSpec[]>('/api/frontier/tasks'),
+  selectSetting: (id: string, setting_id: string) => request<SessionResponse>(`/api/sessions/${id}/select-setting`, {
+    method: 'POST', body: JSON.stringify({setting_id}),
+  }),
   getDualBlueprint: (id: string) => request<DualBlueprint>(`/api/sessions/${id}/dual-blueprint`),
   getFrontierBenchmark: () => request<FrontierReport>('/api/frontier/benchmark/latest'),
   runFrontierBenchmark: (tasks: string[]) => request<FrontierReport>('/api/frontier/benchmark', {
