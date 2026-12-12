@@ -26,6 +26,7 @@ from liangguang.core.types import (
 )
 from liangguang.physics._discrete_devices import EYE, Mode, Path, integer, scatter
 from liangguang.physics._discrete_source import prepare_input
+from liangguang.physics.hardware_specs import gouy_abcd_step
 from ._click_events import acceptance, observe
 from liangguang.physics.bench_network import number
 from liangguang.physics.photon_number import (
@@ -52,6 +53,8 @@ from liangguang.physics.optical_path import (
 
 
 def requires_multidof(bench):
+    if bench.graph_metadata.get("gouy_phase_enabled", False):
+        return True
     for c in bench.components:
         p = c.params
         if (
@@ -60,7 +63,11 @@ def requires_multidof(bench):
             or c.type == T.BD
             and p.get("walkoff_axis") == "V"
             or c.type == T.MIRROR
-            and p.get("z_shift")
+            and (
+                p.get("z_shift")
+                or p.get("coating", "ideal") not in ("ideal", "dielectric_45")
+                or p.get("fresnel_phase_deg")
+            )
             or c.type == T.APD
             and (p.get("time_gate_bin") is not None or p.get("detector_mode") == "pnrd")
             or c.type == T.PPKTP
@@ -216,15 +223,26 @@ def _trace(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_d
     # translation of a planar circuit inherits the classic SPDC default.
     modal = any(c.type in MULTIDOF_EQUIPMENT_TYPES for c in bench.components)
     initial = number(p.get("initial_coherence", 1.0 if modal else 0.74), 0, 1)
+    gouy_enabled = bool(bench.graph_metadata.get("gouy_phase_enabled", False))
+    q_init = None
+    dpsi_init = 0.0
+    if gouy_enabled:
+        w0_mm = float(p.get("waist_mm", float(p.get("waist_um", 400.0)) / 1000.0))
+        wl_mm = float(p.get("wavelength_nm", 810.0)) * 1e-6
+        z_r_mm = np.pi * (w0_mm ** 2) / max(wl_mm, 1e-9)
+        q_step, dpsi_init = gouy_abcd_step(1j * z_r_mm, distance_mm=air / 1000.0)
+        q_init = complex(round(q_step.real, 6), round(q_step.imag, 6))
     path = Path(
         geom_opl_um=air,
         coherence=initial * np.exp(-0.5 * (temp / 2.2) ** 2),
         coherence_length_um=number(p.get("coherence_length_um", Path().coherence_length_um), 1e-12),
         group_material_um=number(p.get(arm + "_delay_fs", 0)) * C_UM_PS / 1000,
+        q_mm=q_init,
     )
     for i, m in enumerate(modes):
         transfer = np.zeros((2, 2 * len(modes)), complex)
-        transfer[:, 2 * i : 2 * i + 2] = EYE
+        g_phase = np.exp(-1j * (2 * m.p + abs(m.ell) + 1) * dpsi_init) if gouy_enabled else 1.0
+        transfer[:, 2 * i : 2 * i + 2] = g_phase * EYE
         frontier[Ray(src.x + dx, src.y + dy, src.z, direction, m, path=path)] = transfer
     air_ps = air / C_UM_PS
     delays = {r: (air_ps + r.m.t * width, air_ps + r.m.t * width) for r in frontier}
@@ -302,6 +320,20 @@ def _trace(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_d
                     flight_ps = (air + 1000 * (group_mm + stage)) / C_UM_PS + extra
                     a *= np.exp(2j * np.pi * m.f * spacing * flight_ps * 1e-3)
                 is_bs = bool(comp and comp.type == T.BS)
+                q_next = out_path.q_mm
+                if gouy_enabled and q_next is not None:
+                    f_mm = (
+                        float(params[name].get("focal_length_mm", 100.0))
+                        if (comp and comp.type == T.LENS)
+                        else None
+                    )
+                    q_adv, dpsi_step = gouy_abcd_step(
+                        q_next,
+                        distance_mm=air / 1000.0 + stage,
+                        focal_length_mm=f_mm,
+                    )
+                    a *= np.exp(-1j * (2 * mode.p + abs(mode.ell) + 1) * dpsi_step)
+                    q_next = complex(round(q_adv.real, 6), round(q_adv.imag, 6))
                 nxt = nxt._replace(
                     clock_error_ps=offset + residual_um / C_UM_PS,
                     path=out_path._replace(
@@ -309,6 +341,7 @@ def _trace(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_d
                         material_opl_um=path.material_opl_um + 1000 * phase_mm,
                         group_material_um=path.group_material_um + 1000 * group_mm + residual_um,
                         splitter_count=path.splitter_count + int(is_bs),
+                        q_mm=q_next,
                     ),
                 )
                 weight = (

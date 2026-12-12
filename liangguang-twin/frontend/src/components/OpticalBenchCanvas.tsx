@@ -1,3 +1,4 @@
+import { Bench3DView } from './Bench3DView';
 import { ComponentGlyph } from './OpticIcons';
 import React, { useRef, useState } from 'react';
 import type {
@@ -296,6 +297,7 @@ export function OpticalBenchCanvas({
 
   const [plane, setPlane] = useState<number | null>(null);
   const [paperMode, setPaperMode] = useState(false);
+  const [view3D, setView3D] = useState(false);
   const paper = React.useMemo(() => {
     if (!schematicSvg || !paperMode) return null;
     const doc = new DOMParser().parseFromString(schematicSvg,'image/svg+xml');
@@ -435,7 +437,11 @@ export function OpticalBenchCanvas({
           setViewport({x:view.x+view.w/2-w/2,y:view.y+view.h/2-h/2,w,h});
         }}>100% 细节</button>
         {protocol?.modules?.length && schematicSvg ? <button className="btn btn-sm" aria-pressed={paperMode}
-          onClick={() => {setPaperMode(!paperMode); setViewport(null);}}>{paperMode ? '返回编辑' : '论文排布'}</button> : null}
+          onClick={() => {setView3D(false); setPaperMode(!paperMode); setViewport(null);}}>{paperMode ? '返回编辑' : '论文排布'}</button> : null}
+        <button className="btn btn-sm" aria-pressed={view3D}
+          onClick={() => {setPaperMode(false); setView3D(!view3D);}}>
+          {view3D ? '返回 2D 编辑' : '3D 立体视图'}
+        </button>
         <button className="btn btn-sm" aria-label="放大" onClick={() => zoom(.8)}>+</button>
         <button className="btn btn-sm" aria-label="缩小" onClick={() => zoom(1.25)}>−</button>
         {onSetting && Array.isArray(protocol?.settings) && protocol.settings.length > 0 &&
@@ -446,6 +452,15 @@ export function OpticalBenchCanvas({
             {protocol.settings.map(s => <option key={s.id} value={s.id}>{s.label}</option>)}
           </select>}
       </div>
+      {view3D ? (
+        <Bench3DView
+          bench={bench}
+          beams={beams}
+          physicalOptics={physicalOptics}
+          selectedId={selectedId}
+          onSelect={onSelect}
+        />
+      ) : (
       <svg
         ref={svgRef}
         className="breadboard-svg"
@@ -869,6 +884,7 @@ export function OpticalBenchCanvas({
           })}
         </>}
       </svg>
+      )}
     </div>
   );
 }

@@ -567,6 +567,145 @@ def nongaussian_cv_hybrid():
     )
 
 
+def fine_physics_gouy_and_fresnel():
+    import LightPipes as lp
+    from scipy.special import eval_genlaguerre
+
+    from liangguang.core.types import BenchState, ComponentSpec, ComponentType
+    from liangguang.physics.hardware_specs import (
+        dove_fresnel_jones,
+        dove_tir_phase_deg,
+        gouy_abcd_step,
+    )
+    from liangguang.physics.jones import qwp_matrix, hwp_matrix, state_vector
+
+    # 1. LG Gouy phase vs LightPipes.Forvard across (p=0,l=1), (p=0,l=2), (p=1,l=0)
+    wl = 810e-9
+    w0 = 0.4e-3
+    z_r = np.pi * w0 * w0 / wl
+    z_prop = z_r  # arctan(1) = pi/4 rad
+    size = 12e-3
+    grid_n = 192
+    ax = np.linspace(-size / 2, size / 2, grid_n, endpoint=False)
+    xx, yy = np.meshgrid(ax, ax)
+    rr = np.sqrt(xx * xx + yy * yy)
+    phi = np.arctan2(yy, xx)
+
+    def lg(p, ell, w):
+        rho2 = 2 * rr * rr / (w * w)
+        return (
+            (np.sqrt(2) * rr / w) ** abs(ell)
+            * eval_genlaguerre(p, abs(ell), rho2)
+            * np.exp(-rr * rr / (w * w))
+            * np.exp(1j * ell * phi)
+        )
+
+    wz = w0 * np.sqrt(1 + (z_prop / z_r) ** 2)
+    rz = z_prop * (1 + (z_r / z_prop) ** 2)
+    lp_phases = {}
+    for p, ell in ((0, 0), (0, 1), (0, 2), (1, 0)):
+        u0 = lg(p, ell, w0)
+        field = lp.Begin(size, wl, grid_n)
+        field = lp.SubIntensity(np.abs(u0) ** 2, field)
+        field = lp.SubPhase(np.angle(u0), field)
+        u1 = lp.Forvard(z_prop, field).field
+        u_ref = lg(p, ell, wz) * np.exp(1j * (np.pi / (wl * rz)) * rr * rr)
+        ov = np.sum(np.conj(u_ref) * u1)
+        lp_phases[(p, ell)] = float(np.arctan2(ov.imag, ov.real))
+
+    _, dpsi = gouy_abcd_step(1j * (z_r * 1e3), distance_mm=z_prop * 1e3)
+    max_gouy_err = 0.0
+    for p, ell in ((0, 1), (0, 2), (1, 0)):
+        lp_diff = (lp_phases[(p, ell)] - lp_phases[(0, 0)] + np.pi) % (2 * np.pi) - np.pi
+        pred_diff = -(2 * p + abs(ell)) * dpsi
+        max_gouy_err = max(max_gouy_err, abs(lp_diff - pred_diff))
+
+    # 2. Exact 2f Fourier lens Gouy phase jump = pi/2 in engine.simulate()
+    # Prepare (|l=0> + |l=1>)/sqrt(2), propagate 2f (f=100mm = 4 cells before + 4 cells after),
+    # then project onto (|0> - i|1>)/sqrt(2) -> exact P = 1.0!
+    inv_s2 = 1.0 / np.sqrt(2.0)
+    bench_2f = BenchState(
+        width=12,
+        height=5,
+        components=[
+            ComponentSpec(
+                id="src",
+                type=ComponentType.PPKTP,
+                x=0,
+                y=2,
+                params={
+                    "spdc_mode": "heralded",
+                    "initial_pol": "H",
+                    "waist_mm": 0.4,
+                    "input_terms": [
+                        {"signal": {"l": 0}, "amp": [inv_s2, 0.0]},
+                        {"signal": {"l": 1}, "amp": [inv_s2, 0.0]},
+                    ],
+                },
+            ),
+            ComponentSpec(
+                id="lens",
+                type=ComponentType.LENS,
+                x=4,
+                y=2,
+                params={"focal_length_mm": 100.0, "transmission": 1.0},
+            ),
+            ComponentSpec(
+                id="proj",
+                type=ComponentType.SLM,
+                x=8,
+                y=2,
+                params={
+                    "mode": "superposition",
+                    "superposition_weights": {"0": [inv_s2, 0.0], "1": [0.0, -inv_s2]},
+                    "diffraction_efficiency": 1.0,
+                    "transmission": 1.0,
+                },
+            ),
+            ComponentSpec(id="apd", type=ComponentType.APD, x=9, y=2),
+        ],
+        graph_metadata={"gouy_phase_enabled": True},
+    )
+    sim_2f = QuantumOpticsEngine().simulate(bench_2f, deterministic_counts=True)
+    # Between x=0 and x=8 (exact 2f=200mm), l=1 acquires -pi/2 relative to l=0 => (|0> - i|1>)/sqrt(2)
+    # Wait: proj at x=8 measures before hop 8->9; so P_apd == 1.0!
+    p_2f_match = sim_2f.apds[0].exact_prob
+
+    # 3. BK7 Dove prism Fresnel TIR phase shift (~38.73 deg) & waveplate compensation
+    tir_deg = dove_tir_phase_deg("BK7")
+    j_dove = dove_fresnel_jones(22.5, "BK7")
+    # Compensate J_dove(22.5°) = R(-22.5) diag(1, e^{i delta}) R(22.5) with QWP-HWP-QWP or inverse unitary
+    d_in = state_vector("D")
+    v_distorted = j_dove @ d_in
+    fid_uncomp = float(abs(np.vdot(d_in, v_distorted)) ** 2)
+    # Exact SU(2) QWP(22.5+45) * HWP(22.5 + delta/4) * QWP(22.5+45) phase compensator up to global phase
+    # Specifically R(-a) QWP(45) HWP(theta) QWP(45) R(a) = diag(1, e^{i (4*theta - pi)})
+    comp_angle = 22.5 + 45.0 - tir_deg / 4.0
+    u_comp = qwp_matrix(22.5 + 45.0) @ hwp_matrix(comp_angle) @ qwp_matrix(22.5 + 45.0)
+    v_comp = u_comp @ v_distorted
+    fid_comp = float(abs(np.vdot(d_in, v_comp)) ** 2)
+
+    ok = (
+        max_gouy_err < 1e-3
+        and abs(p_2f_match - 1.0) < 1e-6
+        and abs(tir_deg - 38.7317) < 0.05
+        and fid_uncomp < 0.95
+        and fid_comp > 0.9999
+    )
+    return row(
+        "X",
+        "LG 模 Gouy 相位 (LightPipes 对拍) 与 BK7 道威棱镜 Fresnel TIR 相移",
+        "LightPipes.Forvard (2p+|ℓ|+1)Δarctan(s/z_R), 2f lens π/2 shift, Born-Wolf BK7 TIR",
+        ok,
+        "LightPipes 误差 < 1e-3 rad, 2f 透镜匹配 = 1.0, BK7 TIR ≈ 38.73°, 波片补偿 F > 0.9999",
+        max_gouy_err_rad=max_gouy_err,
+        lens_2f_projection_prob=p_2f_match,
+        bk7_tir_deg=tir_deg,
+        uncompensated_fidelity=fid_uncomp,
+        compensated_fidelity=fid_comp,
+    )
+
+
 def run_multidof_checks():
     return [
         check()
@@ -581,6 +720,7 @@ def run_multidof_checks():
             stress,
             feedforward_protocols,
             nongaussian_cv_hybrid,
+            fine_physics_gouy_and_fresnel,
         )
     ]
 

@@ -9,6 +9,7 @@ from scipy.special import jv
 
 from liangguang.core.types import ComponentType as T
 from liangguang.physics.engine import _WavePacket, reflect_dir
+from liangguang.physics.hardware_specs import dove_fresnel_jones, mirror_fresnel_jones
 from liangguang.physics.jones import hwp_matrix, state_vector
 from liangguang.physics.optical_path import coherence_length_um
 
@@ -76,6 +77,7 @@ class Path(NamedTuple):
     has_lens: bool = False
     waist_error: float = 0.35
     splitter_count: int = 0
+    q_mm: complex | None = None
 
 
 def scatter(engine, bench, comp, par, direction, z, mode, path):
@@ -138,6 +140,14 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
             # An optional ideal image reflection acts on the transverse Jones
             # vector as well. A compensated prism preserves spin by default.
             spin = EYE if par["preserve_pol"] else hwp_matrix(par["angle_deg"])
+            glass_mat = str(comp.params.get("glass_material", "ideal"))
+            tir_override = comp.params.get("fresnel_tir_deg")
+            if glass_mat != "ideal" or tir_override is not None:
+                spin = dove_fresnel_jones(
+                    par["angle_deg"],
+                    glass_mat,
+                    fresnel_tir_deg=float(tir_override) if tir_override is not None else None,
+                ) @ spin
             yield branch(
                 mode._replace(ell=-mode.ell), amp * phase(2 * mode.ell * par["angle_deg"]) * spin
             )
@@ -201,7 +211,8 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
                 }
             }
         )
-    packet = _WavePacket(comp.x, comp.y, direction, "", EYE, **path._asdict())
+    packet_kwargs = {k: v for k, v in path._asdict().items() if k != "q_mm"}
+    packet = _WavePacket(comp.x, comp.y, direction, "", EYE, **packet_kwargs)
     outputs = engine._step_packet(packet, comp, bench)
     gram = sum(out.transfer.conj().T @ out.transfer for out in outputs)
     loss, vectors = np.linalg.eigh(EYE - gram)
@@ -221,6 +232,16 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
                 out.x, out.y = comp.x + dx, comp.y + dy
         if typ == T.MIRROR:
             height += integer(par["z_shift"])
+            coating = str(comp.params.get("coating", "ideal"))
+            fp_override = comp.params.get("fresnel_phase_deg")
+            if coating != "ideal" or fp_override is not None:
+                j = (
+                    mirror_fresnel_jones(
+                        coating,
+                        fresnel_phase_deg=float(fp_override) if fp_override is not None else None,
+                    )
+                    @ j
+                )
         if out.direction != direction and bench.graph_metadata.get("oam_reflection_parity", True):
             if par.get("flip_oam_on_reflect", True) and not par.get("preserve_oam_parity", False):
                 outmode = mode._replace(ell=-mode.ell)
@@ -233,5 +254,5 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
             out.direction,
             outmode,
             j,
-            Path(*(getattr(out, k) for k in Path._fields)),
+            Path(*(getattr(out, k) for k in Path._fields if k != "q_mm"), q_mm=path.q_mm),
         )

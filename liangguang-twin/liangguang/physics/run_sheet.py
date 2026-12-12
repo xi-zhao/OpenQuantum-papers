@@ -12,6 +12,7 @@ from liangguang.physics._mount_layout import PLACEHOLDER
 from liangguang.physics._protocol_tables import add_protocol_tables
 from liangguang.physics.readiness import STAGES, numerical_checks, update_readiness
 from liangguang.physics.engine import QuantumOpticsEngine
+from liangguang.physics.hardware_specs import build_wiring_manifest, hardware_spec_for
 from liangguang.physics.layout import (
     compile_blueprint,
     render_tiled_physical_mm_pages,
@@ -153,14 +154,20 @@ def _compile(bench, board_size_mm, engine):
         c = base.get_component(o.logical_node_ids[0])
         role = roles.get(o.physical_id, "fixed")
         angle = c.params.get("angle_deg", 0) if c.type.value in ("HWP", "QWP") else None
+        spec = hardware_spec_for(c.type)
         hardware.append(
             dict(
                 **o.model_dump(mode="json"),
                 role=role,
                 angle_deg=angle,
                 adjustable_range_deg=[0, 180] if role == "adjustable" else None,
+                vendor_ref=spec["vendor_ref"],
+                part_number=spec["part_number"],
+                mount_part=spec["mount_part"],
+                interface_kind=spec["interface_kind"],
             )
         )
+    sheet["wiring_manifest"] = build_wiring_manifest(base, layout)
     sheet["checkpoints"] = [c.model_dump() for c in sorted(protocol.checkpoints, key=lambda c: c.order)]
     sheet["readouts"] = protocol.readouts.model_dump()
     engine = engine or QuantumOpticsEngine(intensity_cutoff=0)
@@ -383,6 +390,53 @@ def render_run_sheet(sheet, fmt):
             for o in sheet["hardware"]
         ],
     )
+    wiring = sheet.get("wiring_manifest") or {}
+    if wiring:
+        heading("器件料号与光纤/RF/触发接线表")
+        if sheet["hardware"]:
+            table(
+                ["物号", "参考厂商", "典型型号 / 料号", "推荐装夹支架", "接口类别"],
+                [
+                    (
+                        o["physical_id"],
+                        o.get("vendor_ref", "—"),
+                        o.get("part_number", "—"),
+                        o.get("mount_part", "—"),
+                        o.get("interface_kind", "free_space_m6"),
+                    )
+                    for o in sheet["hardware"]
+                ],
+            )
+        if wiring.get("fiber_patch_cords"):
+            table(
+                ["光纤端点", "器件", "跳线规格", "用途"],
+                [
+                    (f["endpoint"], f["type"], f["cable_spec"], f["role"])
+                    for f in wiring["fiber_patch_cords"]
+                ],
+            )
+        if wiring.get("rf_and_clock_cables"):
+            table(
+                ["RF/TTL 端点", "同轴/控制线缆", "对接仪器", "信号参数"],
+                [
+                    (r["endpoint"], r["cable_type"], r["destination"], r["signal_spec"])
+                    for r in wiring["rf_and_clock_cables"]
+                ],
+            )
+        if wiring.get("feedforward_trigger_links"):
+            table(
+                ["前馈规则", "协议", "触发探测器", "受控调制器", "总线与因果预算"],
+                [
+                    (
+                        lk["rule_id"],
+                        lk["protocol"],
+                        ", ".join(lk["from_detectors"]),
+                        ", ".join(lk["to_modulators"]),
+                        f"{lk['cable_type']} · {lk['timing_budget']}",
+                    )
+                    for lk in wiring["feedforward_trigger_links"]
+                ],
+            )
     heading("分段装调验收")
     for cp in sheet["checkpoints"]:
         para(
