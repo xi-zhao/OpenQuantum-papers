@@ -455,7 +455,7 @@ _ALIGNMENT = {
     entanglement_swapping_ff: [
         (
             "纠缠交换 BSM 与前馈同步",
-            "对齐两路独立 Bell 源到达时刻，标定中继 BSM 触发到光子 4 电光开关延迟",
+            "在单 PPKTP 触发-前馈代理台面上标定 BSM 触发到光子 4 电光开关延迟（实体全四光子交换需外接两路独立同步 Bell 源）",
             "因果余量与切换效率",
             "75 ns 光纤延迟覆盖 50 ns 电学响应",
         ),
@@ -566,14 +566,14 @@ def landmark(circuit, title):
         ]
     elif circuit is teleportation_ff:
         protocol["settings"] = [
-            setting("on_time_D", "准时前馈 · |D⟩（75 ns ≥ 50 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="D")}),
-            setting("on_time_R", "准时前馈 · |R⟩（75 ns ≥ 50 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="R")}),
-            setting("late_ff_D", "超延迟对照 · |D⟩（20 ns < 50 ns）", {"ff_buffer": dict(delay_ns=20.0), "s": dict(teleport_input_state="D")}),
+            setting("on_time_D", "长缓冲前馈 · |D⟩（上游缓冲 75 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="D")}),
+            setting("on_time_R", "长缓冲前馈 · |R⟩（上游缓冲 75 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="R")}),
+            setting("late_ff_D", "短缓冲对照 · |D⟩（上游缓冲 20 ns）", {"ff_buffer": dict(delay_ns=20.0), "s": dict(teleport_input_state="D")}),
         ]
     elif circuit is entanglement_swapping_ff:
         protocol["settings"] = [
-            setting("on_time_swap", "准时前馈（75 ns ≥ 50 ns）", {"swap_buffer": dict(delay_ns=75.0)}),
-            setting("late_swap", "超延迟对照（20 ns < 50 ns）", {"swap_buffer": dict(delay_ns=20.0)}),
+            setting("on_time_swap", "长缓冲前馈（上游缓冲 75 ns）", {"swap_buffer": dict(delay_ns=75.0)}),
+            setting("late_swap", "短缓冲对照（上游缓冲 20 ns）", {"swap_buffer": dict(delay_ns=20.0)}),
         ]
     elif circuit is nongaussian_cat_subtraction:
         protocol["settings"] = [

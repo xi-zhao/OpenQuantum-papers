@@ -539,13 +539,16 @@ def build_wiring_manifest(bench: BenchState, layout: Any = None) -> dict[str, An
             rule = cfg["rule"]
             buf = float(rule.fiber_buffer_delay_ns)
             lat = float(rule.electronic_latency_ns)
-            margin = buf - lat
+            target_arr = float(cfg["target_arrival_ns"])
+            trig_arr = float(cfg["trigger_arrival_ns"])
+            margin = target_arr - (trig_arr + lat)
             status = (
                 "ready"
                 if (
                     not cfg["missing_triggers"]
                     and not cfg["missing_targets"]
                     and cfg["has_active_buffer"]
+                    and cfg["target_arm_reachable"]
                     and margin >= -1e-12
                 )
                 else "incomplete"
@@ -560,10 +563,13 @@ def build_wiring_manifest(bench: BenchState, layout: Any = None) -> dict[str, An
                     "missing_modulators": list(cfg["missing_targets"]),
                     "resolved_buffer_id": cfg["resolved_buffer_id"],
                     "status": status,
+                    "target_arrival_ns": round(target_arr, 6),
+                    "trigger_arrival_ns": round(trig_arr, 6),
                     "timing_margin_ns": round(margin, 6),
                     "cable_type": "超低延迟 SMA/LVDS FPGA 逻辑前馈总线",
                     "timing_budget": (
-                        f"缓冲 {buf:.1f} ns vs 电学总延迟 {lat:.1f} ns (余量 {margin:+.1f} ns)"
+                        f"目标到达 {target_arr:.3f} ns (上游缓冲 {buf:.1f} ns) vs "
+                        f"触发到达 {trig_arr:.3f} ns + 电学延迟 {lat:.1f} ns (余量 {margin:+.3f} ns)"
                     ),
                 }
             )
