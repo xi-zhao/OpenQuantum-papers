@@ -671,15 +671,11 @@ def fine_physics_gouy_and_fresnel():
     # Wait: proj at x=8 measures before hop 8->9; so P_apd == 1.0!
     p_2f_match = sim_2f.apds[0].exact_prob
 
-    # 3. BK7 Dove prism Fresnel TIR phase shift (~38.73 deg) & waveplate compensation
     tir_deg = dove_tir_phase_deg("BK7")
     j_dove = dove_fresnel_jones(22.5, "BK7")
-    # Compensate J_dove(22.5°) = R(-22.5) diag(1, e^{i delta}) R(22.5) with QWP-HWP-QWP or inverse unitary
     d_in = state_vector("D")
     v_distorted = j_dove @ d_in
     fid_uncomp = float(abs(np.vdot(d_in, v_distorted)) ** 2)
-    # Exact SU(2) QWP(22.5+45) * HWP(22.5 + delta/4) * QWP(22.5+45) phase compensator up to global phase
-    # Specifically R(-a) QWP(45) HWP(theta) QWP(45) R(a) = diag(1, e^{i (4*theta - pi)})
     comp_angle = 22.5 + 45.0 - tir_deg / 4.0
     u_comp = qwp_matrix(22.5 + 45.0) @ hwp_matrix(comp_angle) @ qwp_matrix(22.5 + 45.0)
     v_comp = u_comp @ v_distorted
@@ -688,16 +684,16 @@ def fine_physics_gouy_and_fresnel():
     ok = (
         max_gouy_err < 1e-3
         and abs(p_2f_match - 1.0) < 1e-6
-        and abs(tir_deg - 38.7317) < 0.05
-        and fid_uncomp < 0.95
+        and abs(tir_deg - 25.0081) < 0.05
+        and fid_uncomp < 0.98
         and fid_comp > 0.9999
     )
     return row(
         "X",
         "LG 模 Gouy 相位 (LightPipes 对拍) 与 BK7 道威棱镜 Fresnel TIR 相移",
-        "LightPipes.Forvard (2p+|ℓ|+1)Δarctan(s/z_R), 2f lens π/2 shift, Born-Wolf BK7 TIR",
+        "LightPipes.Forvard (2p+|ℓ|+1)Δarctan(s/z_R), 2f lens π/2 shift, Snell-refracted BK7 TIR",
         ok,
-        "LightPipes 误差 < 1e-3 rad, 2f 透镜匹配 = 1.0, BK7 TIR ≈ 38.73°, 波片补偿 F > 0.9999",
+        "LightPipes 误差 < 1e-3 rad, 2f 透镜匹配 = 1.0, BK7 内角 TIR ≈ 25.01°, 波片补偿 F > 0.9999",
         max_gouy_err_rad=max_gouy_err,
         lens_2f_projection_prob=p_2f_match,
         bk7_tir_deg=tir_deg,

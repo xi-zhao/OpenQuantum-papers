@@ -137,17 +137,25 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
             else:
                 raise ValueError("Unknown SLM mode")
         elif typ == T.DOVE:
-            # An optional ideal image reflection acts on the transverse Jones
-            # vector as well. A compensated prism preserves spin by default.
             spin = EYE if par["preserve_pol"] else hwp_matrix(par["angle_deg"])
             glass_mat = str(comp.params.get("glass_material", "ideal"))
             tir_override = comp.params.get("fresnel_tir_deg")
+            ar_coated = bool(comp.params.get("ar_coated", True))
             if glass_mat != "ideal" or tir_override is not None:
-                spin = dove_fresnel_jones(
-                    par["angle_deg"],
-                    glass_mat,
-                    fresnel_tir_deg=float(tir_override) if tir_override is not None else None,
-                ) @ spin
+                spin = (
+                    dove_fresnel_jones(
+                        par["angle_deg"],
+                        glass_mat,
+                        fresnel_tir_deg=float(tir_override) if tir_override is not None else None,
+                        ar_coated=ar_coated,
+                    )
+                    @ spin
+                )
+            gram_d = spin.conj().T @ spin
+            loss_d, vecs_d = np.linalg.eigh(EYE - gram_d)
+            if float(np.max(loss_d)) > 1e-14:
+                j_loss = amp * ((vecs_d * np.sqrt(np.maximum(0.0, loss_d))) @ vecs_d.conj().T)
+                yield branch(j=j_loss, port="absorption_loss")
             yield branch(
                 mode._replace(ell=-mode.ell), amp * phase(2 * mode.ell * par["angle_deg"]) * spin
             )

@@ -94,11 +94,10 @@ def test_gouy_abcd_2f_lens_and_free_space_engine():
 
 
 def test_fresnel_mirror_and_bk7_dove_polarization_shifts():
-    # Born & Wolf TIR at 45 deg for BK7 (n=1.5106) and fused silica (n=1.4531)
     tir_bk7 = dove_tir_phase_deg("BK7")
     tir_fs = dove_tir_phase_deg("fused_silica")
-    assert tir_bk7 == pytest.approx(38.7317, abs=0.05)
-    assert tir_fs == pytest.approx(25.8833, abs=0.05)
+    assert tir_bk7 == pytest.approx(25.0081, abs=0.05)
+    assert tir_fs == pytest.approx(22.4833, abs=0.05)
     assert dove_tir_phase_deg("ideal") == 0.0
 
     # Protected silver mirror shifts |D> -> elliptical Stokes s3 != 0; ideal mirror keeps |D> (s2 = 1)
@@ -132,7 +131,7 @@ def test_fresnel_mirror_and_bk7_dove_polarization_shifts():
         ],
     )
     sim_dove = eng.simulate(dove_bench, deterministic_counts=True)
-    assert abs(sim_dove.apds[0].stokes.s3) > 0.40  # Strong elliptical polarization distortion from TIR
+    assert abs(sim_dove.apds[0].stokes.s3) == pytest.approx(0.298926, abs=1e-3)
 
     # Verify QWP-HWP-QWP exact compensation restores |D> fidelity > 0.9999
     j_d = dove_fresnel_jones(22.5, "BK7")
