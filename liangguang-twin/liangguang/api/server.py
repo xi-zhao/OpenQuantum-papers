@@ -444,6 +444,12 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     def dof_capabilities():
         return dof.capabilities()
 
+    @app.get("/api/hardware-catalog")
+    def hardware_catalog():
+        from liangguang.physics.hardware_specs import HARDWARE_CATALOG
+
+        return {k.value: v for k, v in HARDWARE_CATALOG.items()}
+
     @app.post("/api/physics/multidof")
     def simulate_multidof(req: dof.MultiExperiment):
         return explore(dof.experiment, req)
