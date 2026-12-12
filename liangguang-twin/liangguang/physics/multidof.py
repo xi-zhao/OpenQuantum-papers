@@ -302,16 +302,17 @@ def _trace(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_d
                         if turn + 1 < steps
                         else nxt._replace(turn=0)
                     )
-                phase_mm = group_mm = stage = extra = 0.0
+                phase_mm = group_mm = stage = extra = buffer_ps = 0.0
                 if comp:
                     displaced = comp.type == T.BD and (height != z or (dx, dy) != d.delta())
                     phase_mm, group_mm = material_paths_mm(comp, displaced)
                     if comp.type == T.MIRROR:
                         stage = mirror_delay_mm(comp)
-                    if comp.type == T.DELAY_LINE and (
-                        m.t != mode.t or params[name]["pol_selective"] == "all"
-                    ):
-                        extra = params[name]["delay_ps"]
+                    if comp.type == T.DELAY_LINE:
+                        if "delay_ns" in comp.params and int(params[name].get("delay_bins", 1)) == 0:
+                            buffer_ps = float(comp.params["delay_ns"]) * 1000.0
+                        elif m.t != mode.t or params[name]["pol_selective"] == "all":
+                            extra = float(params[name]["delay_ps"])
                 # The source late pulse is emitted one clock tick later.
                 # delay_line.phase_deg already specifies the carrier phase.
                 residual_um = C_UM_PS * (extra - (mode.t - m.t) * width)
@@ -350,7 +351,7 @@ def _trace(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_d
                     else 1.0
                 )
                 if arrival_delays is not None:
-                    group_ps = air_ps + 1000 * (group_mm + stage) / C_UM_PS + extra
+                    group_ps = air_ps + 1000 * (group_mm + stage) / C_UM_PS + extra + buffer_ps
                     lo, hi = delays[ray]
                     _merge_interval(next_delays, nxt, lo + group_ps, hi + group_ps)
                 if weight < 1:
@@ -751,7 +752,11 @@ def simulate_multidof_bench(
             c.id: (
                 [material_paths_mm(c, i)[1] / 0.299792458 for i in (False, True)]
                 if c.type == T.BD
-                else params[c.id]["delay_ps"]
+                else (
+                    float(c.params["delay_ns"]) * 1000.0
+                    if "delay_ns" in c.params and int(params[c.id].get("delay_bins", 1)) == 0
+                    else float(params[c.id]["delay_ps"])
+                )
             )
             for c in bench.components
             if c.type in (T.BD, T.DELAY_LINE)

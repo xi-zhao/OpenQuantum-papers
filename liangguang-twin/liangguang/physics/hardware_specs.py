@@ -447,23 +447,42 @@ def build_wiring_manifest(bench: BenchState, layout: Any = None) -> dict[str, An
                 }
             )
 
-    # Feed-forward classical causal trigger paths
-    ff_meta = bench.graph_metadata.get("feedforward")
-    if isinstance(ff_meta, dict):
-        trigs = ff_meta.get("trigger_detectors") or []
-        targets = ff_meta.get("target_component_ids") or []
-        lat = ff_meta.get("electronic_latency_ns", 50.0)
-        buf = ff_meta.get("fiber_buffer_delay_ns", 75.0)
-        ff_links.append(
-            {
-                "rule_id": ff_meta.get("rule_id", "ff_rule"),
-                "protocol": ff_meta.get("protocol", "custom"),
-                "from_detectors": list(trigs),
-                "to_modulators": list(targets),
-                "cable_type": "超低延迟 SMA/LVDS FPGA 逻辑前馈总线",
-                "timing_budget": f"缓冲 {buf} ns vs 电学总延迟 {lat} ns (余量 {float(buf) - float(lat):+.1f} ns)",
-            }
-        )
+    if bench.graph_metadata.get("feedforward"):
+        from liangguang.physics.feedforward import resolve_feedforward_bench_config
+
+        cfg = resolve_feedforward_bench_config(bench)
+        if cfg is not None:
+            rule = cfg["rule"]
+            buf = float(rule.fiber_buffer_delay_ns)
+            lat = float(rule.electronic_latency_ns)
+            margin = buf - lat
+            status = (
+                "ready"
+                if (
+                    not cfg["missing_triggers"]
+                    and not cfg["missing_targets"]
+                    and cfg["has_active_buffer"]
+                    and margin >= -1e-12
+                )
+                else "incomplete"
+            )
+            ff_links.append(
+                {
+                    "rule_id": rule.rule_id,
+                    "protocol": rule.protocol,
+                    "from_detectors": list(cfg["present_triggers"]),
+                    "missing_detectors": list(cfg["missing_triggers"]),
+                    "to_modulators": list(cfg["present_targets"]),
+                    "missing_modulators": list(cfg["missing_targets"]),
+                    "resolved_buffer_id": cfg["resolved_buffer_id"],
+                    "status": status,
+                    "timing_margin_ns": round(margin, 6),
+                    "cable_type": "超低延迟 SMA/LVDS FPGA 逻辑前馈总线",
+                    "timing_budget": (
+                        f"缓冲 {buf:.1f} ns vs 电学总延迟 {lat:.1f} ns (余量 {margin:+.1f} ns)"
+                    ),
+                }
+            )
 
     return {
         "free_space_stations": free_space,

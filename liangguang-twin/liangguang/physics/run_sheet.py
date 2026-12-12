@@ -252,6 +252,11 @@ def _compile(bench, board_size_mm, engine):
                     message=f"OPL {audit['opl_status']}, missing pairs {missing}, arm mismatch {wrong_arms}, truncated {trace.get('truncated', False)}",
                 )
             )
+        ff_wiring = (
+            build_wiring_manifest(trial, layout).get("feedforward_trigger_links")
+            if trial.graph_metadata.get("feedforward")
+            else None
+        )
         sheet["settings"].append(
             dict(
                 id=sid,
@@ -265,6 +270,14 @@ def _compile(bench, board_size_mm, engine):
                 integration_time_s=integration,
                 delta_opl_um=audit["max_total_mismatch_um"],
                 opl_status=audit["opl_status"],
+                **(
+                    {
+                        "wiring_timing_margin_ns": ff_wiring[0]["timing_margin_ns"],
+                        "wiring_timing_budget": ff_wiring[0]["timing_budget"],
+                    }
+                    if ff_wiring
+                    else {}
+                ),
                 **({"multidof": sim.multidof} if sim.multidof else {}),
                 singles=singles,
                 coincidences=coincidences,

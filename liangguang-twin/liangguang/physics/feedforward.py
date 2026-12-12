@@ -45,14 +45,14 @@ class FeedForwardRule(BaseModel):
     """Declarative classical feed-forward rule attached to BenchState.graph_metadata['feedforward']."""
 
     rule_id: str = "ff_rule_1"
-    protocol: Literal[
-        "teleportation", "entanglement_swapping", "mbqc_cluster", "custom"
-    ] = "teleportation"
+    protocol: Literal["teleportation", "entanglement_swapping", "mbqc_cluster"] = "teleportation"
     trigger_detectors: list[str] = Field(default_factory=list)
     target_component_ids: list[str] = Field(default_factory=list)
+    buffer_component_id: str | None = None
     outcome_actions: dict[str, dict[str, dict[str, Any]]] = Field(default_factory=dict)
     electronic_latency_ns: float = Field(default=50.0, ge=0.0)
     fiber_buffer_delay_ns: float = Field(default=75.0, ge=0.0)
+    stage_buffer_delays_ns: list[float] | None = None
     fiber_loss_db_per_km: float = Field(default=0.2, ge=0.0)
     buffer_loss_db: float | None = Field(default=None, ge=0.0)
     switching_efficiency: float = Field(default=1.0, ge=0.0, le=1.0)
@@ -72,6 +72,7 @@ class FeedForwardBranchResult(BaseModel):
     probability: float
     correction_label: str
     applied_actions: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    commanded_actions: dict[str, dict[str, Any]] = Field(default_factory=dict)
     branch_fidelity: float
     branch_concurrence: float | None = None
     branch_purity: float
@@ -84,6 +85,14 @@ class FeedForwardSummary(BaseModel):
     rule_id: str
     enabled: bool
     causal_on_time: bool
+    evaluation_scope: Literal["ideal_protocol", "bench_gated_protocol"] = "ideal_protocol"
+    bench_ready: bool = True
+    bench_diagnostics: list[str] = Field(default_factory=list)
+    trigger_signal_hz: float | None = None
+    output_signal_hz: float | None = None
+    resolved_buffer_id: str | None = None
+    stage_causal_margins_ns: list[float] | None = None
+    ideal_protocol: dict[str, Any] | None = None
     electronic_latency_ns: float
     fiber_buffer_delay_ns: float
     timing_margin_ns: float
@@ -187,6 +196,29 @@ def _rz(angle_rad: float) -> np.ndarray:
     )
 
 
+def _validate_physical_ff_params(
+    *,
+    electronic_latency_ns: float,
+    fiber_buffer_delay_ns: float,
+    fiber_loss_db_per_km: float,
+    buffer_loss_db: float | None,
+    switching_efficiency: float,
+    trigger_error_prob: float,
+) -> None:
+    if electronic_latency_ns < 0.0:
+        raise ValueError(f"electronic_latency_ns must be >= 0, got {electronic_latency_ns}")
+    if fiber_buffer_delay_ns < 0.0:
+        raise ValueError(f"fiber_buffer_delay_ns must be >= 0, got {fiber_buffer_delay_ns}")
+    if fiber_loss_db_per_km < 0.0:
+        raise ValueError(f"fiber_loss_db_per_km must be >= 0, got {fiber_loss_db_per_km}")
+    if buffer_loss_db is not None and buffer_loss_db < 0.0:
+        raise ValueError(f"buffer_loss_db must be >= 0, got {buffer_loss_db}")
+    if not (0.0 <= switching_efficiency <= 1.0):
+        raise ValueError(f"switching_efficiency must be in [0, 1], got {switching_efficiency}")
+    if not (0.0 <= trigger_error_prob <= 1.0):
+        raise ValueError(f"trigger_error_prob must be in [0, 1], got {trigger_error_prob}")
+
+
 def _buffer_optics(
     fiber_buffer_delay_ns: float,
     electronic_latency_ns: float,
@@ -203,6 +235,46 @@ def _buffer_optics(
     )
     transmission = float(10.0 ** (-loss_db / 10.0))
     return causal_on_time, timing_margin_ns, buffer_length_m, loss_db, transmission
+
+
+def _resolve_outcome_pauli(
+    outcome_actions: dict[str, dict[str, dict[str, Any]]],
+    outcome_id: str,
+    target_comp_ids: list[str],
+    default_label: str,
+) -> str:
+    spec_by_comp = outcome_actions.get(outcome_id)
+    if not spec_by_comp:
+        return default_label
+    entry: dict[str, Any] | None = None
+    for cid in target_comp_ids:
+        if cid in spec_by_comp and isinstance(spec_by_comp[cid], dict):
+            entry = spec_by_comp[cid]
+            break
+    if entry is None:
+        first = next(iter(spec_by_comp.values()), None)
+        if isinstance(first, dict):
+            entry = first
+    if entry is None or "pauli" not in entry:
+        return default_label
+    label = str(entry["pauli"])
+    if label not in _PAULI_BY_LABEL:
+        raise ValueError(f"Unsupported Pauli action '{label}' for outcome '{outcome_id}'.")
+    return label
+
+
+def _branch_action_labels(
+    label: str,
+    actions: dict[str, dict[str, Any]],
+    *,
+    active: bool,
+    switching_efficiency: float,
+) -> tuple[str, dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    if not active:
+        return f"MISSED({label})", {}, actions
+    if switching_efficiency <= 0.0:
+        return f"UNSWITCHED({label})", {}, actions
+    return label, actions, actions
 
 
 def _apply_noisy_pauli_correction(
@@ -293,7 +365,10 @@ def _teleportation_single(
         prob = float(np.real(np.trace(rho_bob_unnorm)))
         rho_bob_raw = rho_bob_unnorm / max(prob, 1e-15)
 
-        corr_label = recovery_table[outcome_id]
+        default_label = recovery_table[outcome_id]
+        corr_label = _resolve_outcome_pauli(
+            outcome_actions, outcome_id, target_comp_ids, default_label
+        )
         rho_bob_corr = _apply_noisy_pauli_correction(
             rho_bob_raw,
             corr_label,
@@ -310,13 +385,17 @@ def _teleportation_single(
         actions = outcome_actions.get(
             outcome_id, _pauli_eom_action(target_comp_ids, corr_label)
         )
+        disp_label, applied, commanded = _branch_action_labels(
+            corr_label, actions, active=active, switching_efficiency=switching_efficiency
+        )
         branches.append(
             FeedForwardBranchResult(
                 outcome_id=outcome_id,
                 click_signature=click_sig,
                 probability=round(prob, 9),
-                correction_label=corr_label if active else f"MISSED({corr_label})",
-                applied_actions=actions if active else {},
+                correction_label=disp_label,
+                applied_actions=applied,
+                commanded_actions=commanded,
                 branch_fidelity=round(fid, 9),
                 branch_purity=round(pur, 9),
             )
@@ -341,6 +420,14 @@ def simulate_teleportation_ff(
     rule_id: str = "ff_teleportation",
 ) -> FeedForwardSummary:
     """Simulate active classical feed-forward quantum teleportation."""
+    _validate_physical_ff_params(
+        electronic_latency_ns=electronic_latency_ns,
+        fiber_buffer_delay_ns=fiber_buffer_delay_ns,
+        fiber_loss_db_per_km=fiber_loss_db_per_km,
+        buffer_loss_db=buffer_loss_db,
+        switching_efficiency=switching_efficiency,
+        trigger_error_prob=trigger_error_prob,
+    )
     causal_on_time, margin_ns, buf_len_m, loss_db, trans = _buffer_optics(
         fiber_buffer_delay_ns,
         electronic_latency_ns,
@@ -426,6 +513,14 @@ def simulate_entanglement_swapping_ff(
     rule_id: str = "ff_swapping",
 ) -> FeedForwardSummary:
     """Simulate 4-photon active feed-forward entanglement swapping: (1,2) & (3,4) -> (1,4)."""
+    _validate_physical_ff_params(
+        electronic_latency_ns=electronic_latency_ns,
+        fiber_buffer_delay_ns=fiber_buffer_delay_ns,
+        fiber_loss_db_per_km=fiber_loss_db_per_km,
+        buffer_loss_db=buffer_loss_db,
+        switching_efficiency=switching_efficiency,
+        trigger_error_prob=trigger_error_prob,
+    )
     causal_on_time, margin_ns, buf_len_m, loss_db, trans = _buffer_optics(
         fiber_buffer_delay_ns,
         electronic_latency_ns,
@@ -472,9 +567,10 @@ def simulate_entanglement_swapping_ff(
                 best_fid = f
                 best_label = lbl
 
+        corr_label = _resolve_outcome_pauli(actions_map, outcome_id, comp_ids, best_label)
         rho_14_corr = _apply_noisy_pauli_correction(
             rho_14_raw,
-            best_label,
+            corr_label,
             active=active,
             switching_efficiency=switching_efficiency,
             trigger_error_prob=trigger_error_prob,
@@ -486,14 +582,18 @@ def simulate_entanglement_swapping_ff(
         fid = _pure_state_fidelity(target_ket, rho_14_corr)
         conc = _wootters_concurrence(rho_14_corr)
         pur = float(np.real(np.trace(rho_14_corr @ rho_14_corr)))
-        actions = actions_map.get(outcome_id, _pauli_eom_action(comp_ids, best_label))
+        actions = actions_map.get(outcome_id, _pauli_eom_action(comp_ids, corr_label))
+        disp_label, applied, commanded = _branch_action_labels(
+            corr_label, actions, active=active, switching_efficiency=switching_efficiency
+        )
         branches.append(
             FeedForwardBranchResult(
                 outcome_id=outcome_id,
                 click_signature=click_sig,
                 probability=round(prob, 9),
-                correction_label=best_label if active else f"MISSED({best_label})",
-                applied_actions=actions if active else {},
+                correction_label=disp_label,
+                applied_actions=applied,
+                commanded_actions=commanded,
                 branch_fidelity=round(fid, 9),
                 branch_concurrence=round(conc, 9),
                 branch_purity=round(pur, 9),
@@ -535,6 +635,7 @@ def simulate_mbqc_cluster_ff(
     angles_deg: tuple[float, float, float] | list[float] = (30.0, 45.0, 60.0),
     electronic_latency_ns: float = 50.0,
     fiber_buffer_delay_ns: float = 75.0,
+    stage_buffer_delays_ns: tuple[float, float, float] | list[float] | None = None,
     buffer_loss_db: float | None = None,
     fiber_loss_db_per_km: float = 0.2,
     switching_efficiency: float = 1.0,
@@ -548,57 +649,93 @@ def simulate_mbqc_cluster_ff(
         raise ValueError("angles_deg must specify exactly 3 Euler angles [alpha, beta, gamma].")
     alpha, beta, gamma = (math.radians(float(a)) for a in angles_deg)
 
-    causal_on_time, margin_ns, buf_len_m, loss_db, trans = _buffer_optics(
-        fiber_buffer_delay_ns,
-        electronic_latency_ns,
-        fiber_loss_db_per_km,
-        buffer_loss_db,
-    )
-    active = bool(enabled and causal_on_time)
+    if stage_buffer_delays_ns is not None:
+        if len(stage_buffer_delays_ns) != 3:
+            raise ValueError("stage_buffer_delays_ns must specify exactly 3 per-stage delays.")
+        stage_delays = [float(d) for d in stage_buffer_delays_ns]
+        for idx, d in enumerate(stage_delays, start=1):
+            if d < 0.0:
+                raise ValueError(f"stage_buffer_delays_ns[{idx}] must be >= 0, got {d}")
+        eff_delay_ns = min(stage_delays)
+        _validate_physical_ff_params(
+            electronic_latency_ns=electronic_latency_ns,
+            fiber_buffer_delay_ns=eff_delay_ns,
+            fiber_loss_db_per_km=fiber_loss_db_per_km,
+            buffer_loss_db=buffer_loss_db,
+            switching_efficiency=switching_efficiency,
+            trigger_error_prob=trigger_error_prob,
+        )
+        stage_margins = [round(d - electronic_latency_ns, 6) for d in stage_delays]
+        stage_on = tuple(bool(enabled and m >= -1e-12) for m in stage_margins)
+        causal_on_time = all(m >= -1e-12 for m in stage_margins)
+        margin_ns = min(stage_margins)
+        buf_len_m = sum(stage_delays) * _C_FIBER_M_PER_NS
+        loss_db = (
+            float(buffer_loss_db)
+            if buffer_loss_db is not None
+            else (buf_len_m / 1000.0) * float(fiber_loss_db_per_km)
+        )
+        trans = float(10.0 ** (-loss_db / 10.0))
+        reported_delay_ns = eff_delay_ns
+    else:
+        _validate_physical_ff_params(
+            electronic_latency_ns=electronic_latency_ns,
+            fiber_buffer_delay_ns=fiber_buffer_delay_ns,
+            fiber_loss_db_per_km=fiber_loss_db_per_km,
+            buffer_loss_db=buffer_loss_db,
+            switching_efficiency=switching_efficiency,
+            trigger_error_prob=trigger_error_prob,
+        )
+        causal_on_time, margin_ns, buf_len_m, loss_db, trans = _buffer_optics(
+            fiber_buffer_delay_ns,
+            electronic_latency_ns,
+            fiber_loss_db_per_km,
+            buffer_loss_db,
+        )
+        stage_margins = [round(margin_ns, 6)] * 3
+        active = bool(enabled and causal_on_time)
+        stage_on = (active, active, active)
+        reported_delay_ns = fiber_buffer_delay_ns
 
-    # Construct exact 4-qubit linear cluster state |C_4> = CZ_12 CZ_23 CZ_34 |+>^4
     plus = np.array([1.0, 1.0], dtype=np.complex128) / math.sqrt(2.0)
     psi_c4 = plus
     for _ in range(3):
         psi_c4 = np.kron(psi_c4, plus)
     psi_c4 = psi_c4.reshape(2, 2, 2, 2)
-    # Apply CZ between adjacent pairs (0,1), (1,2), (2,3)
     for i0, i1, i2, i3 in np.ndindex(2, 2, 2, 2):
         parity = (i0 & i1) + (i1 & i2) + (i2 & i3)
         if parity % 2 == 1:
             psi_c4[i0, i1, i2, i3] *= -1.0
 
-    # Target single-qubit state: H Rz(gamma) H Rz(beta) H Rz(alpha) |+>
     target_ket = _H_GATE @ _rz(gamma) @ _H_GATE @ _rz(beta) @ _H_GATE @ _rz(alpha) @ plus
 
     def xy_bra(phi: float, outcome: int) -> np.ndarray:
-        # |s>_phi = (|0> + (-1)^s e^{-i phi} |1>) / sqrt(2)  =>  <s|_phi has +e^{+i phi}
         sign = -1.0 if outcome else 1.0
         return np.array([1.0, sign * np.exp(1.0j * phi)], dtype=np.complex128) / math.sqrt(2.0)
 
-    def run_ensemble(use_adaptive: bool) -> tuple[np.ndarray, list[FeedForwardBranchResult]]:
+    def run_ensemble(
+        stage_flags: tuple[bool, bool, bool],
+    ) -> tuple[np.ndarray, list[FeedForwardBranchResult]]:
+        s2_active, s3_active, out_active = stage_flags
         rho_acc = np.zeros((2, 2), dtype=np.complex128)
         branch_rows: list[FeedForwardBranchResult] = []
         comp_ids = target_component_ids or ["mbqc_eom"]
         for s1 in (0, 1):
             phi1 = alpha
             b1 = xy_bra(phi1, s1)
-            # Contract qubit 0 -> shape (2, 2, 2)
             v234 = np.einsum("i,ijkl->jkl", b1, psi_c4)
             for s2 in (0, 1):
-                phi2 = ((-1.0) ** s1) * beta if use_adaptive else beta
+                phi2 = ((-1.0) ** s1) * beta if s2_active else beta
                 b2 = xy_bra(phi2, s2)
                 v34 = np.einsum("j,jkl->kl", b2, v234)
                 for s3 in (0, 1):
-                    phi3 = ((-1.0) ** s2) * gamma if use_adaptive else gamma
+                    phi3 = ((-1.0) ** s2) * gamma if s3_active else gamma
                     b3 = xy_bra(phi3, s3)
                     v4 = np.einsum("k,kl->l", b3, v34)
                     prob = float(np.real(np.vdot(v4, v4)))
                     ket4 = v4 / math.sqrt(max(prob, 1e-15))
                     rho4_raw = np.outer(ket4, ket4.conj())
 
-                    # Exact Pauli byproduct on qubit 4: B = X^(s3 xor s1) Z^s2
-                    # Correction U_corr = Z^s2 X^(s3 xor s1) (up to global phase)
                     x_pow = s3 ^ s1
                     z_pow = s2
                     if x_pow and z_pow:
@@ -613,7 +750,7 @@ def simulate_mbqc_cluster_ff(
                     rho4_corr = _apply_noisy_pauli_correction(
                         rho4_raw,
                         corr_lbl,
-                        active=use_adaptive,
+                        active=out_active,
                         switching_efficiency=switching_efficiency,
                         trigger_error_prob=trigger_error_prob,
                         on_qubit="single",
@@ -622,31 +759,35 @@ def simulate_mbqc_cluster_ff(
 
                     fid = _pure_state_fidelity(target_ket, rho4_corr)
                     pur = float(np.real(np.trace(rho4_corr @ rho4_corr)))
+                    cmd = {
+                        comp_ids[0]: {
+                            "phi2_deg": round(math.degrees(phi2), 3),
+                            "phi3_deg": round(math.degrees(phi3), 3),
+                            "pauli": corr_lbl,
+                        }
+                    }
+                    disp_lbl, applied, commanded = _branch_action_labels(
+                        corr_lbl,
+                        cmd,
+                        active=out_active,
+                        switching_efficiency=switching_efficiency,
+                    )
                     branch_rows.append(
                         FeedForwardBranchResult(
                             outcome_id=f"s={s1}{s2}{s3}",
                             click_signature=f"M1={s1}, M2={s2}, M3={s3}",
                             probability=round(prob, 9),
-                            correction_label=corr_lbl if use_adaptive else f"MISSED({corr_lbl})",
-                            applied_actions=(
-                                {
-                                    comp_ids[0]: {
-                                        "phi2_deg": round(math.degrees(phi2), 3),
-                                        "phi3_deg": round(math.degrees(phi3), 3),
-                                        "pauli": corr_lbl,
-                                    }
-                                }
-                                if use_adaptive
-                                else {}
-                            ),
+                            correction_label=disp_lbl,
+                            applied_actions=applied,
+                            commanded_actions=commanded,
                             branch_fidelity=round(fid, 9),
                             branch_purity=round(pur, 9),
                         )
                     )
         return rho_acc, branch_rows
 
-    rho_uncond, branches = run_ensemble(active)
-    rho_no_ff, _ = run_ensemble(False)
+    rho_uncond, branches = run_ensemble(stage_on)
+    rho_no_ff, _ = run_ensemble((False, False, False))
 
     f_uncond = _pure_state_fidelity(target_ket, rho_uncond)
     f_no_ff = _pure_state_fidelity(target_ket, rho_no_ff)
@@ -657,8 +798,9 @@ def simulate_mbqc_cluster_ff(
         rule_id=rule_id,
         enabled=enabled,
         causal_on_time=causal_on_time,
+        stage_causal_margins_ns=stage_margins,
         electronic_latency_ns=electronic_latency_ns,
-        fiber_buffer_delay_ns=fiber_buffer_delay_ns,
+        fiber_buffer_delay_ns=reported_delay_ns,
         timing_margin_ns=round(margin_ns, 6),
         buffer_length_m=round(buf_len_m, 6),
         buffer_loss_db=round(loss_db, 6),
@@ -698,6 +840,7 @@ def simulate_feedforward_protocol(rule: FeedForwardRule) -> FeedForwardSummary:
             angles_deg=rule.mbqc_angles_deg,
             electronic_latency_ns=rule.electronic_latency_ns,
             fiber_buffer_delay_ns=rule.fiber_buffer_delay_ns,
+            stage_buffer_delays_ns=rule.stage_buffer_delays_ns,
             buffer_loss_db=rule.buffer_loss_db,
             fiber_loss_db_per_km=rule.fiber_loss_db_per_km,
             switching_efficiency=rule.switching_efficiency,
@@ -706,64 +849,266 @@ def simulate_feedforward_protocol(rule: FeedForwardRule) -> FeedForwardSummary:
             target_component_ids=rule.target_component_ids,
             rule_id=rule.rule_id,
         )
-    # teleportation or custom (defaults to teleportation instrument)
-    return simulate_teleportation_ff(
-        input_state=rule.input_state,
-        input_bloch=rule.input_bloch,
-        bell_state=rule.bell_state,
-        electronic_latency_ns=rule.electronic_latency_ns,
-        fiber_buffer_delay_ns=rule.fiber_buffer_delay_ns,
-        buffer_loss_db=rule.buffer_loss_db,
-        fiber_loss_db_per_km=rule.fiber_loss_db_per_km,
-        switching_efficiency=rule.switching_efficiency,
-        trigger_error_prob=rule.trigger_error_prob,
-        enabled=rule.enabled,
-        target_component_ids=rule.target_component_ids,
-        outcome_actions=rule.outcome_actions,
-        rule_id=rule.rule_id,
+    if rule.protocol == "teleportation":
+        return simulate_teleportation_ff(
+            input_state=rule.input_state,
+            input_bloch=rule.input_bloch,
+            bell_state=rule.bell_state,
+            electronic_latency_ns=rule.electronic_latency_ns,
+            fiber_buffer_delay_ns=rule.fiber_buffer_delay_ns,
+            buffer_loss_db=rule.buffer_loss_db,
+            fiber_loss_db_per_km=rule.fiber_loss_db_per_km,
+            switching_efficiency=rule.switching_efficiency,
+            trigger_error_prob=rule.trigger_error_prob,
+            enabled=rule.enabled,
+            target_component_ids=rule.target_component_ids,
+            outcome_actions=rule.outcome_actions,
+            rule_id=rule.rule_id,
+        )
+    raise ValueError(f"Unsupported feed-forward protocol '{rule.protocol}'.")
+
+
+def resolve_feedforward_bench_config(bench: BenchState) -> dict[str, Any] | None:
+    """Resolve live bench hardware bindings and validate feed-forward parameters as one source of truth."""
+    raw = bench.graph_metadata.get("feedforward")
+    if not raw:
+        return None
+    base_rule = FeedForwardRule.model_validate(raw)
+    merged = base_rule.model_dump()
+
+    from liangguang.core.optical_graph import bench_to_optical_graph
+
+    comps_by_id = {c.id: c for c in bench.components}
+    present_triggers = [
+        cid for cid in base_rule.trigger_detectors if cid in comps_by_id and comps_by_id[cid].type == ComponentType.APD
+    ]
+    missing_triggers = [cid for cid in base_rule.trigger_detectors if cid not in present_triggers]
+    present_targets = [
+        cid for cid in base_rule.target_component_ids if cid in comps_by_id and comps_by_id[cid].type == ComponentType.EOM
+    ]
+    missing_targets = [cid for cid in base_rule.target_component_ids if cid not in present_targets]
+
+    sources = [c for c in bench.components if c.type == ComponentType.PPKTP]
+    entangled_states = ("phi_plus", "phi_minus", "psi_plus", "psi_minus")
+    entangled_source_ok = any(
+        str(c.params.get("spdc_mode", "entangled")) == "entangled"
+        and str(c.params.get("entangled_state", "phi_plus")) in entangled_states
+        for c in sources
     )
+
+    graph = bench_to_optical_graph(bench)
+    fwd_adj: dict[str, set[str]] = {}
+    rev_adj: dict[str, set[str]] = {}
+    for edge in graph.edges:
+        fwd_adj.setdefault(edge.src_node, set()).add(edge.dst_node)
+        rev_adj.setdefault(edge.dst_node, set()).add(edge.src_node)
+
+    def _reachable(starts: list[str], adj: dict[str, set[str]]) -> set[str]:
+        seen: set[str] = set()
+        stack = list(starts)
+        while stack:
+            node = stack.pop()
+            if node in seen:
+                continue
+            seen.add(node)
+            stack.extend(adj.get(node, ()))
+        return seen
+
+    source_ids = [c.id for c in sources]
+    from_sources = _reachable(source_ids, fwd_adj)
+    target_arm_reachable = bool(present_targets) and all(t in from_sources for t in present_targets)
+
+    upstream_of_targets = _reachable(present_targets, rev_adj)
+    downstream_of_targets = _reachable(present_targets, fwd_adj)
+    active_target_nodes = (from_sources & upstream_of_targets) | (from_sources & downstream_of_targets)
+    resolved_buffer_id: str | None = None
+    if base_rule.buffer_component_id and base_rule.buffer_component_id in comps_by_id:
+        cand = comps_by_id[base_rule.buffer_component_id]
+        if cand.type == ComponentType.DELAY_LINE and cand.id in active_target_nodes:
+            resolved_buffer_id = cand.id
+    if resolved_buffer_id is None:
+        for comp in bench.components:
+            if comp.type == ComponentType.DELAY_LINE and comp.id in active_target_nodes:
+                resolved_buffer_id = comp.id
+                break
+
+    has_active_buffer = resolved_buffer_id is not None
+    if has_active_buffer and resolved_buffer_id is not None:
+        buf_comp = comps_by_id[resolved_buffer_id]
+        if "delay_ns" in buf_comp.params:
+            merged["fiber_buffer_delay_ns"] = float(buf_comp.params["delay_ns"])
+        elif "delay_ps" in buf_comp.params:
+            merged["fiber_buffer_delay_ns"] = float(buf_comp.params["delay_ps"]) / 1000.0
+        if "buffer_loss_db" in buf_comp.params:
+            merged["buffer_loss_db"] = float(buf_comp.params["buffer_loss_db"])
+    else:
+        merged["fiber_buffer_delay_ns"] = 0.0
+
+    for cid in present_targets:
+        comp = comps_by_id[cid]
+        if "electronic_latency_ns" in comp.params:
+            merged["electronic_latency_ns"] = float(comp.params["electronic_latency_ns"])
+        if "switching_efficiency" in comp.params:
+            merged["switching_efficiency"] = float(comp.params["switching_efficiency"])
+        if "trigger_error_prob" in comp.params:
+            merged["trigger_error_prob"] = float(comp.params["trigger_error_prob"])
+        if "ff_enabled" in comp.params:
+            merged["enabled"] = bool(comp.params["ff_enabled"])
+
+    for src in sources:
+        if "teleport_input_state" in src.params:
+            merged["input_state"] = str(src.params["teleport_input_state"])
+        state = str(src.params.get("entangled_state", ""))
+        if state in entangled_states:
+            merged["bell_state"] = state
+
+    validated_rule = FeedForwardRule.model_validate(merged)
+
+    upstream_of_triggers = _reachable(present_triggers, rev_adj)
+    trigger_arm_nodes = from_sources & upstream_of_triggers
+    trigger_has_splitter = any(
+        comps_by_id[nid].type in (ComponentType.PBS, ComponentType.BS)
+        for nid in trigger_arm_nodes
+        if nid in comps_by_id
+    )
+    trigger_hwps = [
+        comps_by_id[nid]
+        for nid in trigger_arm_nodes
+        if nid in comps_by_id and comps_by_id[nid].type == ComponentType.HWP
+    ]
+    trigger_basis_ok = bool(trigger_hwps) and any(
+        math.sin(4.0 * math.radians(float(h.params.get("angle_deg", 0.0)))) ** 2 > 1e-6
+        for h in trigger_hwps
+    )
+    output_detectors = [
+        nid
+        for nid in downstream_of_targets
+        if nid in comps_by_id and comps_by_id[nid].type == ComponentType.APD and nid not in present_triggers
+    ]
+
+    return {
+        "rule": validated_rule,
+        "resolved_buffer_id": resolved_buffer_id,
+        "has_active_buffer": has_active_buffer,
+        "present_triggers": present_triggers,
+        "missing_triggers": missing_triggers,
+        "present_targets": present_targets,
+        "missing_targets": missing_targets,
+        "output_detectors": output_detectors,
+        "has_source": bool(sources),
+        "entangled_source_ok": entangled_source_ok,
+        "target_arm_reachable": target_arm_reachable,
+        "trigger_has_splitter": trigger_has_splitter,
+        "trigger_basis_ok": trigger_basis_ok,
+    }
 
 
 def attach_feedforward_to_result(
     bench: BenchState, sim: SimulationResult
 ) -> SimulationResult:
-    """Evaluate bench.graph_metadata['feedforward'] with live bench overrides and attach to SimulationResult."""
-    raw = bench.graph_metadata.get("feedforward")
-    if not raw:
+    """Evaluate bench.graph_metadata['feedforward'] gated on live bench optics without overwriting physical bench metrics."""
+    cfg = resolve_feedforward_bench_config(bench)
+    if cfg is None:
         return sim
-    rule = FeedForwardRule.model_validate(raw)
 
-    # Allow live optical-bench component parameters to override feed-forward hardware settings
-    for comp in bench.components:
-        if comp.type == ComponentType.DELAY_LINE and "delay_ns" in comp.params:
-            rule.fiber_buffer_delay_ns = float(comp.params["delay_ns"])
-            if "buffer_loss_db" in comp.params:
-                rule.buffer_loss_db = float(comp.params["buffer_loss_db"])
-        elif comp.type == ComponentType.EOM and comp.id in rule.target_component_ids:
-            if "electronic_latency_ns" in comp.params:
-                rule.electronic_latency_ns = float(comp.params["electronic_latency_ns"])
-            if "switching_efficiency" in comp.params:
-                rule.switching_efficiency = float(comp.params["switching_efficiency"])
-            if "trigger_error_prob" in comp.params:
-                rule.trigger_error_prob = float(comp.params["trigger_error_prob"])
-            if "ff_enabled" in comp.params:
-                rule.enabled = bool(comp.params["ff_enabled"])
-        elif comp.type == ComponentType.PPKTP:
-            if "teleport_input_state" in comp.params:
-                rule.input_state = str(comp.params["teleport_input_state"])
-            if "entangled_state" in comp.params and comp.params["entangled_state"] in (
-                "phi_plus",
-                "phi_minus",
-                "psi_plus",
-                "psi_minus",
-            ):
-                rule.bell_state = str(comp.params["entangled_state"])  # type: ignore[assignment]
+    rule: FeedForwardRule = cfg["rule"]
+    ideal_summary = simulate_feedforward_protocol(rule)
+    ideal_payload = ideal_summary.model_dump(mode="json")
 
-    summary = simulate_feedforward_protocol(rule)
+    apd_by_id = {a.detector_id: a for a in sim.apds}
+    present_triggers: list[str] = cfg["present_triggers"]
+    output_detectors: list[str] = cfg["output_detectors"]
+    trigger_rates = [
+        float(apd_by_id[cid].signal_rate_hz) if cid in apd_by_id else 0.0
+        for cid in present_triggers
+    ]
+    trigger_signal_hz = float(sum(trigger_rates))
+    output_signal_hz = float(
+        sum(float(apd_by_id[cid].signal_rate_hz) for cid in output_detectors if cid in apd_by_id)
+    )
+
+    hard_faults: list[str] = []
+    control_faults: list[str] = []
+
+    if not cfg["has_source"]:
+        hard_faults.append("MISSING_SOURCE: No PPKTP source on the bench.")
+    elif not cfg["entangled_source_ok"]:
+        control_faults.append("UNENTANGLED_RESOURCE: PPKTP source is not in an entangled Bell state.")
+
+    if cfg["missing_triggers"] or not present_triggers:
+        hard_faults.append(
+            f"MISSING_TRIGGER_DETECTOR: Unresolved trigger detectors {cfg['missing_triggers'] or rule.trigger_detectors}."
+        )
+    elif trigger_signal_hz <= 1e-9:
+        hard_faults.append("ZERO_TRIGGER_SIGNAL: Trigger detectors receive zero optical signal.")
+    elif any(rate <= 1e-9 for rate in trigger_rates):
+        control_faults.append("INCOMPLETE_TRIGGER_PORTS: At least one trigger APD receives zero optical signal.")
+
+    if cfg["missing_targets"] or not cfg["present_targets"]:
+        control_faults.append(
+            f"MISSING_TARGET_MODULATOR: Unresolved target modulators {cfg['missing_targets'] or rule.target_component_ids}."
+        )
+    elif not cfg["target_arm_reachable"] or (output_detectors and output_signal_hz <= 1e-9):
+        hard_faults.append("UNREACHABLE_TARGET_ARM: Target feed-forward arm receives zero optical signal.")
+
+    if not cfg["trigger_has_splitter"]:
+        control_faults.append("MISSING_TRIGGER_SPLITTER: No PBS/BS analyzer on the trigger arm.")
+    if not cfg["trigger_basis_ok"]:
+        control_faults.append("NON_DIAGONAL_TRIGGER_BASIS: Trigger arm lacks a rotated HWP diagonal Bell analyzer.")
+    if not cfg["has_active_buffer"]:
+        control_faults.append("MISSING_BUFFER_DELAY_LINE: No active DELAY_LINE on the target modulator arm.")
+
+    diagnostics = hard_faults + control_faults
+    if hard_faults:
+        summary = ideal_summary.model_copy(
+            update={
+                "evaluation_scope": "bench_gated_protocol",
+                "bench_ready": False,
+                "bench_diagnostics": diagnostics,
+                "causal_on_time": False,
+                "trigger_signal_hz": round(trigger_signal_hz, 6),
+                "output_signal_hz": round(output_signal_hz, 6),
+                "resolved_buffer_id": cfg["resolved_buffer_id"],
+                "unconditional_fidelity": 0.0,
+                "unconditional_success_prob": 0.0,
+                "postselected_single_branch_prob": 0.0,
+                "unconditional_concurrence": 0.0 if rule.protocol == "entanglement_swapping" else None,
+                "unconditional_purity": 0.0,
+                "cardinal_avg_fidelity": 0.0 if rule.protocol == "teleportation" else None,
+                "beats_classical_limit": False,
+                "branches": [],
+                "ideal_protocol": ideal_payload,
+            }
+        )
+    elif control_faults:
+        degraded_rule = rule.model_copy(update={"enabled": False})
+        degraded = simulate_feedforward_protocol(degraded_rule)
+        summary = degraded.model_copy(
+            update={
+                "evaluation_scope": "bench_gated_protocol",
+                "bench_ready": False,
+                "bench_diagnostics": diagnostics,
+                "trigger_signal_hz": round(trigger_signal_hz, 6),
+                "output_signal_hz": round(output_signal_hz, 6),
+                "resolved_buffer_id": cfg["resolved_buffer_id"],
+                "beats_classical_limit": False,
+                "ideal_protocol": ideal_payload,
+            }
+        )
+    else:
+        summary = ideal_summary.model_copy(
+            update={
+                "evaluation_scope": "bench_gated_protocol",
+                "bench_ready": True,
+                "bench_diagnostics": [],
+                "trigger_signal_hz": round(trigger_signal_hz, 6),
+                "output_signal_hz": round(output_signal_hz, 6),
+                "resolved_buffer_id": cfg["resolved_buffer_id"],
+                "ideal_protocol": ideal_payload,
+            }
+        )
+
     if "feedforward" not in sim.active_dofs:
         sim.active_dofs.append("feedforward")
     sim.multidof["feedforward"] = summary.model_dump(mode="json")
-    if summary.protocol == "entanglement_swapping" and summary.unconditional_concurrence is not None:
-        sim.concurrence = summary.unconditional_concurrence
-        sim.bell_fidelity_phi_plus = summary.unconditional_fidelity
     return sim
