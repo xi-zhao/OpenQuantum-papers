@@ -21,7 +21,8 @@ import numpy as np
 import raytracing as rt
 from raytracing import thorlabs as rt_thorlabs
 
-from liangguang.core.types import BenchState, ComponentSpec, ComponentType, Direction
+from liangguang.core.spatial import SpatialIndex
+from liangguang.core.types import BenchState, ComponentType, Direction
 
 from liangguang.physics.engine import QuantumOpticsEngine, _WavePacket
 from liangguang.physics.optical_path import _N_AIR_810, coherence_length_um, material_paths_mm, mirror_delay_mm
@@ -549,7 +550,7 @@ def trace_3d_gaussian_bench(
     and exact 5.0 um SMF coupling breakdown at every Fiber Coupler (FC) along the beam.
     """
     pitch = float(bench.grid_pitch_mm)
-    grid: dict[tuple[int, int], ComponentSpec] = {(c.x, c.y): c for c in bench.components}
+    grid = SpatialIndex((c.x, c.y, c) for c in bench.components)
     sources = [c for c in bench.components if c.type == ComponentType.PPKTP]
     if not sources:
         return {"error": "No PPKTP source on bench.", "profile": [], "couplings": []}
@@ -625,7 +626,7 @@ def trace_3d_gaussian_bench(
             mode_quality=1.0,
             coherence_length_um=source_length,
         )
-        frontier.append((packet, beam.copy(), f"{src.id}/{arm}"))
+        frontier.append((packet, beam.copy(), f"{src.id}/{arm}", src.z))
     terminals = defaultdict(list)
     incoming = defaultdict(list)
     outgoing = defaultdict(list)
@@ -659,20 +660,20 @@ def trace_3d_gaussian_bench(
         return float(total)
 
     while frontier:
-        pkt, beam, branch_id = frontier.popleft()
+        pkt, beam, branch_id, layer = frontier.popleft()
         beam = beam.copy()  # Preserve upstream reference-plane records.
         cx, cy = pkt.x, pkt.y
         if not (0 <= cx < bench.width and 0 <= cy < bench.height):
-            terminals["escaped", cx, cy].append((pkt, beam))
+            terminals["escaped", cx, cy, layer].append((pkt, beam))
             continue
         weight = power([(pkt, beam)])
         if weight <= 0:
             continue
         if pkt.hops >= max_depth or weight < power_cutoff or processed >= max_branches:
-            terminals["truncated", cx, cy].append((pkt, beam))
+            terminals["truncated", cx, cy, layer].append((pkt, beam))
             continue
         processed += 1
-        comp = grid.get((cx, cy))
+        comp = grid.get(cx, cy, layer)
         kind = comp.type if comp else None
         if beam.guided and kind in (None, ComponentType.SMF, ComponentType.APD):
             beam.z_mm += pitch
@@ -721,6 +722,7 @@ def trace_3d_gaussian_bench(
             {
                 "component_id": name,
                 "type": kind.value if kind else "FREE_SPACE",
+                "layer": layer,
                 "branch_id": branch_id,
                 "z_mm": round(beam.z_mm, 2),
                 "wx_mm": beam.wx_mm(),
@@ -734,6 +736,13 @@ def trace_3d_gaussian_bench(
             }
         )
         for i, child in enumerate(children):
+            height = layer
+            if kind == ComponentType.MIRROR:
+                height += comp.params.get("z_shift", 0)
+            if kind == ComponentType.BD and i and comp.params.get("walkoff_axis") == "V":
+                height += comp.params.get("displacement_dir", 1)
+                dx, dy = pkt.direction.delta()
+                child.x, child.y = cx + dx, cy + dy
             b = beam.copy()
             path = f"{branch_id}/{name}:{i}" if len(children) > 1 else branch_id
             amplitude = 1.0
@@ -821,7 +830,7 @@ def trace_3d_gaussian_bench(
             if kind == ComponentType.PBS and i and comp.params.get("beam_dump_reflected"):
                 terminals["dump", name].append((child, b))
             else:
-                frontier.append((child, b, path))
+                frontier.append((child, b, path, height))
 
     apd_probs = {key[1]: power(ps, key[1]) for key, ps in terminals.items() if key[0] == "detected"}
     for name, branches in fc_records.items():

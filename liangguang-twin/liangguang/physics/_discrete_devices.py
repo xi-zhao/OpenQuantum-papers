@@ -10,7 +10,7 @@ from scipy.special import jv
 from liangguang.core.types import ComponentType as T
 from liangguang.physics.engine import _WavePacket, reflect_dir
 from liangguang.physics.jones import hwp_matrix, state_vector
-from liangguang.physics.optical_path import material_paths_mm, mirror_delay_mm
+from liangguang.physics.optical_path import coherence_length_um
 
 
 class Mode(NamedTuple):
@@ -62,13 +62,29 @@ def rf_sidebands(depth, rf_phase):
     return [(n, (1j * phase(rf_phase)) ** n * jv(n, depth)) for n in range(-extent, extent + 1)]
 
 
-def scatter(engine, bench, comp, par, direction, z, mode):
-    """Yield (channel, dx, dy, z, direction, output mode, Jones block)."""
+class Path(NamedTuple):
+    """Carrier length and envelope delay relative to the nominal output bin."""
+
+    geom_opl_um: float = 0.0
+    material_opl_um: float = 0.0
+    group_material_um: float = 0.0
+    coherence_length_um: float = coherence_length_um(810, 30)
+    coherence: float = 1.0
+    mode_quality: float = 1.0
+    has_dm: bool = False
+    has_if: bool = False
+    has_lens: bool = False
+    waist_error: float = 0.35
+    splitter_count: int = 0
+
+
+def scatter(engine, bench, comp, par, direction, z, mode, path):
+    """Yield (channel, dx, dy, z, direction, output mode, Jones block, envelope)."""
     typ = comp.type
     dx, dy = direction.delta()
 
     def branch(out=mode, j=EYE, port="out", d=direction, height=z):
-        return (port, *d.delta(), height, d, out, j)
+        return (port, *d.delta(), height, d, out, j, path)
 
     if typ == T.SMF and (mode.ell or mode.p):
         yield branch(port="rejected_dump")
@@ -80,7 +96,8 @@ def scatter(engine, bench, comp, par, direction, z, mode):
         if typ == T.DELAY_LINE:
             # These specify the same insertion loss in linear and dB units.
             if "loss_db" in comp.params and (
-                "transmission" not in comp.params or (par["loss_db"] != 0.1 and par["transmission"] == 0.977)
+                "transmission" not in comp.params
+                or (par["loss_db"] != 0.1 and par["transmission"] == 0.977)
             ):
                 eta = probability(10 ** (-par["loss_db"] / 10))
         if typ == T.PULSE_SHAPER:
@@ -121,7 +138,9 @@ def scatter(engine, bench, comp, par, direction, z, mode):
             # An optional ideal image reflection acts on the transverse Jones
             # vector as well. A compensated prism preserves spin by default.
             spin = EYE if par["preserve_pol"] else hwp_matrix(par["angle_deg"])
-            yield branch(mode._replace(ell=-mode.ell), amp * phase(2 * mode.ell * par["angle_deg"]) * spin)
+            yield branch(
+                mode._replace(ell=-mode.ell), amp * phase(2 * mode.ell * par["angle_deg"]) * spin
+            )
         elif typ in (T.OAM_SORTER, T.WDM):
             passed = mode.ell == par["pass_l"] if typ == T.OAM_SORTER else mode.f == par["pass_bin"]
             if typ == T.OAM_SORTER and str(mode.ell) in par["mode_map"]:
@@ -140,11 +159,7 @@ def scatter(engine, bench, comp, par, direction, z, mode):
             delayed = EYE if select == "all" else POL[("H", "V").index(select)]
             yield branch(
                 mode._replace(t=mode.t + integer(par["delay_bins"])),
-                amp
-                * phase(
-                    par["phase_deg"] + comp.hidden_params.get("delay_bias_deg", 0.0)
-                )
-                * delayed,
+                amp * phase(par["phase_deg"] + comp.hidden_params.get("delay_bias_deg", 0.0)) * delayed,
             )
             if select != "all":
                 yield branch(j=amp * (EYE - delayed))
@@ -163,7 +178,9 @@ def scatter(engine, bench, comp, par, direction, z, mode):
             for n, coefficient in rf_sidebands(depth, par["rf_phase_deg"]):
                 freq = mode.f + n * h
                 yield branch(
-                    mode._replace(f=freq), amp * coefficient * EYE, "out" if abs(freq) <= k else "truncated"
+                    mode._replace(f=freq),
+                    amp * coefficient * EYE,
+                    "out" if abs(freq) <= k else "truncated",
                 )
         else:
             raise ValueError("Unknown EOM mode")
@@ -178,32 +195,43 @@ def scatter(engine, bench, comp, par, direction, z, mode):
         comp = comp.model_copy(
             update={
                 "params": comp.params
-                | {"retardance_err_deg": (nominal + par["retardance_err_deg"]) * 810 / wavelength - nominal}
+                | {
+                    "retardance_err_deg": (nominal + par["retardance_err_deg"]) * 810 / wavelength
+                    - nominal
+                }
             }
         )
-    packet = _WavePacket(comp.x, comp.y, direction, "", EYE)
+    packet = _WavePacket(comp.x, comp.y, direction, "", EYE, **path._asdict())
     outputs = engine._step_packet(packet, comp, bench)
     gram = sum(out.transfer.conj().T @ out.transfer for out in outputs)
     loss, vectors = np.linalg.eigh(EYE - gram)
     if min(loss) < -1e-10:
         raise ValueError(f"{comp.id} has gain in a passive instrument")
     if max(loss) > 1e-14:
-        yield branch(j=(vectors * np.sqrt(np.maximum(0, loss))) @ vectors.conj().T, port="absorption_loss")
+        yield branch(
+            j=(vectors * np.sqrt(np.maximum(0, loss))) @ vectors.conj().T, port="absorption_loss"
+        )
     for i, out in enumerate(outputs):
         j = out.transfer
         height = z
         outmode = mode
         if typ == T.BD:
-            optical_mm, _ = material_paths_mm(comp, bool(i))
-            j = j * np.exp(2j * np.pi * (optical_mm / 0.000810 % 1))
             if i and par["walkoff_axis"] == "V":
                 height += par["displacement_dir"]
                 out.x, out.y = comp.x + dx, comp.y + dy
         if typ == T.MIRROR:
             height += integer(par["z_shift"])
-            j = j * np.exp(2j * np.pi * (mirror_delay_mm(comp) / 0.000810 % 1))
         if out.direction != direction and bench.graph_metadata.get("oam_reflection_parity", True):
             if par.get("flip_oam_on_reflect", True) and not par.get("preserve_oam_parity", False):
                 outmode = mode._replace(ell=-mode.ell)
         port = "rejected_dump" if i and par.get("beam_dump_reflected") else "out"
-        yield port, out.x - comp.x, out.y - comp.y, height, out.direction, outmode, j
+        yield (
+            port,
+            out.x - comp.x,
+            out.y - comp.y,
+            height,
+            out.direction,
+            outmode,
+            j,
+            Path(*(getattr(out, k) for k in Path._fields)),
+        )

@@ -1465,8 +1465,8 @@ def _repro_p26_cardano_2015_oam_qw() -> dict[str, Any]:
 
 
 def run_level2_validation() -> dict[str, Any]:
-    """Execute all 36 published experimental quantum optics paper reproductions (1987–2026)."""
-    from liangguang.validation.level2_recent_papers import run_recent_frontier_papers
+    """Run 40 protocol checks, including four multi-DOF comparisons."""
+    from liangguang.validation.level2_recent_papers import run_recent_frontier_papers, multidof_paper_checks
     from liangguang.validation.level2_xue_decade import run_xue_decade_papers
 
     t0 = time.perf_counter()
@@ -1539,7 +1539,7 @@ def run_level2_validation() -> dict[str, Any]:
     decade_older = [p for p in xue_decade if p["year"] < 2022]
     classic_all = sorted(decade_older + classic, key=lambda p: (-int(p.get("year", 0)), p["id"]))
 
-    papers = recent_all + multiphoton_oam + classic_all
+    papers = recent_all + multiphoton_oam + classic_all + multidof_paper_checks(engine)
     passed_count = sum(1 for p in papers if p["passed"])
     by_group: dict[str, dict[str, int]] = {}
     for p in papers:
@@ -1552,7 +1552,7 @@ def run_level2_validation() -> dict[str, Any]:
 
     return {
         "level": "Level 2",
-        "title": "36 篇顶刊自由空间量子光学实验论文实装复现 (薛鹏组近十年 23 篇全覆盖 2015–2026 · 中科大 3 篇 · 多光子/OAM 4 篇 · 经典 6 篇)",
+        "title": "40 项光学协议验证（含 4 项多自由度对照） (薛鹏组近十年 23 篇全覆盖 2015–2026 · 中科大 3 篇 · 多光子/OAM 4 篇 · 经典 6 篇)",
         "elapsed_s": round(time.perf_counter() - t0, 3),
         "passed_count": passed_count,
         "total_count": len(papers),

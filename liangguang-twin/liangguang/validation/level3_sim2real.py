@@ -449,7 +449,9 @@ def _eval_s3_6_source_data(engine):
         calibrated_twin_std=float(np.std([r["calibrated"]["tvd"] for r in hold["curves"]])),
         ideal_gap_pct=before*100, calibrated_gap_pct=after*100, max_abs_sim_error=sim_error,
         min_bhattacharyya=similarity, holdout_chi2_per_dof=hold["calibrated_chi2_per_dof"],
-        passed=sim_error < 1.5e-4 and similarity > .95 and fit["converged"],
+        uncalibrated_holdout_chi2_per_dof=hold["uncalibrated_chi2_per_dof"],
+        uncalibrated_holdout_tvd=before, calibrated_holdout_tvd=after,
+        passed=sim_error < 1.5e-4 and similarity > .95 and fit["converged"] and after <= before,
         note=f"官方 Simulation 最大逐点差 {sim_error:.6f}，末步最低 Bhattacharyya 系数 {similarity:.4f}。"
              f"留出 TVD {before:.5f} → {after:.5f}，第 7 步 χ²/dof "
              f"{hold['uncalibrated_chi2_per_dof']:.1f} → {hold['calibrated_chi2_per_dof']:.1f}。",

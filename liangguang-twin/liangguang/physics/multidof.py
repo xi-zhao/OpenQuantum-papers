@@ -7,7 +7,7 @@ and the *shared* exterior frequency bins of each modulator.
 
 from collections import defaultdict
 from functools import lru_cache
-from itertools import combinations
+from itertools import combinations, combinations_with_replacement
 from math import sqrt
 from typing import NamedTuple
 
@@ -24,11 +24,16 @@ from liangguang.core.types import (
     Direction,
     SimulationResult,
 )
-from liangguang.physics._discrete_devices import EYE, Mode, integer, scatter
+from liangguang.physics._discrete_devices import EYE, Mode, Path, integer, scatter
 from liangguang.physics._discrete_source import prepare_input
+from ._click_events import acceptance, observe
 from liangguang.physics.bench_network import number
 from liangguang.physics.photon_number import (
-    collected_tmsv, detector_statistics, pnrd_povm, source_statistics, tmsv_coincidence,
+    collected_tmsv,
+    detector_statistics,
+    pnrd_povm,
+    source_statistics,
+    tmsv_coincidence,
 )
 from liangguang.physics.engine import _dead_time_rate, calibrated_apd_qe
 from liangguang.physics.jones import (
@@ -37,7 +42,13 @@ from liangguang.physics.jones import (
     rho_to_stokes,
     bell_state_vector,
 )
-from liangguang.physics.optical_path import material_paths_mm, mirror_delay_mm
+from liangguang.physics.optical_path import (
+    _N_AIR_810,
+    WAVELENGTH_UM,
+    material_paths_mm,
+    mirror_delay_mm,
+    temporal_overlap_matrix,
+)
 
 
 def requires_multidof(bench):
@@ -53,7 +64,12 @@ def requires_multidof(bench):
             or c.type == T.APD
             and (p.get("time_gate_bin") is not None or p.get("detector_mode") == "pnrd")
             or c.type == T.PPKTP
-            and ("input_terms" in p or "input_ensemble" in p or p.get("source_kind") in ("wcs","tmsv","fock"))
+            and (
+                "input_terms" in p
+                or "input_ensemble" in p
+                or p.get("fock_photons") == [1, 1]
+                or p.get("source_kind") in ("wcs", "tmsv", "fock")
+            )
             or c.type == T.PPKTP
             and any(p[k] != v for k, v in SOURCE_MODE_DEFAULTS.items() if k in p)
         ):
@@ -69,6 +85,8 @@ class Ray(NamedTuple):
     m: Mode
     turn: int = 0
     environment: tuple = ()
+    path: Path = Path()
+    clock_error_ps: float = 0.0
 
 
 def _add(store, key, a):
@@ -79,7 +97,9 @@ def _add(store, key, a):
 
 
 def _compact_loops(bench, grid):
-    active = [c for c in bench.components if c.params.get("loop_steps") and c.type in (T.DELAY_LINE, T.EOM)]
+    active = [
+        c for c in bench.components if c.params.get("loop_steps") and c.type in (T.DELAY_LINE, T.EOM)
+    ]
 
     @lru_cache(maxsize=None)
     def exits(direction, height):
@@ -119,20 +139,98 @@ def _merge_interval(store, key, lo, hi):
     store[key] = (lo, hi) if prior is None else (min(prior[0], lo), max(prior[1], hi))
 
 
-def _propagate(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_delays=None):
+C_UM_PS = 299.792458
+
+
+def bin_width_ps(bench):
+    widths = {
+        abs(c.params.get("delay_ps", 1000.0) / c.params.get("delay_bins", 1))
+        for c in bench.components
+        if c.type == T.DELAY_LINE and c.params.get("delay_bins", 1)
+    }
+    return number(
+        bench.graph_metadata.get("time_bin_width_ps", next(iter(widths)) if len(widths) == 1 else 1000.0),
+        1e-12,
+    )
+
+
+def _resolve_paths(raw):
+    """Factor each output Gram matrix once across BOTH input arms.
+
+    The environmental index is a common orthonormal temporal basis, so HOM
+    exchange and TMSV collection contract matching rows even at partial delay.
+    """
+    groups = defaultdict(list)
+    for arm, ports in raw.items():
+        for (port, name, ray), a in ports.items():
+            groups[port, name, ray._replace(path=Path(), clock_error_ps=0.0)].append(
+                (arm, ray.path, a, ray.clock_error_ps)
+            )
+    resolved = {arm: {} for arm in raw}
+    for (port, name, ray), rows in groups.items():
+        if len(rows) == 1:
+            arm, _, a, offset = rows[0]
+            resolved[arm][port, name, ray._replace(clock_error_ps=offset)] = a
+            continue
+        paths = [v[1] for v in rows]
+        delay = [x.geom_opl_um + x.group_material_um for x in paths]
+        gamma = temporal_overlap_matrix(delay, [x.coherence_length_um for x in paths])
+        values, vectors = np.linalg.eigh(gamma)
+        carrier = np.array([x.geom_opl_um + x.material_opl_um for x in paths])
+        phase = np.exp(2j * np.pi * (carrier - carrier[0]) / WAVELENGTH_UM)
+        for j, k in enumerate(np.flatnonzero(values > 1e-14)):
+            channel = ray if not j else ray._replace(environment=ray.environment + (("temporal", j),))
+            # Gate the resolved packet at its intensity-weighted clock
+            # residual. Exactly separated delays have orthogonal rows.
+            center = sum(abs(u) ** 2 * row[3] for u, row in zip(vectors[:, k], rows))
+            channel = channel._replace(clock_error_ps=float(center))
+            for coefficient, (arm, _, a, _) in zip(sqrt(values[k]) * vectors[:, k] * phase, rows):
+                if coefficient:
+                    _add(resolved[arm], (port, name, channel), coefficient * a)
+    return resolved
+
+
+def _residual(ports, modes):
+    gram = sum(a.conj().T @ a for a in ports.values())
+    return float(np.linalg.norm(gram - np.eye(2 * len(modes)), ord=2))
+
+
+def _propagate(engine, bench, src, grid, params, arm, modes, rho, blocked):
+    raw, beams = _trace(engine, bench, src, grid, params, arm, modes, rho, blocked)
+    ports = _resolve_paths({arm: raw})[arm]
+    return ports, _residual(ports, modes), beams
+
+
+def _trace(engine, bench, src, grid, params, arm, modes, rho, blocked, arrival_delays=None):
     ports, beams = {}, defaultdict(float)
     loops = _compact_loops(bench, grid)
     frontier = {}
     direction = Direction(params[src.id]["emit_dir" if arm == "signal" else "idler_dir"])
     dx, dy = direction.delta()
+    p = params[src.id]
+    width = bin_width_ps(bench)
+    spacing = number(bench.graph_metadata.get("freq_bin_spacing_ghz", 0), 0)
+    air = bench.grid_pitch_mm * _N_AIR_810 * 1000
+    temp = p["crystal_temp_c"] - p["target_temp_c"] - src.hidden_params.get("temp_offset_c", 0.0)
+    # Ideal modal sources retain unit visibility unless calibrated. A pure
+    # translation of a planar circuit inherits the classic SPDC default.
+    modal = any(c.type in MULTIDOF_EQUIPMENT_TYPES for c in bench.components)
+    initial = number(p.get("initial_coherence", 1.0 if modal else 0.74), 0, 1)
+    path = Path(
+        geom_opl_um=air,
+        coherence=initial * np.exp(-0.5 * (temp / 2.2) ** 2),
+        coherence_length_um=number(p.get("coherence_length_um", Path().coherence_length_um), 1e-12),
+        group_material_um=number(p.get(arm + "_delay_fs", 0)) * C_UM_PS / 1000,
+    )
     for i, m in enumerate(modes):
         transfer = np.zeros((2, 2 * len(modes)), complex)
         transfer[:, 2 * i : 2 * i + 2] = EYE
-        frontier[Ray(src.x + dx, src.y + dy, src.z, direction, m)] = transfer
-    air_ps = bench.grid_pitch_mm * 1.00027 / 0.299792458
-    delays = dict.fromkeys(frontier, (air_ps, air_ps))
+        frontier[Ray(src.x + dx, src.y + dy, src.z, direction, m, path=path)] = transfer
+    air_ps = air / C_UM_PS
+    delays = {r: (air_ps + r.m.t * width, air_ps + r.m.t * width) for r in frontier}
     limit = engine.max_hops + sum(
-        integer(c.params.get("loop_steps", 0), 0) * max(bench.width, bench.height) for c in bench.components
+        integer(c.params.get("loop_steps", 0), 0) * max(bench.width, bench.height)
+        for c in bench.components
     )
     for hop in range(limit + 1):
         if not frontier:
@@ -140,7 +238,7 @@ def _propagate(engine, bench, src, grid, params, arm, modes, rho, blocked, arriv
         following = {}
         next_delays = {}
         for ray, transfer in frontier.items():
-            x, y, z, d, m, turn, environment = ray
+            x, y, z, d, m, turn, environment, path, offset = ray
             comp = grid.get(x, y, z)
             name = comp.id if comp else ""
             terminal = None
@@ -162,10 +260,10 @@ def _propagate(engine, bench, src, grid, params, arm, modes, rho, blocked, arriv
                 _add(ports, (terminal, name, ray._replace(turn=0)), transfer)
                 continue
             if comp is None or comp.type == T.PPKTP:
-                branches = [("out", *d.delta(), z, d, m, EYE)]
+                branches = [("out", *d.delta(), z, d, m, EYE, path)]
             else:
-                branches = scatter(engine, bench, comp, params[name], d, z, m)
-            for port, dx, dy, height, out_d, mode, j in branches:
+                branches = scatter(engine, bench, comp, params[name], d, z, m, path)
+            for port, dx, dy, height, out_d, mode, j, out_path in branches:
                 a = j @ transfer
                 if not np.any(a):
                     continue
@@ -182,28 +280,56 @@ def _propagate(engine, bench, src, grid, params, arm, modes, rho, blocked, arriv
                 if loop:
                     nx, ny, steps = loop
                     nxt = (
-                        nxt._replace(x=nx, y=ny, turn=turn + 1) if turn + 1 < steps else nxt._replace(turn=0)
+                        nxt._replace(x=nx, y=ny, turn=turn + 1)
+                        if turn + 1 < steps
+                        else nxt._replace(turn=0)
                     )
+                phase_mm = group_mm = stage = extra = 0.0
+                if comp:
+                    displaced = comp.type == T.BD and (height != z or (dx, dy) != d.delta())
+                    phase_mm, group_mm = material_paths_mm(comp, displaced)
+                    if comp.type == T.MIRROR:
+                        stage = mirror_delay_mm(comp)
+                    if comp.type == T.DELAY_LINE and (
+                        m.t != mode.t or params[name]["pol_selective"] == "all"
+                    ):
+                        extra = params[name]["delay_ps"]
+                # The source late pulse is emitted one clock tick later.
+                # delay_line.phase_deg already specifies the carrier phase.
+                residual_um = C_UM_PS * (extra - (mode.t - m.t) * width)
+                if spacing and m.f:
+                    # Detuning phase relative to the nominal 810 nm carrier.
+                    flight_ps = (air + 1000 * (group_mm + stage)) / C_UM_PS + extra
+                    a *= np.exp(2j * np.pi * m.f * spacing * flight_ps * 1e-3)
+                is_bs = bool(comp and comp.type == T.BS)
+                nxt = nxt._replace(
+                    clock_error_ps=offset + residual_um / C_UM_PS,
+                    path=out_path._replace(
+                        geom_opl_um=path.geom_opl_um + air + 1000 * stage,
+                        material_opl_um=path.material_opl_um + 1000 * phase_mm,
+                        group_material_um=path.group_material_um + 1000 * group_mm + residual_um,
+                        splitter_count=path.splitter_count + int(is_bs),
+                    ),
+                )
+                weight = (
+                    np.clip(path.coherence * path.mode_quality, 0, 1)
+                    if is_bs and path.splitter_count
+                    else 1.0
+                )
                 if arrival_delays is not None:
-                    group_ps = air_ps
-                    if comp:
-                        displaced = comp.type == T.BD and (height != z or (dx, dy) != d.delta())
-                        group_ps += material_paths_mm(comp, displaced)[1] / 0.299792458
-                        if comp.type == T.MIRROR:
-                            group_ps += mirror_delay_mm(comp) / 0.299792458
-                        if comp.type == T.DELAY_LINE and (
-                            m.t != mode.t or params[name]["pol_selective"] == "all"
-                        ):
-                            group_ps += params[name]["delay_ps"]
+                    group_ps = air_ps + 1000 * (group_mm + stage) / C_UM_PS + extra
                     lo, hi = delays[ray]
                     _merge_interval(next_delays, nxt, lo + group_ps, hi + group_ps)
-                _add(following, nxt, a)
+                if weight < 1:
+                    orth = nxt._replace(environment=environment + ((name, d, hop),))
+                    _add(following, orth, sqrt(1 - weight) * a)
+                    if arrival_delays is not None:
+                        next_delays[orth] = next_delays[nxt]
+                _add(following, nxt, sqrt(weight) * a)
                 beams[x, y, z, nxt.x, nxt.y, nxt.z] += float(np.trace(a @ rho @ a.conj().T).real)
         frontier = following
         delays = next_delays
-    gram = sum(a.conj().T @ a for a in ports.values())
-    residual = float(np.linalg.norm(gram - np.eye(2 * len(modes)), ord=2))
-    return ports, residual, beams
+    return ports, beams
 
 
 def _active(bench, modes):
@@ -240,10 +366,16 @@ def _qfp_readout(engine, bench, src, grid, params):
         0,
     )
     modes = [reference, reference._replace(f=1)]
-    ports, residual, _ = _propagate(engine, bench, src, grid, params, "signal", modes, np.eye(4) / 4, None)
+    ports, residual, _ = _propagate(
+        engine, bench, src, grid, params, "signal", modes, np.eye(4) / 4, None
+    )
     channels = defaultdict(list)
     for (port, name, ray), a in ports.items():
-        if port != "detected" or ray.m not in modes or params[name]["time_gate_bin"] not in (None, ray.m.t):
+        if (
+            port != "detected"
+            or ray.m not in modes
+            or params[name]["time_gate_bin"] not in (None, ray.m.t)
+        ):
             continue
         if np.linalg.norm(a[:, ::2]) > 1e-13:
             channels[ray.m.f].append(a[:, ::2])
@@ -283,6 +415,32 @@ def _tagger_histogram(delta_probs, width_ps, jitter_a_ps, jitter_b_ps):
     return dict(histogram)
 
 
+def _pair_amplitudes(grouped, ensemble, exchange):
+    """Unordered occupation amplitudes with spin indices left unresolved."""
+    if not exchange:
+        for aid, ra, a in grouped["signal"]:
+            for bid, rb, b in grouped["idler"]:
+                yield aid, ra, bid, rb, np.array([(a @ c @ b.T).ravel() * sqrt(w) for w, c in ensemble])
+        return
+    ports = defaultdict(dict)
+    for arm, rows in grouped.items():
+        for name, ray, a in rows:
+            ports[name, ray][arm] = a
+    for u, v in combinations_with_replacement(sorted(ports, key=lambda k: k[0]), 2):
+        left, right = ports[u], ports[v]
+        amplitudes = []
+        for w, c in ensemble:
+            joint = np.zeros((2, 2), complex)
+            if "signal" in left and "idler" in right:
+                joint += left["signal"] @ c @ right["idler"].T
+            if "idler" in left and "signal" in right:
+                joint += (right["signal"] @ c @ left["idler"].T).T
+            # Distinct modes collect both orderings. Double occupation has
+            # only one normalized Fock ket, hence the factorial correction.
+            amplitudes.append(joint.ravel() * sqrt(w / (2 if u == v else 1)))
+        yield u[0], u[1], v[0], v[1], np.array(amplitudes)
+
+
 def simulate_multidof_bench(
     bench,
     seed=42,
@@ -320,11 +478,57 @@ def simulate_multidof_bench(
         src = src.model_copy(update={"params": p})
     elif stats:
         p["spdc_mode"] = "heralded"
+    elif p.get("fock_photons") == [1, 1]:
+        p["spdc_mode"] = "entangled"
+        if not {"input_terms", "input_ensemble"} & p.keys():
+            # The mounted Perceval example specifies a product preparation
+            # with one photon on each input. Keep its port conventions.
+            if (
+                any(
+                    p.get(k, "single") != "single"
+                    for k in ("oam_state", "time_bin_state", "freq_bin_state")
+                )
+                or p["oam_entangled_d"] != 1
+            ):
+                raise ValueError(f"{src.id}: specify joint modes via input_terms for a [1,1] Fock pair")
+            p["input_terms"] = [
+                {
+                    arm: dict(
+                        pol=p.get(arm + "_pol", p["initial_pol"]),
+                        l=p.get(arm + "_l", p["initial_l"]),
+                        p=p["initial_p"],
+                        f=p["initial_freq_bin"],
+                        t=p["initial_time_bin"],
+                    )
+                    for arm in ("signal", "idler")
+                }
+            ]
     paired = p["spdc_mode"] == "entangled"
     result.spdc_mode = p["spdc_mode"]
     basis, ensemble, source_metrics = prepare_input(engine, src, p, paired)
     if kind == "tmsv" and (len(ensemble) != 1 or np.linalg.matrix_rank(ensemble[0][1]) != 1):
         raise ValueError("A single TMSV requires one signal and one idler mode")
+    labeled = p.get("distinguishable_arms", bench.graph_metadata.get("distinguishable_arms", False))
+    if paired and not labeled and p["emit_dir"] == p["idler_dir"] and not stats:
+        # Two creation operators in a common incident rail: project onto
+        # the symmetric input subspace before evaluating its marginals.
+        modes = sorted(set(basis[0] + basis[1]))
+        maps = [
+            np.vstack([np.eye(2 * len(modes))[2 * modes.index(m) : 2 * modes.index(m) + 2] for m in arm])
+            for arm in basis
+        ]
+        sym = []
+        for w, c in ensemble:
+            a = maps[0].T @ c @ maps[1]
+            a = a + a.T
+            norm = np.linalg.norm(a)
+            if norm > 1e-14:
+                sym.append((w * norm**2, a / norm))
+        total = sum(w for w, _ in sym)
+        if not total:
+            raise ValueError("Empty bosonic input in a shared rail")
+        basis = (modes, modes)
+        ensemble = [(w / total, a) for w, a in sym]
     result.multidof.update(source_metrics)
     result.active_dofs = _active(bench, basis[0] + (basis[1] if paired else []))
     rate = p["pair_rate_hz"] * p["pump_power_mw"] / 10
@@ -340,6 +544,9 @@ def simulate_multidof_bench(
         return int(round(max(0, n))) if deterministic_counts else int(rng.poisson(max(0, n)))
 
     dets = {c.id: c for c in bench.components if c.type == T.APD}
+    width = bin_width_ps(bench)
+    accepted = defaultdict(float)
+    accepted_bins = defaultdict(lambda: defaultdict(float))
     grouped = defaultdict(list)
     polarizations = defaultdict(lambda: np.zeros((2, 2), complex))
     hist = defaultdict(lambda: defaultdict(lambda: defaultdict(float)))
@@ -347,7 +554,7 @@ def simulate_multidof_bench(
     collected = defaultdict(lambda: defaultdict(lambda: np.zeros((2, 2), complex)))
     if kind == "tmsv":
         left, _, right = np.linalg.svd(ensemble[0][1], full_matrices=False)
-        source_vectors = (left[:,0],right[0])
+        source_vectors = (left[:, 0], right[0])
     gated = defaultdict(float)
     detected_signal = 0.0
     residuals = {}
@@ -355,18 +562,23 @@ def simulate_multidof_bench(
     signal_pol = np.zeros((2, 2), complex)
     planes = defaultdict(float)
     arrival_delays = {}
+    raw, arm_rho = {}, {}
     for idx, arm in enumerate(("signal", "idler") if paired else ("signal",)):
         rho = sum(w * (a @ a.conj().T if idx == 0 else a.T @ a.conj()) for w, a in ensemble)
-        ports, residual, beams = _propagate(
+        arm_rho[arm] = rho
+        raw[arm], beams = _trace(
             engine, bench, src, grid, params, arm, basis[idx], rho, blocked_incidence, arrival_delays
         )
-        residuals[arm] = residual
         arm_accounting[arm] = defaultdict(float)
         for (x, y, z, nx, ny, nz), intensity in beams.items():
             if intensity > 1e-15:
                 result.beams.append(
                     BeamSegment(x1=x, y1=y, z1=z, x2=nx, y2=ny, z2=nz, arm=arm, intensity=intensity)
                 )
+    resolved = _resolve_paths(raw)
+    for idx, (arm, ports) in enumerate(resolved.items()):
+        rho = arm_rho[arm]
+        residuals[arm] = _residual(ports, basis[idx])
         for (port, name, ray), a in ports.items():
             local = a @ rho @ a.conj().T
             prob = max(0.0, float(np.trace(local).real))
@@ -377,14 +589,18 @@ def simulate_multidof_bench(
             m = ray.m
             hist[name]["time_bin_probs"][m.t] += prob
             gate = params[name]["time_gate_bin"]
+            capture = acceptance(params[name], m.t, width, ray.clock_error_ps)
+            accepted[name] += capture * prob
+            accepted_bins[name][gate if gate is not None else m.t] += capture * prob
+            if kind == "tmsv":
+                target = ray._replace(environment=ray.environment + (arm,)) if labeled else ray
+                collected[name][target][:, idx] = sqrt(capture) * a @ source_vectors[idx]
+            grouped[arm].append((name, ray, a))
+            arm_names[name].add(arm)
             if gate is not None and gate != m.t:
                 continue
-            if kind == "tmsv":
-                collected[name][ray][:,idx] = a @ source_vectors[idx]
-            grouped[arm].append((name, m, a))
             gated[name] += prob
             polarizations[name] += local
-            arm_names[name].add(arm)
             planes[ray.z] += prob
             if idx == 0:
                 detected_signal += prob
@@ -408,7 +624,42 @@ def simulate_multidof_bench(
         )
         stats["arm_efficiencies"] = effective
     result.port_accounting["completeness_residual"] = max(residuals.values())
-    result.energy_conserved = max(residuals.values()) < 1e-10
+    truncated = float(result.port_accounting["truncated_prob"])
+    converged = truncated <= 1e-6
+    result.energy_conserved = max(residuals.values()) < 1e-10 and converged
+    shared = any(len(arms) > 1 for arms in arm_names.values())
+    merged_tmsv = kind == "tmsv" and shared
+    exchange = shared and not labeled
+    model = (
+        "indistinguishable_bosonic" if exchange else "disjoint_arm_labeled" if paired else "single_photon"
+    )
+    result.multidof["provenance"] = dict(
+        backend="multidof",
+        distinguishability_model=model,
+        input_photons=stats["strength"] if kind == "fock" else None if stats else 2 if paired else 1,
+        readout_denominator="pulse" if stats else "emitted_pair" if paired else "incident_photon",
+        numerical_truncation_prob=truncated,
+        numerical_converged=converged,
+    )
+    result.multidof["readout_semantics"] = dict(
+        apd_exact_prob="ideal optical mean occupancy per prepared mode, hard bin gate, before QE",
+        coincidence_exact_prob="joint threshold probability per pulse including QE"
+        if merged_tmsv
+        else "ideal pair probability before QE, jitter and dead time",
+        photon_number_probs="detected photon number after jitter gate and QE, before dark and dead time",
+        threshold="one trigger for k >= 1",
+        pnrd="sum detected photons",
+        same_apd="double occupation after QE, not two independent threshold triggers",
+        counts="observed singles or true plus accidental matches, bounded by available triggers",
+    )
+    result.multidof["observed_signal_per_preparation"] = {}
+    result.multidof["preparation_rate_hz"] = rate
+    if not converged:
+        result.warnings.append(
+            f"Numerical propagation unconverged: truncated probability {truncated:.6g}. Increase freq_cutoff or max_hops."
+        )
+    if path_trace is not None:
+        path_trace.update(truncated=not converged, numerical_truncation_prob=truncated)
     result.total_detected_prob = detected_signal
     if detected_signal > 0:
         signal_pol /= detected_signal
@@ -445,66 +696,59 @@ def simulate_multidof_bench(
     duplicate_clicks = defaultdict(lambda: defaultdict(float))
     middle = defaultdict(float)
     output_pol = np.zeros((4, 4), complex)
-    merged_tmsv = kind == "tmsv" and any(len(arms) > 1 for arms in arm_names.values())
+    pair_bins = defaultdict(lambda: defaultdict(float))
     if paired and not merged_tmsv:
         entries = {}
-        time_pairs = defaultdict(lambda: defaultdict(float))
-        for aid, ma, a in grouped["signal"]:
-            for bid, mb, b in grouped["idler"]:
-                joint = np.array([(a @ c @ b.T).ravel() * sqrt(w) for w, c in ensemble])
-                local = joint.T @ joint.conj()
-                prob = float(np.trace(local).real)
-                output_pol += local
-                key = aid, bid
-                if key not in entries:
-                    entries[key] = CoincidenceEntry(apd_a=aid, apd_b=bid)
-                e = entries[key]
-                e.exact_prob += prob
-                if prob == 0.0:
-                    continue
-                time_pairs[key][ma.t, mb.t] += prob
-                for table, k in (
-                    (e.delta_t_probs, ma.t - mb.t),
-                    (e.oam_corr, f"{ma.ell},{mb.ell}"),
-                    (e.freq_corr, f"{ma.f},{mb.f}"),
-                ):
-                    table[k] = table.get(k, 0.0) + prob
-                if aid == bid:
-                    twos[aid] += prob
-                    duplicate_clicks[aid][max(ma.t, mb.t)] += prob
-                if ma.t == mb.t == p["initial_time_bin"] + 1:
-                    middle[f"{aid},{bid}"] += prob
+        common_input = p["emit_dir"] == p["idler_dir"]
+        for aid, ra, bid, rb, joint in _pair_amplitudes(grouped, ensemble, exchange and not common_input):
+            ma, mb = ra.m, rb.m
+            local = joint.T @ joint.conj()
+            prob = float(np.trace(local).real)
+            key = aid, bid
+            if key not in entries:
+                entries[key] = CoincidenceEntry(apd_a=aid, apd_b=bid)
+            e = entries[key]
+            ga, gb = params[aid]["time_gate_bin"], params[bid]["time_gate_bin"]
+            accepted_pair = (
+                prob
+                * acceptance(params[aid], ma.t, width, ra.clock_error_ps)
+                * acceptance(params[bid], mb.t, width, rb.clock_error_ps)
+            )
+            ta = ma.t if ga is None else ga
+            tb = mb.t if gb is None else gb
+            pair_bins[key][ta, tb] += accepted_pair
+            if aid == bid:
+                twos[aid] += accepted_pair
+                duplicate_clicks[aid][max(ta, tb)] += accepted_pair
+            if ga not in (None, ma.t) or gb not in (None, mb.t):
+                continue
+            output_pol += local
+            e.exact_prob += prob
+            if not prob:
+                continue
+            for table, k in (
+                (e.delta_t_probs, ma.t - mb.t),
+                (e.oam_corr, f"{ma.ell},{mb.ell}"),
+                (e.freq_corr, f"{ma.f},{mb.f}"),
+            ):
+                table[k] = table.get(k, 0.0) + prob
+            if ma.t == mb.t == p["initial_time_bin"] + 1:
+                middle[f"{aid},{bid}"] += prob
         for (aid, bid), e in entries.items():
-            scale = rate * calibrated_apd_qe(dets[aid]) * calibrated_apd_qe(dets[bid])
-            e.true_rate_hz = e.exact_prob * scale
+            qa, qb = calibrated_apd_qe(dets[aid]), calibrated_apd_qe(dets[bid])
+            e.true_rate_hz = rate * qa * qb * sum(pair_bins[aid, bid].values())
             if kind == "tmsv":
-                a = min(1.0, gated[aid] * calibrated_apd_qe(dets[aid]))
-                b = min(1.0, gated[bid] * calibrated_apd_qe(dets[bid]))
-                click_pair = tmsv_coincidence(stats["strength"], a, b)
-                # A coincidence is a pair of detector triggers, even for PNRDs.
-                e.true_rate_hz = rate * click_pair
-                scale = e.true_rate_hz / e.exact_prob if e.exact_prob else 0.0
-                stats.setdefault("joint_threshold_probs", {})[f"{aid},{bid}"] = click_pair
-            records = []
-            for (ta, tb), mass in time_pairs[aid, bid].items():
-                n = counts(mass * scale * int_time)
-                e.delta_t_counts[ta - tb] = e.delta_t_counts.get(ta - tb, 0) + n
-                records.append(dict(signal_bin=ta, idler_bin=tb, probability=mass, counts=n))
-            if "time" in result.active_dofs:
-                widths = {
-                    abs(v["delay_ps"] / v["delay_bins"])
-                    for v in params.values()
-                    if v.get("delay_bins") and v.get("delay_ps")
-                }
-                width = bench.graph_metadata.get(
-                    "time_bin_width_ps", next(iter(widths)) if len(widths) == 1 else 1000.0
+                click_pair = tmsv_coincidence(
+                    stats["strength"], min(1.0, accepted[aid] * qa), min(1.0, accepted[bid] * qb)
                 )
-                tagger = result.multidof.setdefault("time_tagger", [])
-                tagger.append(
+                e.true_rate_hz = rate * click_pair
+                stats.setdefault("joint_threshold_probs", {})[f"{aid},{bid}"] = click_pair
+            if "time" in result.active_dofs:
+                result.multidof.setdefault("time_tagger", []).append(
                     dict(
                         apd_a=aid,
                         apd_b=bid,
-                        joint_bins=records,
+                        joint_bins=[],
                         bin_width_ps=width,
                         jittered_delta_t_probs=_tagger_histogram(
                             e.delta_t_probs,
@@ -514,7 +758,6 @@ def simulate_multidof_bench(
                         ),
                     )
                 )
-            e.counts = sum(e.delta_t_counts.values())
             result.coincidences.append(e)
         norm = float(np.trace(output_pol).real)
         if norm > 1e-15:
@@ -535,8 +778,9 @@ def simulate_multidof_bench(
                 for t, mass in entry.delta_t_probs.items():
                     histogram[t] += mass
             result.multidof["delta_t_probs"] = dict(histogram)
+    bin_rates, survival = {}, {}
     for name, c in dets.items():
-        prob, local, qe = gated[name], polarizations[name], calibrated_apd_qe(c)
+        prob, local, qe = accepted[name], polarizations[name], calibrated_apd_qe(c)
         two = twos[name]
         photon = {0: max(0.0, 1 - prob + two), 1: max(0.0, prob - 2 * two)}
         if paired:
@@ -556,21 +800,20 @@ def simulate_multidof_bench(
                     "threshold_click" if params[name]["detector_mode"] == "threshold" else "mean_photons"
                 ]
             )
-        elif params[name]["detector_mode"] == "pnrd":
-            photon = dict(enumerate(pnrd_povm(len(photon)-1, qe) @ list(photon.values())))
+        else:
+            photon = dict(enumerate(pnrd_povm(len(photon) - 1, qe) @ list(photon.values())))
         total = _dead_time_rate(signal + dark, params[name]["dead_time_ns"])
-        gate = params[name]["time_gate_bin"]
-        live = total / (signal + dark) if signal + dark else 1.0
-        time_counts = {}
-        for t, v in hist[name]["time_bin_probs"].items():
-            if gate is None or gate == t:
-                clicks = v * qe
-                if params[name]["detector_mode"] == "threshold":
-                    clicks -= duplicate_clicks[name][t] * qe**2
-                if stats:
-                    clicks = signal/rate * v/prob if prob and rate else 0.
-                time_counts[t] = counts(clicks * rate * int_time * live)
-        observed_counts = sum(time_counts.values()) + counts(dark * int_time * live)
+        live = survival[name] = total / (signal + dark) if signal + dark else 1.0
+        result.multidof["observed_signal_per_preparation"][name] = (
+            float(signal * live / rate) if rate else 0.0
+        )
+        bin_rates[name] = {}
+        for t, v in accepted_bins[name].items():
+            clicks = v * qe
+            if params[name]["detector_mode"] == "threshold":
+                clicks -= duplicate_clicks[name][t] * qe**2
+            raw = signal * v / prob if stats and prob else clicks * rate
+            bin_rates[name][t] = max(0.0, raw * live)
         result.apds.append(
             APDReadout(
                 detector_id=name,
@@ -581,7 +824,7 @@ def simulate_multidof_bench(
                 arm="both"
                 if len(arm_names[name]) > 1
                 else next(iter(arm_names[name]), c.params.get("arm", "signal")),
-                exact_prob=prob,
+                exact_prob=gated[name],
                 h_prob=local[0, 0].real,
                 v_prob=local[1, 1].real,
                 stokes=rho_to_stokes(local),
@@ -590,9 +833,7 @@ def simulate_multidof_bench(
                 signal_rate_hz=signal,
                 dark_count_hz=dark,
                 total_rate_hz=total,
-                counts=observed_counts,
                 integration_time_s=int_time,
-                time_bin_counts=time_counts,
                 **hist[name],
             )
         )
@@ -614,7 +855,16 @@ def simulate_multidof_bench(
                     apd_b=b,
                     exact_prob=click,
                     true_rate_hz=rate * click,
-                    counts=counts(rate * click * int_time),
                 )
             )
+    observe(
+        result,
+        bin_rates,
+        pair_bins,
+        survival,
+        int_time,
+        bench.coincidence_window_ns * 1e-9,
+        counts,
+        deterministic_counts,
+    )
     return result

@@ -187,7 +187,11 @@ def _compile(bench, board_size_mm, engine):
                 true_rate_hz=c.true_rate_hz,
                 accidental_rate_hz=c.accidental_rate_hz,
                 exact_prob=c.exact_prob,
-                expected_counts=(c.true_rate_hz + c.accidental_rate_hz) * integration,
+                expected_counts=min(
+                    c.true_rate_hz + c.accidental_rate_hz,
+                    *(a.total_rate_hz for a in sim.apds if a.detector_id in (c.apd_a, c.apd_b)),
+                )
+                * integration,
                 measured=None,
             )
             for c in sim.coincidences
@@ -209,7 +213,7 @@ def _compile(bench, board_size_mm, engine):
             sheet["installable"] = False
             sheet["errors"].append(
                 dict(
-                    code="SETTING_VALIDATION",
+                    code="NUMERICAL_TRUNCATION" if trace.get("truncated") else "SETTING_VALIDATION",
                     setting_id=sid,
                     message=f"OPL {audit['opl_status']}, missing pairs {missing}, arm mismatch {wrong_arms}, truncated {trace.get('truncated', False)}",
                 )

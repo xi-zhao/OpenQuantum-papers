@@ -214,27 +214,35 @@ def measure(b, trials, rebuild, shot, intervention=None):
         c = trial.get_component(action["component_id"])
         kind = action["intervention_type"]
         key = INTERVENTIONS[kind][1]
-        c.params[key] = (
-            0.0 if kind == "vbd_block" else c.params.get(key, 0.0) + action["value"]
-        )
+        c.params[key] = 0.0 if kind == "vbd_block" else c.params.get(key, 0.0) + action["value"]
+    if name == "franson":
+        for c in trial.components:
+            if c.type.value == "APD":
+                c.params["time_gate_bin"] = 1
     sim = simulate(trial)
+    # Reuse the calibrated, gated, live-time corrected signal rates from
+    # the engine. Incident-budget trials exclude independent dark triggers.
+    if name != "cv_epr":
+        flux = sim.multidof["preparation_rate_hz"]
+        singles = sim.multidof["observed_signal_per_preparation"]
+        pairs = {(c.apd_a, c.apd_b): c.true_rate_hz / flux if flux else 0.0 for c in sim.coincidences}
     if name == "cv_epr":
         cov = homodyne_frame(trial, sim.multidof["cv"])
         corr = cov[0, 2] / np.sqrt(cov[0, 0] * cov[2, 2])
         p = 0.5 + asin(np.clip(corr, -1, 1)) / pi
         endpoint = "homodyne equal signs"
     elif name == "franson":
-        p = sim.multidof["franson_middle_slot_probs"].get("0+,1+", 0.0)
+        p = pairs.get(("0+", "1+"), 0.0)
         endpoint = "central ++ coincidence"
     elif name == "hyper_bsm":
-        p = sum(c.exact_prob for c in sim.coincidences if c.apd_a[-1] == c.apd_b[-1])
+        p = sum(v for (a, b), v in pairs.items() if a[-1] == b[-1])
         endpoint = "matching analyzer signs"
     elif name == "walk_3d":
-        p = sum(d.exact_prob for d in sim.apds)
+        p = sum(singles.values())
         endpoint = "collected lattice output"
     else:
         endpoint = "odd" if name == "oam_parity" else "0zero"
-        p = next(d.exact_prob for d in sim.apds if d.detector_id == endpoint)
+        p = singles[endpoint]
     events = trials
     if name in ("franson", "hyper_bsm"):
         if trials % 2:
@@ -243,9 +251,9 @@ def measure(b, trials, rebuild, shot, intervention=None):
     if name == "cv_epr":
         collected = 1.0  # Every balanced-homodyne shot gives a real-valued outcome.
     elif name in ("franson", "hyper_bsm"):
-        collected = sum(c.exact_prob for c in sim.coincidences)
+        collected = sum(pairs.values())
     else:
-        collected = sum(d.exact_prob for d in sim.apds)
+        collected = sum(singles.values())
     mass = np.array([p, collected - p, 1 - collected])
     if np.min(mass) < -1e-9 or not np.isfinite(mass).all():
         raise ValueError("Physical outcomes do not define a normalized distribution")

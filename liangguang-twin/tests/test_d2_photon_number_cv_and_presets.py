@@ -59,7 +59,8 @@ def test_pulse_statistics_on_bench(kind, mode):
             dark_count_hz=0,
             dead_time_ns=0,
         ),
-        optic("APD", 1, 4, id="b", quantum_efficiency=0.55),
+        # Both live fractions must be unity for the ideal pulse formula below.
+        optic("APD", 1, 4, id="b", quantum_efficiency=0.55, dead_time_ns=0),
     ]
     obs = simulate(cs)
     a = obs.apds[0]

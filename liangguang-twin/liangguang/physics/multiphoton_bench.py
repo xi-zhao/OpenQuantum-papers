@@ -92,6 +92,44 @@ def _temporal_overlap(delta_fs, width_a, width_b):
 
 def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
     """Compile physical connections, Jones scattering and the incident Fock state."""
+    # Reject before tracing: a missing operator must never become a wire,
+    # even if its graph ports would also cause a connectivity error.
+    for c in bench.components:
+        p = c.params
+        if c.type == T.PPKTP:
+            for key in (
+                "input_terms",
+                "input_ensemble",
+                "oam_entangled_d",
+                "time_bin_state",
+                "freq_bin_state",
+                "oam_state",
+                "source_kind",
+            ):
+                if key not in p:
+                    continue
+                if key == "oam_entangled_d" and p[key] == 1:
+                    continue
+                if key in ("time_bin_state", "freq_bin_state", "oam_state") and p[key] == "single":
+                    continue
+                if key == "source_kind" and p[key] in ("spdc", "fock"):
+                    continue
+                raise ValueError(f"{c.id} PPKTP: unsupported {key}")
+        if c.type == T.SLM and p.get("mode", "spp") != "spp":
+            raise ValueError(f"{c.id} SLM: unsupported mode={p['mode']}")
+        if c.type in (
+            T.QPLATE,
+            T.DOVE,
+            T.OAM_SORTER,
+            T.EOM,
+            T.PULSE_SHAPER,
+            T.WDM,
+            T.BD,
+            T.SQUEEZER,
+            T.HOMODYNE,
+            T.DELAY_LINE,
+        ):
+            raise ValueError(f"{c.id}: unsupported {c.type.value}")
     net = BenchNetwork(bench)
     wires, group, bandwidth, ops, det = {}, {}, {}, [], {}
     origin = {}
@@ -101,6 +139,15 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
     occupied = []
     explicit_modes = None
     bell_state = None
+
+    def reflected(ell, node):
+        if (
+            bench.graph_metadata.get("oam_reflection_parity", True)
+            and node.params.get("flip_oam_on_reflect", True)
+            and not node.params.get("preserve_oam_parity", False)
+        ):
+            return -ell
+        return ell
 
     def allocate():
         nonlocal n
@@ -138,7 +185,7 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
             wires[sid, port] = mode
             orbital[mode] = integer(p.get(port + "_l", p.get("initial_l", 0)), -100000, 100000)
             carrier_ghz[mode] = number(p.get(port + "_frequency_ghz", 0))
-            emission_fs[mode] = number(p.get(port+"_delay_fs", 0))
+            emission_fs[mode] = number(p.get(port + "_delay_fs", 0))
             group[mode], bandwidth[mode], origin[mode] = 0.0, None, mode
             occupied.extend([mode] * integer(count, 0, 4))
             pol = p.get(port + "_pol", p.get("initial_pol", "H"))
@@ -182,7 +229,11 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
                 sigmas = [_fwhm_nm_to_sigma_rad_per_fs(w or 3.0) for w in (wa, wb)]
                 detuning = 2 * math.pi * 1e-6 * (carrier_ghz[ia] - carrier_ghz[ib])
                 spectral = math.exp(-(detuning**2) / sum(s * s for s in sigmas))
-                candidate_overlap = _temporal_overlap(candidate, wa, wb)*spectral*(orbital[ia]==orbital[ib])
+                candidate_overlap = (
+                    _temporal_overlap(candidate, wa, wb)
+                    * spectral
+                    * (orbital[a] == reflected(orbital[b], node))
+                )
                 if delta is not None and abs(overlap - candidate_overlap) > 1e-9:
                     raise ValueError(
                         "Distinct pair overlaps at parallel recombiners require temporal modes"
@@ -192,6 +243,8 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
                 # One occupied entrance: both exits inherit its source envelope.
                 incident = next(iter(ins.values()))
                 for mode in (a, b):
+                    if mode != incident and orbital.get(incident) is not None:
+                        orbital[mode] = reflected(orbital[incident], node)
                     group[mode] = group[incident]
                     bandwidth[mode] = bandwidth.get(incident)
                     origin[mode] = origin.get(incident)
@@ -222,12 +275,20 @@ def compile_bench_to_perceval(bench: BenchState, n_photons: int | None = None):
                         matrix(number(node.params.get("angle_deg", 0))),
                     )
                 )
+            elif node.type == T.MIRROR and orbital.get(mode) is not None:
+                orbital[mode] = reflected(orbital[mode], node)
             elif node.type == T.IF:
                 width = number(node.params.get("fwhm_nm", 3), 0.001, 500)
                 previous = bandwidth.get(mode)
                 bandwidth[mode] = width if previous is None else (previous**-2 + width**-2) ** -0.5
-            elif node.type == T.BD:
-                raise ValueError("Walkoff crystals require a separate spatial displacement model")
+            elif node.type == T.SLM:
+                if group.get(mode) is None or len(selected) != 2:
+                    raise ValueError(f"{nid} SLM: delta_l requires an unmixed two-photon input")
+                orbital[mode] += integer(node.params.get("delta_l", 1), -100000, 100000)
+                eff = number(node.params.get("diffraction_efficiency", 0.85), 0, 1)
+                if "transmission" not in node.params:
+                    eff *= 0.96
+                ops.append(([2 * mode, 2 * mode + 1], np.eye(2) * math.sqrt(eff)))
             wires[nid, "out"] = mode
     if explicit_modes is not None:
         occupied = [integer(i, 0, n - 1) for i in explicit_modes]
@@ -293,7 +354,9 @@ def simulate_multiphoton_bench(bench: BenchState, n_photons: int | None = None):
     )
 
 
-def multidof_hom(delay_fs=0.0, pol_angle_deg=0.0, signal_l=0, idler_l=0, detuning_ghz=0.0, bandwidth_nm=3.0):
+def multidof_hom(
+    delay_fs=0.0, pol_angle_deg=0.0, signal_l=0, idler_l=0, detuning_ghz=0.0, bandwidth_nm=3.0
+):
     """Balanced HOM with independent pure internal modes and Gaussian spectra.
 
     Both spectra have the same intensity FWHM. Detuning is an ordinary

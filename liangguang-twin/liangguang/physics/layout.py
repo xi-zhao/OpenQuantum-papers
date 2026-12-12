@@ -1383,10 +1383,29 @@ def compile_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
             metrics={"logical_node_count": len(logical_ids)},
         )
         _conflict(layout, "INVALID_IMPORT", logical_ids, str(exc), "Correct the bench parameters.")
+    if layout.feasible and any(
+        c.type.value == "EOM" and c.params.get("mode") == "rf_freq" for c in bench.components
+    ):
+        from .engine import QuantumOpticsEngine
+
+        probe = QuantumOpticsEngine().simulate(bench, deterministic_counts=True)
+        provenance = probe.multidof.get("provenance", {})
+        if provenance.get("numerical_converged") is False:
+            _conflict(
+                layout,
+                "NUMERICAL_TRUNCATION",
+                logical_ids,
+                f"Frequency propagation unconverged, truncated probability {provenance['numerical_truncation_prob']:.6g}",
+                "Increase EOM freq_cutoff before export.",
+            )
     if not layout.physical_optics and layout.feasible:
-        _conflict(layout, "EMPTY_LAYOUT", logical_ids, "No physical optics.", "Place optics before export.")
+        _conflict(
+            layout, "EMPTY_LAYOUT", logical_ids, "No physical optics.", "Place optics before export."
+        )
     schematic = render_schematic_svg(graph, layout, sim)
-    data = dict(schematic_svg=schematic, logical_node_ids=logical_ids, required_board_mm=layout.required_mm)
+    data = dict(
+        schematic_svg=schematic, logical_node_ids=logical_ids, required_board_mm=layout.required_mm
+    )
     if layout.feasible:
         physical = render_physical_mm_blueprint_svg(layout, sim, theme)
         try:

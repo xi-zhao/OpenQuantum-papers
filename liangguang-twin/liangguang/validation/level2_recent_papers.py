@@ -807,3 +807,119 @@ def run_recent_frontier_papers(engine: QuantumOpticsEngine, decompose_su2_fn) ->
         _repro_p17_lin_2023_synth_magnetic(engine),
         _repro_p16_lin_2022_nh_tai(engine),
     ]
+
+
+def multidof_paper_checks(engine):
+    """Four additional protocol checks. Experimental summaries are references."""
+    from liangguang.physics.multidof_presets import qfp_bench, cglmp
+    from ._zhou_walk import evaluate_walk
+    from .multidof_cross_solver import cglmp_statistic, hom_exchange_scan, simulate
+
+    def check(name, year, citation, doi, title, passed, threshold, **metrics):
+        return dict(
+            id="F1-" + name,
+            devices_used={
+                "Zhou-3D": ["PPKTP", "HWP", "QWP", "EOM", "BD (H/V)", "APD"],
+                "Lu-QFP": ["PPKTP", "EOM", "PULSE_SHAPER", "WDM", "APD"],
+                "Dada-OAM": ["PPKTP", "SLM", "SMF", "APD"],
+                "HOM-Exchange": ["PPKTP", "MIRROR", "BS", "SLM", "APD"],
+            }[name],
+            group="多自由度协议",
+            year=year,
+            citation=citation,
+            doi=doi,
+            title=title,
+            era="多自由度协议",
+            passed=bool(passed),
+            threshold=threshold,
+            metrics=metrics,
+        )
+
+    err, fidelity = evaluate_walk(engine)
+    zhou = check(
+        "Zhou-3D",
+        2025,
+        "K. Zhou et al., PRL 134, 210201, Fig. S1",
+        "10.1103/PhysRevLett.134.210201",
+        "九步横纵 BD 行走与三拷贝 POVM",
+        err < 1e-8 and abs(fidelity - 0.8) < 1e-8,
+        "12 态六端绝对概率和平均保真度误差均 < 1e-8",
+        max_povm_prob_err=err,
+        mean_estimation_fidelity=fidelity,
+        published="0.7968 ± 0.0003",
+    )
+    cs = qfp_bench()
+    ideal = simulate(cs).multidof["qfp"]
+    # Fig. 2, 25 GHz spacing. Lump patch and controller loss into the shaper.
+    for c in cs:
+        if c.type.value in ("PULSE_SHAPER", "EOM"):
+            db = 2.8 if c.type.value == "EOM" else 12.5 - 2 * 2.8
+            c.params["transmission"] = 10 ** (-db / 10)
+    lossy = simulate(cs).multidof["qfp"]
+    f, p = ideal["gate_fidelity"], ideal["success_probability"]
+    throughput = lossy["success_probability"]
+    lu = check(
+        "Lu-QFP",
+        2018,
+        "H.-H. Lu et al., PRL 120, 030502, Figs. 2–3",
+        "10.1103/PhysRevLett.120.030502",
+        "频率箱 Hadamard 与 12.5 dB 插损",
+        abs(f - 0.999999998) < 1e-9
+        and abs(p - 0.9747) < 5e-5
+        and abs(throughput - p * 10**-1.25) < 1e-10
+        and abs(throughput - 0.0548) < 1e-4
+        and abs(lossy["gate_fidelity"] - f) < 1e-10,
+        "理想子空间保真度与成功率、均匀插损下的端到端透射率",
+        gate_fidelity=f,
+        subspace_probability=p,
+        throughput=throughput,
+        published_f="0.99998 ± 0.00003",
+        published_p="0.9739 ± 0.0003",
+        published_p_times_transmission=0.9739 * 10**-1.25,
+    )
+
+    table = np.empty((2, 2, 3, 3))
+    for a, b, k, m in np.ndindex(table.shape):
+        table[a, b, k, m] = simulate(cglmp(a, b, k, m)).coincidences[0].exact_prob
+    ideal_i = float(cglmp_statistic(table))
+
+    # Tables S3/S4: infer the background/signal ratio from d=2 ONLY.
+    # Conditional on equal background per collected channel, the noise odds
+    # scale with the number of channels. Scalar loss alone cancels from I3.
+    # Exploratory transfer, not an identified radial coupling matrix.
+    def transfer(s2):
+        odds = 1.5 * (math.sqrt(8) / s2 - 1)
+        return float(cglmp_statistic((table + odds / 9) / (1 + odds)))
+
+    all_p, p0 = transfer(2.79), transfer(2.45)
+    dada = check(
+        "Dada-OAM",
+        2011,
+        "A. C. Dada et al., Nature Phys. 7, 677, Tables S1/S3/S4",
+        "10.1038/nphys1996",
+        "三维 OAM CGLMP 与两种径向收集口径的背景模型",
+        np.max(abs(table.sum(axis=(2, 3)) - 1)) < 1e-10
+        and abs(ideal_i - 2.872934051) < 1e-8
+        and abs(all_p - 2.78) <= 0.04
+        and abs(p0 - 2.40) <= 0.10,
+        "理想 I₃ 误差 < 1e-8，二维标定的背景模型与三维实测相差不超过一个报告标准差",
+        ideal_i3=ideal_i,
+        all_p=all_p,
+        p0=p0,
+        published_all_p="2.78 ± 0.04",
+        published_p0="2.40 ± 0.10",
+        model="探索性估计，按二维 S₂=2.79/2.45 推断背景信号比，假设随维数线性增长",
+    )
+
+    scan = hom_exchange_scan()
+    hom = check(
+        "HOM-Exchange",
+        2021,
+        "Temporal distinguishability in Hong–Ou–Mandel interference, npj Quantum Information, Fig. 2",
+        "10.1038/s41534-021-00504-0",
+        "偏振、频率双峰与延迟 HOM 理论对照（含 SLM 控制）",
+        scan["max_error"] < 1e-8 and scan["visibility"] > 0.999999,
+        "高斯解析式与 SLOS 对照，双频简化模型，未拟合实验光谱",
+        **scan,
+    )
+    return [zhou, lu, dada, hom]

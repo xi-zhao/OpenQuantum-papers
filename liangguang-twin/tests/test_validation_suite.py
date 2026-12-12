@@ -1,4 +1,4 @@
-"""Automated regression tests for Level 1 (21 checks), Level 2 (36 Papers · 23 Peng Xue 2015–2026), Level 3 (6 Sim-to-Real/System-ID) & Lab Alignment Guide."""
+"""Automated regression tests for Level 1 (21 checks), Level 2 (40 checks · 23 Peng Xue 2015–2026), Level 3 (6 Sim-to-Real/System-ID) & Lab Alignment Guide."""
 
 from __future__ import annotations
 
@@ -15,14 +15,15 @@ def test_level1_level2_level3_physics_validation_all_pass(tmp_path: Path):
     report = run_full_validation(output_dir=tmp_path / "validation")
     assert report["all_passed"] is True
     assert report["summary"]["level1_passed"] == 21
-    assert report["summary"]["level2_passed"] == 36
+    assert report["summary"]["level2_passed"] == 40
     assert report["summary"]["level2_recent_passed"] >= 14
     assert report["summary"]["level3_passed"] == 6
-    assert report["summary"]["total_checks"] == report["summary"]["total_passed"] == 63
+    assert report["summary"]["total_checks"] == report["summary"]["total_passed"] == 67
     assert report["level2"]["by_group"]["薛鹏组"] == {"passed": 23, "total": 23}
     assert report["level2"]["by_group"]["中科大"] == {"passed": 3, "total": 3}
     assert report["level2"]["by_group"]["多光子与高维OAM"] == {"passed": 4, "total": 4}
     assert report["level2"]["by_group"]["国际里程碑"] == {"passed": 6, "total": 6}
+    assert report["level2"]["by_group"]["多自由度协议"] == {"passed": 4, "total": 4}
     # Verify ZERO year gaps across 2015–2026 for Peng Xue group!
     xue_years = {p["year"] for p in report["level2"]["papers"] if p.get("group") == "薛鹏组"}
     assert set(range(2015, 2027)).issubset(xue_years)
@@ -41,7 +42,7 @@ def test_validation_and_lab_alignment_api_endpoints(tmp_path: Path):
     assert res.status_code == 200
     body = res.json()
     assert body["all_passed"] is True
-    assert body["summary"]["total_checks"] == 63
+    assert body["summary"]["total_checks"] == 67
 
     latest = client.get("/api/validation/latest")
     assert latest.status_code == 200

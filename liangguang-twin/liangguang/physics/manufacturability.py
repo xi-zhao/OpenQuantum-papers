@@ -174,9 +174,19 @@ def _discrete_opl(bench, layout):
     from liangguang.core.optical_graph import bench_to_optical_graph
     from liangguang.physics.optical_path import material_paths_mm
 
+    from liangguang.physics.multidof import bin_width_ps, C_UM_PS
+
+    width = bin_width_ps(bench)
+    clock_errors = {
+        c.id: C_UM_PS * (c.params.get("delay_ps", 1000.0) - width * c.params.get("delay_bins", 1))
+        for c in bench.components
+        if c.type == ComponentType.DELAY_LINE
+    }
     graph = bench_to_optical_graph(bench)
     nodes = {c.id: c for c in bench.components}
-    axes = {node: pt for o in layout.physical_optics for node, pt in zip(o.logical_node_ids, o.beam_axes_mm)}
+    axes = {
+        node: pt for o in layout.physical_optics for node, pt in zip(o.logical_node_ids, o.beam_axes_mm)
+    }
     if not axes:
         axes = {
             c.id: (bench.grid_pitch_mm * c.x, bench.grid_pitch_mm * c.y, bench.beam_height_mm + 4 * c.z)
@@ -207,6 +217,9 @@ def _discrete_opl(bench, layout):
                 length += mirror_delay_mm(source)
             _, substrate = material_paths_mm(source, e.src_port == "e")
             lengths = bounds[key] + 1000 * np.array([length, length + substrate])
+            if source.id in clock_errors:
+                mismatch = clock_errors[source.id]
+                lengths[:, 1] += [min(0., mismatch), max(0., mismatch)]
             dest = dst, e.arm, nodes[dst].z if e.dst_z is None else e.dst_z
             if dest in bounds:
                 lengths = np.stack(
@@ -235,6 +248,7 @@ def _discrete_opl(bench, layout):
     matched = bool(reports and all(r["total_matched"] for r in reports))
     return dict(
         geometry_basis="placed_discrete_arm_path_bounds",
+        clock_errors_um=clock_errors,
         filter_fwhm_nm=fwhm,
         all_matched=matched,
         geom_all_matched=bool(reports and all(r["geom_matched"] for r in reports)),
