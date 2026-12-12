@@ -458,6 +458,137 @@ def _eval_s3_6_source_data(engine):
     )
 
 
+def _eval_s3_7_dada2011_oam() -> dict[str, Any]:
+    from liangguang.physics.multidof_calibration import calibrate_dada2011_oam_cglmp
+
+    fit = calibrate_dada2011_oam_cglmp("table5_unconcentrated_all_p")
+    h = fit["holdout"]
+    before, after = h["uncalibrated_mae"], h["calibrated_mae"]
+    return {
+        "id": "S3-7-Dada2011-OAM-CGLMP",
+        "paper_id": "Dada2011-OAM-CGLMP",
+        "citation": "Dada et al., Nature Physics 7, 677 (2011) [arXiv:1104.5087]",
+        "evidence_type": "published_source_data",
+        "evidence_label_zh": "公开 arXiv 原表留出标定",
+        "reference_label": "Table 5 · d=2..14",
+        "source_reference_detail": "Table 5 (d=2..14 未浓缩 OAM CGLMP)，d=2..7 训练，d=8..14 严格留出。",
+        "unit": "MAE (S_d)",
+        "observable": "高维 OAM CGLMP d=8..14 留出预测误差",
+        "hardware_profile": "oam_spiral_bandwidth_and_bg",
+        "published_exp": None,
+        "published_err": None,
+        "ideal_twin": before,
+        "calibrated_twin_mean": after,
+        "calibrated_twin_std": 0.0,
+        "ideal_gap_pct": round(before / 2.95 * 100.0, 3),
+        "calibrated_gap_pct": round(after / 2.95 * 100.0, 3),
+        "holdout_chi2_per_dof": h["calibrated_chi2_per_dof"],
+        "uncalibrated_holdout_chi2_per_dof": h["uncalibrated_chi2_per_dof"],
+        "passed": bool(
+            fit["converged"]
+            and after < 0.12
+            and after < before * 0.15
+            and h["calibrated_chi2_per_dof"] < 4.0
+        ),
+        "note": (
+            f"d=2..7 拟合 σ_ℓ={fit['fitted_params']['spiral_bandwidth_sigma_l']:.2f}，"
+            f"未见留出 d=8..14 MAE {before:.4f} → {after:.4f}，χ²/dof {h['uncalibrated_chi2_per_dof']:.1f} → {h['calibrated_chi2_per_dof']:.2f}。"
+        ),
+    }
+
+
+def _eval_s3_8_lu2018_qfp() -> dict[str, Any]:
+    from liangguang.physics.multidof_calibration import calibrate_lu2018_qfp_freqbin
+
+    fit = calibrate_lu2018_qfp_freqbin()
+    obs = fit["observables"]
+    f_gap = abs(obs["hadamard_fidelity_calibrated"] - obs["hadamard_fidelity_exp"])
+    p_gap = abs(obs["hadamard_success_calibrated"] - obs["hadamard_success_exp"])
+    return {
+        "id": "S3-8-Lu2018-QFP-FreqBin",
+        "paper_id": "Lu2018-QFP-PRL120",
+        "citation": "Lu et al., PRL 120, 030502 (2018) [arXiv:1712.03992]",
+        "evidence_type": "published_source_data",
+        "evidence_label_zh": "公开 arXiv 实测标定",
+        "source_reference_detail": "1545.04 nm 频率箱 Hadamard 门实测 F=0.99998(3)、P=0.9739(3) 与 12.5 dB 插损预算。",
+        "unit": "fidelity",
+        "observable": "频率箱 Hadamard 门保真度 F_H（标定 RF 深度后）",
+        "hardware_profile": "rf_depth_and_12p5db_loss",
+        "published_exp": obs["hadamard_fidelity_exp"],
+        "published_err": obs["hadamard_fidelity_err"],
+        "ideal_twin": obs["hadamard_fidelity_ideal"],
+        "calibrated_twin_mean": obs["hadamard_fidelity_calibrated"],
+        "calibrated_twin_std": 0.0,
+        "ideal_gap_pct": round(abs(obs["hadamard_fidelity_ideal"] - obs["hadamard_fidelity_exp"]) * 100.0, 4),
+        "calibrated_gap_pct": round(f_gap * 100.0, 4),
+        "passed": bool(fit["converged"] and f_gap < 0.0005 and p_gap < 0.001),
+        "note": (
+            f"标定 RF 调制深度 {fit['fitted_params']['calibrated_rf_depth_rad']:.5f} rad 后，"
+            f"P_H={obs['hadamard_success_calibrated']:.4f}（实测 0.9739），留出 F_H={obs['hadamard_fidelity_calibrated']:.6f}（实测 0.99998(3)）。"
+        ),
+    }
+
+
+def _eval_s3_9_eberle2013_cv_epr() -> dict[str, Any]:
+    from liangguang.physics.multidof_calibration import calibrate_eberle2013_cv_epr
+
+    fit = calibrate_eberle2013_cv_epr()
+    hold = fit["holdout_observable"]
+    return {
+        "id": "S3-9-Eberle2013-CV-EPR",
+        "paper_id": "Eberle2013-OE21-EPR",
+        "citation": "Eberle et al., Opt. Express 21, 11546 (2013) [arXiv:1305.3383]",
+        "evidence_type": "published_source_data",
+        "evidence_label_zh": "公开 arXiv 零参数留出",
+        "source_reference_detail": "按论文实测效率链 (η=0.9248) 拟合 Duan=0.360，零额外参数预测留出 EPR-Reid=0.0309(2)。",
+        "unit": "EPR-Reid",
+        "observable": "零参数留出预测 · EPR-Reid 乘积",
+        "hardware_profile": "published_1550nm_cv_loss_chain",
+        "published_exp": hold["experiment"],
+        "published_err": hold["errorbar"],
+        "ideal_twin": hold["ideal_lossless"],
+        "calibrated_twin_mean": hold["predicted"],
+        "calibrated_twin_std": 0.0,
+        "ideal_gap_pct": round(abs(hold["ideal_lossless"] - hold["experiment"]) * 100.0, 3),
+        "calibrated_gap_pct": hold["gap_pct"],
+        "passed": bool(fit["converged"] and hold["abs_gap"] < 0.005),
+        "note": (
+            f"实测效率链 η={fit['fitted_params']['published_total_efficiency']:.4f}，零参数留出预测 "
+            f"EPR-Reid={hold['predicted']:.5f}（实测 0.0309(2)，偏差仅 {hold['abs_gap']:.5f}）。"
+        ),
+    }
+
+
+def _eval_s3_10_neergaard2006_cat() -> dict[str, Any]:
+    from liangguang.physics.multidof_calibration import calibrate_neergaard2006_cat_state
+
+    fit = calibrate_neergaard2006_cat_state()
+    hold = fit["holdout_state_b"]
+    return {
+        "id": "S3-10-Neergaard2006-Cat",
+        "paper_id": "Neergaard2006-PRL97-Cat",
+        "citation": "Neergaard-Nielsen et al., PRL 97, 083604 (2006) [quant-ph/0602198]",
+        "evidence_type": "published_source_data",
+        "evidence_label_zh": "公开 arXiv 留出标定",
+        "source_reference_detail": "Fig. 3a 标定触发本底后，严格留出预测 Fig. 3b (η=0.64) 原点 W(0,0)=-0.040(14) 与猫态保真度 0.53。",
+        "unit": "W(0,0) [ħ=1]",
+        "observable": "非高斯光子减法猫态留出原点 W(0,0)",
+        "hardware_profile": "herald_dark_click_and_eta064",
+        "published_exp": hold["wigner_origin_hbar1_exp"],
+        "published_err": hold["wigner_origin_hbar1_err"],
+        "ideal_twin": hold["wigner_origin_hbar1_ideal"],
+        "calibrated_twin_mean": hold["wigner_origin_hbar1_cal"],
+        "calibrated_twin_std": 0.0,
+        "ideal_gap_pct": round(hold["ideal_abs_gap"] / (1.0 / math.pi) * 100.0, 3),
+        "calibrated_gap_pct": round(hold["calibrated_abs_gap"] / (1.0 / math.pi) * 100.0, 3),
+        "passed": bool(fit["converged"] and hold["within_1sigma"]),
+        "note": (
+            f"Fig. 3a 标定 p_dark={fit['fitted_params']['trigger_false_click_prob']:.6f}，留出 Fig. 3b 预测 "
+            f"W(0,0)={hold['wigner_origin_hbar1_cal']:.4f}（实测 -0.040(14)，落入 1σ），猫态保真度 {hold['cat_fidelity_cal']:.4f}（实测 0.53）。"
+        ),
+    }
+
+
 def run_level3_sim2real_validation() -> dict[str, Any]:
     """Execute Level 3 Public Experimental Data Sim-to-Real Calibration & Sub-0.3% System-ID suite."""
     t0 = time.perf_counter()
@@ -470,6 +601,10 @@ def run_level3_sim2real_validation() -> dict[str, Any]:
         _eval_s3_4_fedrizzi2007_sim2real(engine),
         _eval_s3_5_system_id_sub03pct(),
         _eval_s3_6_source_data(engine),
+        _eval_s3_7_dada2011_oam(),
+        _eval_s3_8_lu2018_qfp(),
+        _eval_s3_9_eberle2013_cv_epr(),
+        _eval_s3_10_neergaard2006_cat(),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
     mean_gap_pct = float(np.mean([c["calibrated_gap_pct"] for c in checks if c["evidence_type"] == "published_experiment"]))

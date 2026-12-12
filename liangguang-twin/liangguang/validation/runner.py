@@ -16,11 +16,11 @@ from liangguang.validation.level3_sim2real import run_level3_sim2real_validation
 def reference_value(check: dict[str, Any]) -> str:
     if check["evidence_type"] == "literature_envelope":
         return f"{check['envelope_center']} ± {check['envelope_half_width']}（包络）"
+    if check.get("published_exp") is not None:
+        return f"{check['published_exp']} ± {check['published_err']}"
     if check["evidence_type"] == "published_source_data":
-        return "Fig. 3 逐格点实测"
-    if check["published_exp"] is None:
-        return "—"
-    return f"{check['published_exp']} ± {check['published_err']}"
+        return str(check.get("reference_label") or "Fig. 3 逐格点实测")
+    return "—"
 
 
 def generate_markdown_report(report: dict[str, Any]) -> str:

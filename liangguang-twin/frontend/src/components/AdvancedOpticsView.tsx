@@ -482,6 +482,163 @@ function PublishedSourceCard() {
   );
 }
 
+function MultiDofPublishedCalibrationCard() {
+  const [bundle, setBundle] = useState<{ count: number; datasets: Record<string, any> } | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState('');
+
+  async function run() {
+    setLoading(true);
+    setError('');
+    try {
+      setBundle(await api.runMultiDofPublishedCalibration());
+    } catch (e) {
+      setError(e instanceof Error ? e.message : '多自由度公开实测标定失败');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  const dada = bundle?.datasets?.dada2011_oam_cglmp;
+  const lu = bundle?.datasets?.lu2018_qfp_freqbin;
+  const eberle = bundle?.datasets?.eberle2013_cv_epr;
+  const nn = bundle?.datasets?.neergaard2006_cat_state;
+  const pts: { d: number; split: string; experiment: number; errorbar: number; ideal: number; calibrated: number }[] =
+    dada?.points ?? [];
+
+  const px = (d: number) => 42 + ((d - 2) / 12) * 536;
+  const py = (val: number) => 126 - ((Math.max(1.0, Math.min(3.1, val)) - 1.0) / 2.1) * 112;
+
+  return (
+    <section className="panel-surface" style={{ padding: 14, display: 'grid', gap: 12 }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+        <div>
+          <strong>多自由度公开 arXiv 实测留出标定（OAM · 频率箱 · CV EPR · 非高斯猫态）</strong>
+          <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+            逐字取自 arXiv 一手原文表：Dada 2011 (1104.5087)、Lu 2018 (1712.03992)、Eberle 2013 (1305.3383)、Neergaard-Nielsen 2006 (quant-ph/0602198)
+          </div>
+        </div>
+        <button className="btn btn-primary" disabled={loading} onClick={run}>
+          {loading ? '标定中…' : '运行四自由度实测留出标定'}
+        </button>
+      </div>
+      {error && <p role="alert">{error}</p>}
+      {bundle && dada && lu && eberle && nn && (
+        <>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="data-table">
+              <thead>
+                <tr>
+                  <th>自由度 / 论文</th>
+                  <th>训练 / 留出协议</th>
+                  <th>未标定理想孪生</th>
+                  <th>标定后留出预测</th>
+                  <th>公开实测基准</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>
+                    <strong>OAM · Dada 2011</strong>
+                    <div className="mono" style={{ fontSize: 11 }}>arXiv:1104.5087</div>
+                  </td>
+                  <td>Table 5 · d=2–7 训练 → d=8–14 留出</td>
+                  <td className="mono">MAE {dada.holdout.uncalibrated_mae.toFixed(4)} · χ²/dof {dada.holdout.uncalibrated_chi2_per_dof.toFixed(1)}</td>
+                  <td className="mono" style={{ color: 'var(--status-pass)' }}>MAE {dada.holdout.calibrated_mae.toFixed(4)} · χ²/dof {dada.holdout.calibrated_chi2_per_dof.toFixed(2)}</td>
+                  <td className="mono">d=2..14 共 13 维实测</td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>频率箱 QFP · Lu 2018</strong>
+                    <div className="mono" style={{ fontSize: 11 }}>arXiv:1712.03992</div>
+                  </td>
+                  <td>标定 RF 调制深度 + 12.5 dB 插损链</td>
+                  <td className="mono">P_H={lu.observables.hadamard_success_ideal.toFixed(4)} · F={lu.observables.hadamard_fidelity_ideal.toFixed(5)}</td>
+                  <td className="mono" style={{ color: 'var(--status-pass)' }}>P_H={lu.observables.hadamard_success_calibrated.toFixed(4)} · F={lu.observables.hadamard_fidelity_calibrated.toFixed(6)}</td>
+                  <td className="mono">P_H=0.9739(3) · F=0.99998(3)</td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>CV EPR · Eberle 2013</strong>
+                    <div className="mono" style={{ fontSize: 11 }}>arXiv:1305.3383</div>
+                  </td>
+                  <td>实测效率 η={eberle.fitted_params.published_total_efficiency} 拟合 Duan → 零参数留出 Reid</td>
+                  <td className="mono">Reid={eberle.holdout_observable.ideal_lossless.toFixed(5)}</td>
+                  <td className="mono" style={{ color: 'var(--status-pass)' }}>Reid={eberle.holdout_observable.predicted.toFixed(5)}（Δ={eberle.holdout_observable.abs_gap.toFixed(5)}）</td>
+                  <td className="mono">Reid=0.0309(2)</td>
+                </tr>
+                <tr>
+                  <td>
+                    <strong>非高斯猫态 · Neergaard 2006</strong>
+                    <div className="mono" style={{ fontSize: 11 }}>quant-ph/0602198</div>
+                  </td>
+                  <td>Fig. 3a 标定触发本底 → Fig. 3b (η=0.64) 留出</td>
+                  <td className="mono">W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_ideal.toFixed(4)}</td>
+                  <td className="mono" style={{ color: 'var(--status-pass)' }}>W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_cal.toFixed(4)} · F={nn.holdout_state_b.cat_fidelity_cal.toFixed(3)}</td>
+                  <td className="mono">W(0,0)=−0.040(14) · F=0.53</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          {pts.length > 0 && (
+            <figure className="dof-figure" style={{ margin: 0 }}>
+              <figcaption>
+                Dada et al. (Nature Physics 2011, Table 5) · 高维 OAM CGLMP S_d 严格留出曲线（d=2–7 训练 / d=8–14 留出）
+              </figcaption>
+              <svg viewBox="0 0 600 150" role="img" aria-label="Dada 2011 高维 OAM CGLMP 实测与标定留出曲线">
+                {/* Holdout shaded region */}
+                <rect x={px(7.5)} y={12} width={px(14) - px(7.5) + 8} height={114} fill="rgba(56,189,248,0.06)" />
+                <line x1={px(7.5)} y1={12} x2={px(7.5)} y2={126} stroke="#38bdf8" strokeDasharray="3 3" strokeWidth="0.9" />
+                <text x={px(4.5)} y={22} textAnchor="middle">训练集 d=2..7</text>
+                <text x={px(11)} y={22} textAnchor="middle">严格留出 d=8..14</text>
+                {/* Classical bound S_d = 2.0 */}
+                <line x1={38} y1={py(2.0)} x2={586} y2={py(2.0)} stroke="#fb7185" strokeDasharray="4 3" strokeWidth="0.9" />
+                <text x={35} y={py(2.0) + 3} textAnchor="end">2.0</text>
+                <text x={35} y={py(3.0) + 3} textAnchor="end">3.0</text>
+                <text x={35} y={py(1.0) + 3} textAnchor="end">1.0</text>
+                <path className="dof-axis" d="M38 12v114h548" />
+                {/* Ideal theory curve */}
+                <polyline
+                  fill="none"
+                  stroke="#64748b"
+                  strokeDasharray="3 2"
+                  strokeWidth="1.2"
+                  points={pts.map((p) => `${px(p.d)},${py(p.ideal)}`).join(' ')}
+                />
+                {/* Calibrated curve */}
+                <polyline
+                  fill="none"
+                  stroke="#34d399"
+                  strokeWidth="1.8"
+                  points={pts.map((p) => `${px(p.d)},${py(p.calibrated)}`).join(' ')}
+                />
+                {/* Measured points + error bars */}
+                {pts.map((p) => (
+                  <g key={p.d}>
+                    <line
+                      x1={px(p.d)}
+                      y1={py(p.experiment + p.errorbar)}
+                      x2={px(p.d)}
+                      y2={py(p.experiment - p.errorbar)}
+                      stroke="#f8fafc"
+                      strokeWidth="1.1"
+                    />
+                    <circle cx={px(p.d)} cy={py(p.experiment)} r="2.8" fill="#f8fafc">
+                      <title>d={p.d} ({p.split}): exp={p.experiment}±{p.errorbar}, cal={p.calibrated}</title>
+                    </circle>
+                    <text x={px(p.d)} y={142} textAnchor="middle">{p.d}</text>
+                  </g>
+                ))}
+              </svg>
+              <small>白点及误差棒为 Dada 2011 实测，灰虚线为理想最大纠缠预测，绿实线为仅用 d=2..7 标定后的物理模型预测，红虚线为局域经典界 S_d = 2.0。</small>
+            </figure>
+          )}
+        </>
+      )}
+    </section>
+  );
+}
+
 function SystemIdTvdChart({ data }: { data: SystemIdResult }) {
   const bars = [
     { label: '未标定训练集', val: data.train.uncalibrated_tvd_pct, color: '#fb7185' },
@@ -1502,6 +1659,7 @@ export const AdvancedOpticsView: React.FC<Props> = ({ presets, onLoadPreset, ses
       {subTab === 'system_id' && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
           <PublishedSourceCard />
+          <MultiDofPublishedCalibrationCard />
           <div className="panel-surface" style={{ padding: 14 }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
               <div>

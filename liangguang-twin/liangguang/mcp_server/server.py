@@ -209,6 +209,14 @@ def simulate_nongaussian_cat(
 
 
 @mcp.tool()
+def calibrate_multidof_published_data(dataset_id: str | None = None) -> str:
+    """Run strict train/holdout Sim-to-Real calibration against verbatim arXiv Multi-DOF experiments (dada2011_oam_cglmp, lu2018_qfp_freqbin, eberle2013_cv_epr, neergaard2006_cat_state)."""
+    from liangguang.physics.multidof_calibration import run_multidof_calibration
+
+    return dof.tool_json(run_multidof_calibration(dataset_id))
+
+
+@mcp.tool()
 def list_tasks() -> str:
     """List all 15 L1–L4 parameterized quantum optics RLVR tasks and their specs."""
     specs = [s.model_dump() for s in list_task_specs()]
