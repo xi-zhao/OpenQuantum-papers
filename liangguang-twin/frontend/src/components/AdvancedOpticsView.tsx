@@ -580,19 +580,38 @@ function MultiDofPublishedCalibrationCard() {
                   >
                     Reid={eberle.holdout_observable.predicted.toFixed(5)}（相对 {eberle.holdout_observable.rel_gap_pct.toFixed(2)}% · {eberle.holdout_observable.residual_sigma >= 0 ? '+' : ''}{eberle.holdout_observable.residual_sigma.toFixed(1)}σ）
                   </td>
-                  <td className="mono">Reid(A|B)=0.0309(2)</td>
+                  <td className="mono">Reid(B|A, 式(3))=0.0309(2)</td>
                 </tr>
                 <tr>
                   <td>
                     <strong>非高斯猫态 · Neergaard 2006</strong>
                     <div className="mono" style={{ fontSize: 11 }}>quant-ph/0602198</div>
                   </td>
-                  <td>单模假设 2.4/3.0 dB（原文增益 1.8/2.3）· Fig. 3a 标定本底 → Fig. 3b 留出</td>
-                  <td className="mono">W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_ideal.toFixed(4)}</td>
-                  <td className="mono" style={{ color: nn.passed ? 'var(--status-pass)' : 'var(--status-fail)' }}>
-                    W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_cal.toFixed(4)} · F(α=1.30)={nn.holdout_state_b.cat_fidelity_at_paper_alpha.toFixed(3)}（扫描最优 {nn.holdout_state_b.cat_fidelity_scan_opt.toFixed(3)}）
+                  <td>
+                    单模假设 {nn.model_assumptions?.state_a_squeezing_db ?? 2.4}/{nn.model_assumptions?.state_b_squeezing_db ?? 3.0} dB（原文增益 1.8/2.3）· Fig. 3a 标定本底 → Fig. 3b 留出（仅判 W(0,0)）
                   </td>
-                  <td className="mono">W(0,0)=−0.040(14) · F(α=1.30)=0.53</td>
+                  <td className="mono">W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_ideal.toFixed(4)}</td>
+                  <td className="mono">
+                    <span style={{ color: nn.holdout_state_b.within_1sigma ? 'var(--status-pass)' : 'var(--status-fail)' }}>
+                      W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_cal.toFixed(4)}
+                    </span>
+                    {' · '}
+                    <span
+                      style={{
+                        color:
+                          nn.holdout_state_b.cat_fidelity_within_tol
+                            ? 'var(--status-pass)'
+                            : 'var(--status-warn)',
+                      }}
+                    >
+                      F(α={Number(nn.holdout_state_b.paper_cat_alpha ?? 1.3).toFixed(2)})={nn.holdout_state_b.cat_fidelity_at_paper_alpha.toFixed(3)}
+                      {nn.holdout_state_b.cat_fidelity_within_tol ? '' : '（未过 F 容差）'}
+                    </span>
+                    （扫描最优 {nn.holdout_state_b.cat_fidelity_scan_opt.toFixed(3)}）
+                  </td>
+                  <td className="mono">
+                    W(0,0)={Number(nn.holdout_state_b.wigner_origin_hbar1_exp ?? -0.04).toFixed(3)}±{Number(nn.holdout_state_b.wigner_origin_hbar1_err ?? 0.014).toFixed(3)} · F(α={Number(nn.holdout_state_b.paper_cat_alpha ?? 1.3).toFixed(2)})={Number(nn.holdout_state_b.cat_fidelity_exp ?? 0.53).toFixed(2)}
+                  </td>
                 </tr>
               </tbody>
             </table>

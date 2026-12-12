@@ -541,9 +541,9 @@ def _eval_s3_9_eberle2013_cv_epr() -> dict[str, Any]:
         "citation": "Eberle et al., Opt. Express 21, 11546 (2013) [arXiv:1305.3383]",
         "evidence_type": "published_source_data",
         "evidence_label_zh": "公开 arXiv 零参数留出",
-        "source_reference_detail": "按论文实测效率链 (η=0.9248) 拟合 Duan=0.360，零额外参数预测留出 EPR-Reid=0.0309(2)。",
+        "source_reference_detail": "按论文实测效率链 (η=0.9248) 拟合 Duan=0.360，零额外参数预测留出 EPR-Reid(B|A, 式(3))=0.0309(2)（仅工程容限 <0.005 通过，超出论文 ±1σ）。",
         "unit": "EPR-Reid",
-        "observable": "零参数留出预测 · EPR-Reid 乘积",
+        "observable": "零参数留出预测 · EPR-Reid(B|A) 乘积",
         "hardware_profile": "published_1550nm_cv_loss_chain",
         "published_exp": hold["experiment"],
         "published_err": hold["errorbar"],
@@ -554,11 +554,12 @@ def _eval_s3_9_eberle2013_cv_epr() -> dict[str, Any]:
         "calibrated_gap_pct": hold["rel_gap_pct"],
         "residual_sigma": hold["residual_sigma"],
         "within_paper_errorbar": hold["within_paper_errorbar"],
+        "gate_scope": "engineering_tolerance_only",
         "passed": bool(fit["converged"] and hold["within_engineering_tolerance"]),
         "note": (
             f"合成效率链 η={fit['fitted_params']['published_total_efficiency']:.4f}，反推等效内部压缩 "
             f"{fit['fitted_params']['inferred_opo_squeezing_db']:.2f} dB；对称模型零参数预测 Reid={hold['predicted']:.5f}"
-            f"（论文 A|B 实测 0.0309(2)，相对偏差 {hold['rel_gap_pct']:.2f}% / {hold['residual_sigma']:+.2f}σ，通过工程容限 <0.005 但超出论文误差条）。"
+            f"（论文式(3) 由 A 推 B 实测 0.0309(2)，对称模型下 A|B 与 B|A 等价；相对偏差 {hold['rel_gap_pct']:.2f}% / {hold['residual_sigma']:+.2f}σ，仅工程容限 <0.005 通过，超出论文误差条）。"
         ),
     }
 
@@ -568,28 +569,43 @@ def _eval_s3_10_neergaard2006_cat() -> dict[str, Any]:
 
     fit = calibrate_neergaard2006_cat_state()
     hold = fit["holdout_state_b"]
+    assump = fit["model_assumptions"]
+    paper_alpha = float(hold["paper_cat_alpha"])
+    paper_f = float(hold["cat_fidelity_exp"])
+    w_exp = float(hold["wigner_origin_hbar1_exp"])
+    w_err = float(hold["wigner_origin_hbar1_err"])
     return {
         "id": "S3-10-Neergaard2006-Cat",
         "paper_id": "Neergaard2006-PRL97-Cat",
         "citation": "Neergaard-Nielsen et al., PRL 97, 083604 (2006) [quant-ph/0602198]",
         "evidence_type": "published_source_data",
         "evidence_label_zh": "公开 arXiv 留出标定",
-        "source_reference_detail": "Fig. 3a 标定触发本底后，严格留出预测 Fig. 3b (η=0.64) 原点 W(0,0)=-0.040(14) 与猫态保真度 0.53。",
+        "source_reference_detail": (
+            f"Fig. 3a 标定触发本底后，严格留出预测 Fig. 3b (η={fit['fitted_params']['published_eta_out_b']:.2f} 推导含暗计数修正) "
+            f"原点 W(0,0)={w_exp:.3f}±{w_err:.3f}（仅以 W(0,0) 落入 1σ 判定通过；固定 α={paper_alpha:.2f} 保真度另列对照）。"
+        ),
         "unit": "W(0,0) [ħ=1]",
-        "observable": "非高斯光子减法猫态留出原点 W(0,0)",
+        "observable": "非高斯猫态留出原点 W(0,0)（仅判 W，F 另列）",
         "hardware_profile": "herald_dark_click_and_eta064",
-        "published_exp": hold["wigner_origin_hbar1_exp"],
-        "published_err": hold["wigner_origin_hbar1_err"],
+        "published_exp": w_exp,
+        "published_err": w_err,
         "ideal_twin": hold["wigner_origin_hbar1_ideal"],
         "calibrated_twin_mean": hold["wigner_origin_hbar1_cal"],
         "calibrated_twin_std": 0.0,
         "ideal_gap_pct": round(hold["ideal_abs_gap"] / (1.0 / math.pi) * 100.0, 3),
         "calibrated_gap_pct": round(hold["calibrated_abs_gap"] / (1.0 / math.pi) * 100.0, 3),
+        "gate_scope": "wigner_origin_1sigma_only",
+        "cat_fidelity_within_tol": hold["cat_fidelity_within_tol"],
         "passed": bool(fit["converged"] and hold["within_1sigma"]),
         "note": (
-            f"在单模假设（2.4/3.0 dB、R=0.05）下由 Fig. 3a 标定等效本底 p_dark={fit['fitted_params']['trigger_false_click_prob']:.6f}，"
-            f"留出 Fig. 3b 预测 W(0,0)={hold['wigner_origin_hbar1_cal']:.4f}（实测 -0.040(14)，{hold['wigner_z_sigma']:+.2f}σ 落入 1σ）；"
-            f"固定论文 α=1.30 保真度 F={hold['cat_fidelity_at_paper_alpha']:.4f}（扫描最优 α={hold['best_cat_alpha_scan']:.3f} 得 {hold['cat_fidelity_scan_opt']:.4f}，实测 0.53）。"
+            f"在单模假设（{assump['state_a_squeezing_db']}/{assump['state_b_squeezing_db']} dB、"
+            f"R={assump['tap_reflectivity_nominal']}）下由 Fig. 3a 标定等效本底 "
+            f"p_dark={fit['fitted_params']['trigger_false_click_prob']:.6f}，"
+            f"留出 Fig. 3b 预测 W(0,0)={hold['wigner_origin_hbar1_cal']:.4f}（实测 {w_exp:.3f}±{w_err:.3f}，"
+            f"{hold['wigner_z_sigma']:+.2f}σ 落入 1σ，本项仅判 W(0,0)）；"
+            f"另列对照：固定论文 α={paper_alpha:.2f} 保真度 F={hold['cat_fidelity_at_paper_alpha']:.4f}"
+            f"（实测 {paper_f:.2f}，差 {hold['cat_fidelity_abs_gap']:.4f}，未纳入通过判据；"
+            f"扫描最优 α={hold['best_cat_alpha_scan']:.3f} 得 {hold['cat_fidelity_scan_opt']:.4f}）。"
         ),
     }
 

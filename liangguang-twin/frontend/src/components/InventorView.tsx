@@ -257,7 +257,7 @@ export const InventorView: React.FC<{
                   <div style={{ background: '#ffffff', borderRadius: 6, padding: 10, overflowX: 'auto' }}>
                     <img
                       src={schematicUrl}
-                      alt={`${result.target_title} 自主发明光路原理图`}
+                      alt={`${result.target_title} 候选优化光路原理图`}
                       style={{ display: 'block', maxWidth: '100%', maxHeight: 320, margin: '0 auto' }}
                     />
                   </div>

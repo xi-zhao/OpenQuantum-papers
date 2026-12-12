@@ -94,6 +94,8 @@ _TARGET_PARAM_MODELS: dict[TargetFamily, type[BaseModel]] = {
 class InventionSpec(BaseModel):
     """Typed specification for candidate-topology selection and continuous multi-DOF optimization."""
 
+    model_config = ConfigDict(extra="forbid")
+
     target_family: TargetFamily = "dual_plane_3d_router"
     inventory_profile: Literal["full_dof", "xue_13"] = "full_dof"
     target_params: dict[str, Any] = Field(default_factory=dict)
@@ -195,16 +197,16 @@ def _attach_invented_protocol(bench: BenchState, title: str, target_desc: str) -
     out.graph_metadata["protocol"] = {
         "schema_version": 1,
         "modules": [
-            {"id": "source", "label": "空白台光源", "members": ids[:1], "order": 0},
+            {"id": "source", "label": "预设候选光源", "members": ids[:1], "order": 0},
             {"id": "invented", "label": title, "members": ids[1:], "order": 1},
         ],
         "hardware_roles": {cid: "fixed" for cid in ids},
-        "settings": [{"id": "invented_opt", "label": f"自主发明最优点 · {title}", "overrides": {}}],
+        "settings": [{"id": "invented_opt", "label": f"候选优化最优点 · {title}", "overrides": {}}],
         "checkpoints": [
             {
                 "order": 1,
                 "module_id": "invented",
-                "title": "自主发明拓扑验证",
+                "title": "候选拓扑参数验证",
                 "injected_state": "基准输入态",
                 "action": "按蓝图坐标装调全部器件并对准参考光路",
                 "observable": title,
@@ -752,19 +754,21 @@ def _score_and_falsify(
 
         return score, falsify
 
-    # nongaussian_cat_generator
     min_alpha = float(target_params.get("min_cat_alpha", 1.15))
+    last_ng: dict[str, Any] = {}
 
     def score_ng(b: BenchState) -> float:
         sim = engine.simulate(b, deterministic_counts=True)
         ng = sim.multidof.get("nongaussian")
+        last_ng.clear()
         if not ng:
             return 0.0
+        last_ng.update(ng)
         w0 = float(ng["wigner_origin"])
         f_cat = float(ng["best_cat_fidelity"])
         alpha = float(ng["best_cat_alpha"])
         w_target = -1.0 / (2.0 * math.pi)
-        w_score = float(np.clip(w0 / w_target, 0.0, 1.0))  # 1.0 when W(0,0) = -1/(2pi)
+        w_score = float(np.clip(w0 / w_target, 0.0, 1.0))
         alpha_pen = 1.0 if alpha >= min_alpha else max(0.0, alpha / min_alpha)
         return float(0.55 * f_cat + 0.35 * w_score + 0.10 * alpha_pen)
 
@@ -774,17 +778,16 @@ def _score_and_falsify(
         for c in ctrl.components:
             if c.type == ComponentType.HOMODYNE:
                 c.params["quantum_efficiency"] = 0.50
-        sim_ctrl = engine.simulate(ctrl, deterministic_counts=True)
-        ng_ctrl = sim_ctrl.multidof.get("nongaussian") or {}
-        neg_vol_ctrl = float(ng_ctrl.get("wigner_negativity_volume", 0.0))
-        w0_ctrl = float(ng_ctrl.get("wigner_origin", 0.0))
+        ctrl_score = score_ng(ctrl)
+        neg_vol_ctrl = float(last_ng.get("wigner_negativity_volume", 0.0))
+        w0_ctrl = float(last_ng.get("wigner_origin", 0.0))
         return {
             "control_name": "50% 光学损耗阈值负对照 (η_out → 0.50 熄灭 Wigner 负性)",
             "nominal_score": round(nom, 6),
-            "falsified_score": round(score_ng(ctrl), 6),
+            "falsified_score": round(ctrl_score, 6),
             "control_wigner_origin": round(w0_ctrl, 6),
             "control_neg_vol": round(neg_vol_ctrl, 6),
-            "drop": round(nom - score_ng(ctrl), 6),
+            "drop": round(nom - ctrl_score, 6),
             "passed": bool(abs(w0_ctrl) < 1e-4 and neg_vol_ctrl < 1e-4),
         }
 
@@ -792,7 +795,7 @@ def _score_and_falsify(
 
 
 def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
-    """Run full 4-stage blank-bench AI experiment synthesis, falsification, and CAD packaging."""
+    """Run preset candidate-topology selection, continuous optimization, falsification, and CAD packaging."""
     t0 = time.perf_counter()
     rng = np.random.default_rng(spec.seed)
     engine = QuantumOpticsEngine(intensity_cutoff=0)
@@ -973,7 +976,7 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
         min_alpha = float(spec.target_params.get("min_cat_alpha", 1.15))
         extra_target_ok = bool(
             ng_win.get("numerical_converged", False)
-            and float(ng_win.get("best_cat_alpha", 0.0)) >= min_alpha - 1e-3
+            and float(ng_win.get("best_cat_alpha", 0.0)) >= min_alpha
             and float(ng_win.get("wigner_origin") or 0.0) < -1e-4
         )
         efficiency_metrics["p_herald"] = round(float(ng_win.get("p_herald", 0.0)), 9)

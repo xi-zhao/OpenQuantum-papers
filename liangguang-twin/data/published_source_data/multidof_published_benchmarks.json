@@ -132,7 +132,7 @@
       "doi": "10.1364/OE.21.011546",
       "arxiv_id": "1305.3383",
       "source_tex": "1550sclass-arxiv.tex (Results & Conclusion)",
-      "reid_direction": "A_given_B",
+      "reid_direction": "B_given_A_eq3",
       "field_provenance": {
         "wavelength_nm": "measured",
         "duan_inseparability": "measured",
@@ -174,7 +174,7 @@
       "doi": "10.1103/PhysRevLett.97.083604",
       "arxiv_id": "quant-ph/0602198",
       "source_tex": "oddphotonsgeneration.tex (Fig. 3 & Results)",
-      "convention_note": "Paper reports W(0,0) in hbar=1 (vacuum W=1/pi); LiangGuang hbar=2 uses W_hbar2 = 0.5 * W_hbar1.",
+      "convention_note": "Paper reports W(0,0) in hbar=1 (vacuum W=1/pi); LiangGuang hbar=2 uses W_hbar2 = 0.5 * W_hbar1. State b eta_out=0.64 comes from inferred 0.66*0.97 (p. 3-4), already partially dark-count corrected.",
       "field_provenance": {
         "eta_opo": "measured",
         "eta_prop": "measured",
@@ -182,7 +182,8 @@
         "eta_detector_corrected": "measured",
         "eta_overall_propagation": "measured",
         "opo_parametric_gain": "measured",
-        "eta_out": "measured",
+        "state_a.eta_out": "measured",
+        "state_b.eta_out": "derived_dark_corrected",
         "wigner_origin_hbar1": "measured",
         "cat_fidelity": "measured",
         "cat_alpha": "measured",
@@ -204,7 +205,6 @@
         "state_a": {
           "label": "Fig. 3a (OPO gain 1.8)",
           "opo_parametric_gain": 1.8,
-          "squeezing_db_nominal": 2.4,
           "eta_out": 0.66,
           "wigner_origin_hbar1": -0.028,
           "wigner_origin_hbar1_err": 0.010,
@@ -214,7 +214,6 @@
         "state_b": {
           "label": "Fig. 3b (OPO gain 2.3, held-out)",
           "opo_parametric_gain": 2.3,
-          "squeezing_db_nominal": 3.0,
           "eta_out": 0.64,
           "wigner_origin_hbar1": -0.040,
           "wigner_origin_hbar1_err": 0.014,
