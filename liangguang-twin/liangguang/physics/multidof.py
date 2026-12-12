@@ -26,7 +26,7 @@ from liangguang.core.types import (
 )
 from liangguang.physics._discrete_devices import EYE, Mode, Path, integer, scatter
 from liangguang.physics._discrete_source import prepare_input
-from liangguang.physics.hardware_specs import gouy_abcd_step
+from liangguang.physics.hardware_specs import gouy_abcd_step, spatial_gaussian_overlap_matrix
 from ._click_events import acceptance, observe
 from liangguang.physics.bench_network import number
 from liangguang.physics.photon_number import (
@@ -181,7 +181,9 @@ def _resolve_paths(raw):
             continue
         paths = [v[1] for v in rows]
         delay = [x.geom_opl_um + x.group_material_um for x in paths]
-        gamma = temporal_overlap_matrix(delay, [x.coherence_length_um for x in paths])
+        gamma = temporal_overlap_matrix(delay, [x.coherence_length_um for x in paths]).astype(np.complex128)
+        if all(x.q_mm is not None for x in paths):
+            gamma = gamma * spatial_gaussian_overlap_matrix([x.q_mm for x in paths], ell=ray.m.ell)
         values, vectors = np.linalg.eigh(gamma)
         carrier = np.array([x.geom_opl_um + x.material_opl_um for x in paths])
         phase = np.exp(2j * np.pi * (carrier - carrier[0]) / WAVELENGTH_UM)

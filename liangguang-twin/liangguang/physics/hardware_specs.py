@@ -59,14 +59,55 @@ def gouy_abcd_step(
     return q + d, float(delta_psi)
 
 
+def spatial_gaussian_overlap_matrix(qs: list[complex], ell: int = 0) -> np.ndarray:
+    """Exact complex Hermitian Gram matrix G[i, j] = <u_j | u_i> for coaxial LG_0^ell beams.
+
+    Excludes Gouy phase because gouy_abcd_step accumulates exp(-i*(2p+|ell|+1)*delta_psi)
+    along each propagation step.
+    """
+    n = len(qs)
+    gram = np.eye(n, dtype=np.complex128)
+    order = abs(int(ell)) + 1
+    for i in range(n):
+        qi = complex(qs[i])
+        for j in range(i + 1, n):
+            qj = complex(qs[j])
+            g = (
+                2.0
+                * math.sqrt(max(qi.imag, 1e-18) * max(qj.imag, 1e-18))
+                / (-1.0j * (qj - qi.conjugate()))
+                * (qi.conjugate() / max(abs(qi), 1e-18))
+                * (qj / max(abs(qj), 1e-18))
+            )
+            val = g**order
+            gram[i, j] = val
+            gram[j, i] = val.conjugate()
+    return gram
+
+
+def dove_internal_tir_angle_deg(glass_material: str = "BK7", base_angle_deg: float = 45.0) -> float:
+    """Internal base incidence angle beta = i + asin(sin(i) / n) for an axial beam entering a Dove prism."""
+    n = _GLASS_N_810NM.get(glass_material)
+    if n is None:
+        raise ValueError(
+            f"Unknown Dove glass_material '{glass_material}'. Supported: ideal, {', '.join(_GLASS_N_810NM)}"
+        )
+    inc = math.radians(float(base_angle_deg))
+    refr = math.asin(math.sin(inc) / n)
+    return float(math.degrees(inc + refr))
+
+
 def dove_tir_phase_deg(
     glass_material: str = "BK7",
-    aoi_deg: float = 45.0,
+    aoi_deg: float | None = None,
+    *,
+    base_angle_deg: float = 45.0,
 ) -> float:
-    """Exact Born & Wolf Fresnel TIR p-vs-s phase retardance δ_TIR (deg) inside a Dove prism.
+    """Exact Born & Wolf Fresnel TIR phase retardance delta = arg(r_s / r_p) (deg) at a Dove prism base.
 
-    tan(δ_TIR / 2) = cos(θ) * sqrt(sin²(θ) - 1/n²) / sin²(θ).
-    At θ = 45°, N-BK7 (n = 1.5106 @ 810 nm) yields δ_TIR = 38.7317°.
+    When aoi_deg is omitted, computes the Snell-refracted internal base angle
+    beta = base_angle_deg + asin(sin(base_angle_deg) / n). For a 45 deg N-BK7
+    Dove prism (n = 1.5106 @ 810 nm), beta = 72.9108 deg and delta_TIR = 25.0081 deg.
     """
     if glass_material == "ideal":
         return 0.0
@@ -75,7 +116,12 @@ def dove_tir_phase_deg(
         raise ValueError(
             f"Unknown Dove glass_material '{glass_material}'. Supported: ideal, {', '.join(_GLASS_N_810NM)}"
         )
-    th = math.radians(float(aoi_deg))
+    internal_deg = (
+        float(aoi_deg)
+        if aoi_deg is not None
+        else dove_internal_tir_angle_deg(glass_material, base_angle_deg=base_angle_deg)
+    )
+    th = math.radians(internal_deg)
     sin2 = math.sin(th) ** 2
     inv_n2 = 1.0 / (n * n)
     if sin2 <= inv_n2:
@@ -89,20 +135,37 @@ def dove_fresnel_jones(
     glass_material: str = "BK7",
     *,
     fresnel_tir_deg: float | None = None,
+    ar_coated: bool = True,
+    base_angle_deg: float = 45.0,
 ) -> np.ndarray:
-    """Unitary polarization distortion matrix of a rotated Dove prism with Fresnel TIR retardance."""
+    """Local polarization Jones matrix of a rotated Dove prism (AR-coated unitary TIR or bare glass)."""
+    if glass_material == "ideal" and fresnel_tir_deg is None:
+        return np.eye(2, dtype=np.complex128)
     delta_deg = (
         float(fresnel_tir_deg)
         if fresnel_tir_deg is not None
-        else dove_tir_phase_deg(glass_material)
+        else dove_tir_phase_deg(glass_material, base_angle_deg=base_angle_deg)
     )
-    if abs(delta_deg) < 1e-12:
+    tp = 1.0
+    ts = 1.0
+    if not ar_coated and glass_material != "ideal":
+        n = _GLASS_N_810NM.get(glass_material)
+        if n is None:
+            raise ValueError(
+                f"Unknown Dove glass_material '{glass_material}'. Supported: ideal, {', '.join(_GLASS_N_810NM)}"
+            )
+        inc = math.radians(float(base_angle_deg))
+        refr = math.asin(math.sin(inc) / n)
+        ci, cr = math.cos(inc), math.cos(refr)
+        ts = (2.0 * ci / (ci + n * cr)) * (2.0 * n * cr / (n * cr + ci))
+        tp = (2.0 * ci / (n * ci + cr)) * (2.0 * n * cr / (cr + n * ci))
+    if abs(delta_deg) < 1e-12 and abs(tp - 1.0) < 1e-12 and abs(ts - 1.0) < 1e-12:
         return np.eye(2, dtype=np.complex128)
     a = math.radians(float(angle_deg))
     c, s = math.cos(a), math.sin(a)
     rot = np.array([[c, s], [-s, c]], dtype=np.complex128)
     rot_inv = np.array([[c, -s], [s, c]], dtype=np.complex128)
-    ret = np.diag([1.0 + 0.0j, np.exp(1.0j * math.radians(delta_deg))])
+    ret = np.diag([complex(tp), ts * np.exp(1.0j * math.radians(delta_deg))])
     return rot_inv @ ret @ rot
 
 
@@ -355,6 +418,14 @@ def build_wiring_manifest(bench: BenchState, layout: Any = None) -> dict[str, An
             for nid in getattr(opt, "logical_node_ids", []):
                 height_by_node[nid] = zs
 
+    source_wavelengths = [
+        float(c.params["wavelength_nm"])
+        for c in bench.components
+        if c.type in (ComponentType.PPKTP, ComponentType.SQUEEZER) and "wavelength_nm" in c.params
+    ]
+    wavelength_nm = source_wavelengths[0] if source_wavelengths else 810.0
+    is_telecom = wavelength_nm >= 1260.0
+
     for comp in bench.components:
         spec = HARDWARE_CATALOG[comp.type]
         zs = height_by_node.get(comp.id, [100.0 + 4.0 * comp.z])
@@ -370,7 +441,6 @@ def build_wiring_manifest(bench: BenchState, layout: Any = None) -> dict[str, An
         }
         free_space.append(station)
 
-        # Fiber patch cords
         if comp.type in (
             ComponentType.FC,
             ComponentType.SMF,
@@ -378,15 +448,29 @@ def build_wiring_manifest(bench: BenchState, layout: Any = None) -> dict[str, An
             ComponentType.WDM,
             ComponentType.DELAY_LINE,
         ):
+            is_pm = comp.type in (ComponentType.DELAY_LINE, ComponentType.PULSE_SHAPER, ComponentType.WDM)
+            if is_telecom:
+                cable_spec = (
+                    "FC/APC PM1550-XP (1440–1625 nm 保偏)"
+                    if is_pm
+                    else "FC/APC SMF-28e+ (1260–1625 nm 单模)"
+                )
+                band_lo, band_hi = (1440.0, 1625.0) if is_pm else (1260.0, 1625.0)
+            else:
+                cable_spec = (
+                    "FC/APC PM780-HP (770–1100 nm 保偏)"
+                    if is_pm
+                    else "FC/APC 780HP (780–970 nm 单模)"
+                )
+                band_lo, band_hi = (770.0, 1100.0) if is_pm else (780.0, 970.0)
             fiber_links.append(
                 {
                     "endpoint": comp.id,
                     "type": comp.type.value,
-                    "cable_spec": (
-                        "FC/APC PM780-HP (保偏)"
-                        if comp.type in (ComponentType.DELAY_LINE, ComponentType.PULSE_SHAPER, ComponentType.WDM)
-                        else "FC/APC 780HP 单模光纤"
-                    ),
+                    "cable_spec": cable_spec,
+                    "optical_wavelength_nm": wavelength_nm,
+                    "fiber_band_nm": [band_lo, band_hi],
+                    "band_compatible": bool(band_lo <= wavelength_nm <= band_hi),
                     "role": (
                         f"光纤延迟缓冲 ({comp.params.get('delay_ns', comp.params.get('delay_ps', 1000) / 1000)} ns)"
                         if comp.type == ComponentType.DELAY_LINE
