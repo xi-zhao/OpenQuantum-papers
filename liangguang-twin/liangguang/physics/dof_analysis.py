@@ -327,6 +327,7 @@ class FeedForwardRequest(BaseModel, extra="forbid", allow_inf_nan=False):
     mbqc_angles_deg: list[float] = Field(default_factory=lambda: [30.0, 45.0, 60.0])
     electronic_latency_ns: float = Field(default=50.0, ge=0.0, le=1e6)
     fiber_buffer_delay_ns: float = Field(default=75.0, ge=0.0, le=1e6)
+    stage_buffer_delays_ns: list[float] | None = None
     buffer_loss_db: float | None = Field(default=None, ge=0.0, le=60.0)
     switching_efficiency: float = Field(default=1.0, ge=0.0, le=1.0)
     trigger_error_prob: float = Field(default=0.0, ge=0.0, le=1.0)
@@ -345,6 +346,7 @@ def feedforward_analysis(req: FeedForwardRequest) -> dict:
         mbqc_angles_deg=req.mbqc_angles_deg,
         electronic_latency_ns=req.electronic_latency_ns,
         fiber_buffer_delay_ns=req.fiber_buffer_delay_ns,
+        stage_buffer_delays_ns=req.stage_buffer_delays_ns,
         buffer_loss_db=req.buffer_loss_db,
         switching_efficiency=req.switching_efficiency,
         trigger_error_prob=req.trigger_error_prob,
