@@ -105,7 +105,7 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
         if typ == T.PULSE_SHAPER:
             db = par["spectral_attenuation_db"].get(str(mode.f), 0)
             eta *= probability(10 ** (-db / 10))
-        if eta < 1:
+        if eta < 1 and typ != T.DOVE:
             yield branch(j=sqrt(1 - eta) * EYE, port="absorption_loss")
         amp = sqrt(eta)
         if typ == T.QPLATE:
@@ -151,13 +151,14 @@ def scatter(engine, bench, comp, par, direction, z, mode, path):
                     )
                     @ spin
                 )
-            gram_d = spin.conj().T @ spin
+            m_trans = amp * spin
+            gram_d = m_trans.conj().T @ m_trans
             loss_d, vecs_d = np.linalg.eigh(EYE - gram_d)
             if float(np.max(loss_d)) > 1e-14:
-                j_loss = amp * ((vecs_d * np.sqrt(np.maximum(0.0, loss_d))) @ vecs_d.conj().T)
+                j_loss = (vecs_d * np.sqrt(np.maximum(0.0, loss_d))) @ vecs_d.conj().T
                 yield branch(j=j_loss, port="absorption_loss")
             yield branch(
-                mode._replace(ell=-mode.ell), amp * phase(2 * mode.ell * par["angle_deg"]) * spin
+                mode._replace(ell=-mode.ell), phase(2 * mode.ell * par["angle_deg"]) * m_trans
             )
         elif typ in (T.OAM_SORTER, T.WDM):
             passed = mode.ell == par["pass_l"] if typ == T.OAM_SORTER else mode.f == par["pass_bin"]

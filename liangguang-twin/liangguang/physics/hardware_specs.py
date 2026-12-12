@@ -330,7 +330,7 @@ HARDWARE_CATALOG: dict[ComponentType, dict[str, str]] = {
         "mount_part": "PRM1Z8 Motorized Rotation Stage",
         "post_assembly": "TR75/M + PH75/M + BA2/M",
         "interface_kind": "free_space_m6",
-        "typical_spec": "N-BK7 n=1.5106 @ 810 nm, 45° TIR 偏振相移 38.73°",
+        "typical_spec": "N-BK7 n=1.5106 @ 810 nm, 45° 端面折射后底面内 TIR 角 72.91°, s−p 相对相移 25.01°",
         "note": "旋转角 α 产生 exp(i 2ℓα) 相位并反转 ℓ→−ℓ",
     },
     ComponentType.OAM_SORTER: {

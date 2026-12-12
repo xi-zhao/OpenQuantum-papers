@@ -158,3 +158,42 @@ def test_wiring_manifest_selects_telecom_fiber_at_1545nm_and_nir_at_810nm():
     assert all("1550" in c["cable_spec"] or "SMF-28" in c["cable_spec"] for c in w1545["fiber_patch_cords"])
     assert all("PM780" not in c["cable_spec"] for c in w1545["fiber_patch_cords"])
     assert all(c["band_compatible"] is True for c in w1545["fiber_patch_cords"])
+
+
+@pytest.mark.parametrize("transmission", [None, 0.98, 0.73])
+def test_uncoated_bk7_dove_conserves_energy_with_default_and_partial_transmission(
+    transmission: float | None,
+):
+    dove_kwargs: dict = dict(
+        id="dove", angle_deg=22.5, preserve_pol=True, glass_material="BK7", ar_coated=False
+    )
+    if transmission is not None:
+        dove_kwargs["transmission"] = transmission
+    bench = BenchState(
+        width=8,
+        height=5,
+        components=[
+            optic("PPKTP", 1, 2, id="s", spdc_mode="single_photon", emit_dir="E", pol="D"),
+            optic("DOVE", 4, 2, **dove_kwargs),
+            optic("APD", 6, 2, id="d"),
+        ],
+    )
+    sim = QuantumOpticsEngine().simulate(bench, deterministic_counts=True, full_precision=True)
+    eta = 0.98 if transmission is None else transmission
+    expected_det = eta * 0.958443577
+    assert sim.energy_conserved is True
+    assert sim.apds[0].exact_prob == pytest.approx(expected_det, abs=1e-5)
+    assert (
+        sim.port_accounting["detected_prob"] + sim.port_accounting["absorption_loss_prob"]
+        == pytest.approx(1.0, abs=1e-9)
+    )
+    assert sim.port_accounting["completeness_residual"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_hardware_catalog_dove_spec_reports_snell_internal_tir_phase():
+    from liangguang.core.types import ComponentType
+    from liangguang.physics.hardware_specs import hardware_spec_for
+
+    spec = hardware_spec_for(ComponentType.DOVE)["typical_spec"]
+    assert "38.73" not in spec
+    assert "25.01" in spec or "72.91" in spec

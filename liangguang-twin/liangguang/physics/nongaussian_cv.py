@@ -220,7 +220,7 @@ def _best_cat_overlap(
 
 
 def _compute_wigner_diagnostics(rho: np.ndarray) -> dict[str, Any]:
-    """Compute exact W(0, 0), adaptive-box negative volume, and compact 33x33 display grid."""
+    """Compute exact W(0, 0), principal-axis aligned negative volume, and compact 33x33 display grid."""
     q_rho = qt.Qobj(rho)
     n_fock = rho.shape[0]
     diag = np.maximum(np.real(np.diag(rho)), 0.0)
@@ -230,16 +230,38 @@ def _compute_wigner_diagnostics(rho: np.ndarray) -> dict[str, Any]:
     a_op = np.diag(np.sqrt(np.arange(1, n_fock, dtype=np.float64)), 1).astype(np.complex128)
     x_op = a_op + a_op.conj().T
     p_op = -1.0j * (a_op - a_op.conj().T)
-    var_x = max(0.05, float(np.real(np.trace(rho @ (x_op @ x_op)))))
-    var_p = max(0.05, float(np.real(np.trace(rho @ (p_op @ p_op)))))
-    x_lim = max(3.5, min(18.0, 5.0 * math.sqrt(var_x)))
-    p_lim = max(3.5, min(18.0, 5.0 * math.sqrt(var_p)))
-    int_n = 101 if max(var_x, var_p) > 4.0 else _WIGNER_INTEGRAL_N
-    x_fine = np.linspace(-x_lim, x_lim, int_n)
-    p_fine = np.linspace(-p_lim, p_lim, int_n)
+    mean_x = float(np.real(np.trace(rho @ x_op)))
+    mean_p = float(np.real(np.trace(rho @ p_op)))
+    dx_op = x_op - mean_x * np.eye(n_fock, dtype=np.complex128)
+    dp_op = p_op - mean_p * np.eye(n_fock, dtype=np.complex128)
+    vxx = max(0.05, float(np.real(np.trace(rho @ (dx_op @ dx_op)))))
+    vpp = max(0.05, float(np.real(np.trace(rho @ (dp_op @ dp_op)))))
+    vxp = 0.5 * float(np.real(np.trace(rho @ (dx_op @ dp_op + dp_op @ dx_op))))
+
+    theta_pca = 0.5 * math.atan2(2.0 * vxp, vxx - vpp)
+    if abs(theta_pca) > 1e-9:
+        rot = np.exp(-1.0j * theta_pca * np.arange(n_fock, dtype=np.float64))
+        rho_int = (rot[:, None] * rho) * rot.conj()[None, :]
+        rho_int = 0.5 * (rho_int + rho_int.conj().T)
+        c_t, s_t = math.cos(theta_pca), math.sin(theta_pca)
+        cx_int = mean_x * c_t + mean_p * s_t
+        cp_int = -mean_x * s_t + mean_p * c_t
+        q_int = qt.Qobj(rho_int)
+        var_x_int = max(0.05, float(np.real(np.trace(rho_int @ ((x_op - cx_int * np.eye(n_fock)) @ (x_op - cx_int * np.eye(n_fock)))))))
+        var_p_int = max(0.05, float(np.real(np.trace(rho_int @ ((p_op - cp_int * np.eye(n_fock)) @ (p_op - cp_int * np.eye(n_fock)))))))
+    else:
+        cx_int, cp_int = mean_x, mean_p
+        var_x_int, var_p_int = vxx, vpp
+        q_int = q_rho
+
+    x_half = max(3.5, min(20.0, 5.2 * math.sqrt(var_x_int)))
+    p_half = max(3.5, min(20.0, 5.2 * math.sqrt(var_p_int)))
+    int_n = 121 if max(var_x_int, var_p_int) > 4.0 else _WIGNER_INTEGRAL_N
+    x_fine = np.linspace(cx_int - x_half, cx_int + x_half, int_n)
+    p_fine = np.linspace(cp_int - p_half, cp_int + p_half, int_n)
     dx_fine = float(x_fine[1] - x_fine[0])
     dp_fine = float(p_fine[1] - p_fine[0])
-    w_fine = np.asarray(qt.wigner(q_rho, x_fine, p_fine, g=1.0), dtype=np.float64)
+    w_fine = np.asarray(qt.wigner(q_int, x_fine, p_fine, g=1.0), dtype=np.float64)
     neg_vol = float(np.sum(np.maximum(0.0, -w_fine)) * dx_fine * dp_fine)
     w_min = float(min(w_origin, float(np.min(w_fine))))
     w_max = float(max(w_origin, float(np.max(w_fine))))
@@ -1007,6 +1029,7 @@ def _compile_nongaussian_circuit(
                     "herald_arm_trans": herald_branch["transmission"] * (1.0 - bs_loss) * pre["transmission"],
                     "herald_blocked": bool(herald_branch["blocked"]),
                     "homodyne": homodyne,
+                    "signal_blocked": bool(sig_branch["blocked"]),
                     "signal_arm_trans": sig_branch["transmission"] * (1.0 - bs_loss) * pre["transmission"],
                     "beams": beams,
                 }
@@ -1026,6 +1049,7 @@ def _compile_nongaussian_circuit(
                     "herald_arm_trans": 0.0,
                     "herald_blocked": bool(pre["blocked"]),
                     "homodyne": homodyne,
+                    "signal_blocked": bool(pre["blocked"]),
                     "signal_arm_trans": pre["transmission"],
                     "beams": beams,
                 }
@@ -1211,15 +1235,35 @@ def simulate_nongaussian_cv_bench(
 
     tail = float(ng["tail_probability"])
     converged = bool(ng["numerical_converged"])
-    if homodyne is not None:
-        detected_prob = round(eta_out, 9)
+    herald_defined = bool(ng.get("herald_event_defined", False))
+    signal_blocked = bool(circuit["signal_blocked"])
+    full_tap_blocked = (
+        tap_bs is not None
+        and operation == "photon_subtraction"
+        and float(circuit["tap_r"]) >= 1.0 - 1e-12
+    )
+    unheralded_prob = 0.0
+    if signal_blocked or full_tap_blocked:
+        channel_transmission = 0.0
+        detected_prob = 0.0
+        open_port_prob = 0.0
+        lost_prob = 1.0
+    elif homodyne is not None:
+        channel_transmission = round(eta_out, 9)
+        if herald_defined:
+            detected_prob = round(eta_out, 9)
+        else:
+            detected_prob = 0.0
+            unheralded_prob = round(eta_out, 9)
         open_port_prob = 0.0
         lost_prob = round(1.0 - eta_out, 9)
     else:
+        channel_transmission = round(eta_out, 9)
         detected_prob = 0.0
         open_port_prob = round(eta_out, 9)
         lost_prob = round(1.0 - eta_out, 9)
-    accounted = round(detected_prob + lost_prob + open_port_prob, 9)
+    heralded_event_prob = round(p_herald * detected_prob, 9) if herald_defined else 0.0
+    accounted = round(detected_prob + unheralded_prob + lost_prob + open_port_prob, 9)
 
     multidof_dict: dict[str, Any] = {
         "nongaussian": ng,
@@ -1244,6 +1288,9 @@ def simulate_nongaussian_cv_bench(
         energy_conserved=bool(converged and abs(1.0 - accounted) <= 1e-6),
         port_accounting={
             "detected_prob": detected_prob,
+            "channel_transmission": channel_transmission,
+            "heralded_event_prob_per_pulse": heralded_event_prob,
+            "unheralded_prob": unheralded_prob,
             "lost_prob": lost_prob,
             "open_port_prob": open_port_prob,
             "truncated_prob": tail,
