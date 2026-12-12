@@ -317,3 +317,46 @@ def test_blocked_feedforward_clears_output_bloch_and_api_accepts_stage_delays(tm
     assert resp.json()["causal_on_time"] is False
     assert resp.json()["stage_causal_margins_ns"] == [25.0, -30.0, 25.0]
 
+
+@pytest.mark.parametrize(
+    ("preset_key", "expected_f"),
+    [
+        ("dof_teleportation_ff", 0.5),
+        ("dof_entanglement_swapping_ff", 0.25),
+    ],
+)
+def test_explicit_empty_outcome_actions_dict_rejected_via_http_api(
+    tmp_path, preset_key: str, expected_f: float
+):
+    from fastapi.testclient import TestClient
+    from liangguang.api.server import create_app
+
+    bench = _fresh(preset_key)
+    bench.graph_metadata["feedforward"]["outcome_actions"] = {}
+    client = TestClient(create_app(trajectory_dir=tmp_path / "trajs"))
+    resp = client.post("/api/physics/multidof", json={"bench": bench.model_dump(mode="json")})
+    assert resp.status_code == 200
+    ff = resp.json()["multidof"]["feedforward"]
+    assert ff["bench_ready"] is False
+    assert ff["beats_classical_limit"] is False
+    assert ff["unconditional_fidelity"] == pytest.approx(expected_f, abs=1e-9)
+    assert any("INVALID_OUTCOME_ACTION" in d for d in ff["bench_diagnostics"])
+    assert all(b["applied_actions"] == {} for b in ff["branches"])
+    if preset_key == "dof_entanglement_swapping_ff":
+        assert ff["unconditional_concurrence"] == pytest.approx(0.0, abs=1e-9)
+
+
+def test_run_sheet_reflects_downstream_buffer_and_edited_latency_without_stale_75_50():
+    from liangguang.physics.run_sheet import render_run_sheet
+
+    b_down = _fresh("dof_teleportation_ff")
+    b_down.get_component("ff_buffer").x = 7
+    md_down = render_run_sheet(compile_experiment_run_sheet(b_down), "md")
+    assert "上游缓冲 75 ns" not in md_down
+    assert "75 ns 缓冲 ≥ 50 ns" not in md_down
+    assert "无上游缓冲: 0.0 / 50.0 ns" in md_down
+
+    b_lat = _fresh("dof_entanglement_swapping_ff")
+    b_lat.get_component("swap_eom").params["electronic_latency_ns"] = 80.0
+    md_lat = render_run_sheet(compile_experiment_run_sheet(b_lat), "md")
+    assert "75 ns 光纤延迟覆盖 50 ns" not in md_lat

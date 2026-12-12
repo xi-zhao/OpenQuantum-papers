@@ -441,9 +441,9 @@ _ALIGNMENT = {
     teleportation_ff: [
         (
             "延迟缓冲因果对准",
-            "测量探测器+FPGA+普克尔盒总电学延迟，确保光纤缓冲大于电学延迟",
+            "测量探测器+FPGA+普克尔盒总电学延迟，核对目标臂上游缓冲到达时刻与触发到达加电学总延迟",
             "因果余量 Δt_buf",
-            "75 ns 缓冲 ≥ 50 ns 电学延迟，欠时延对比组退化为 F = 0.50",
+            "上游有效缓冲覆盖触发与电学总延迟（Δt ≥ 0），欠时延对比组退化为 F = 0.50",
         ),
         (
             "四分支 Pauli 前馈验证",
@@ -457,7 +457,7 @@ _ALIGNMENT = {
             "纠缠交换 BSM 与前馈同步",
             "在单 PPKTP 触发-前馈代理台面上标定 BSM 触发到光子 4 电光开关延迟（实体全四光子交换需外接两路独立同步 Bell 源）",
             "因果余量与切换效率",
-            "75 ns 光纤延迟覆盖 50 ns 电学响应",
+            "上游有效光纤缓冲覆盖触发到达与电学响应总延迟（Δt ≥ 0）",
         ),
         (
             "无条件纠缠态层析",
@@ -566,14 +566,14 @@ def landmark(circuit, title):
         ]
     elif circuit is teleportation_ff:
         protocol["settings"] = [
-            setting("on_time_D", "长缓冲前馈 · |D⟩（上游缓冲 75 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="D")}),
-            setting("on_time_R", "长缓冲前馈 · |R⟩（上游缓冲 75 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="R")}),
-            setting("late_ff_D", "短缓冲对照 · |D⟩（上游缓冲 20 ns）", {"ff_buffer": dict(delay_ns=20.0), "s": dict(teleport_input_state="D")}),
+            setting("on_time_D", "预设组态 · |D⟩（缓冲器件设为 75 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="D")}),
+            setting("on_time_R", "预设组态 · |R⟩（缓冲器件设为 75 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="R")}),
+            setting("late_ff_D", "短缓冲对照 · |D⟩（缓冲器件设为 20 ns）", {"ff_buffer": dict(delay_ns=20.0), "s": dict(teleport_input_state="D")}),
         ]
     elif circuit is entanglement_swapping_ff:
         protocol["settings"] = [
-            setting("on_time_swap", "长缓冲前馈（上游缓冲 75 ns）", {"swap_buffer": dict(delay_ns=75.0)}),
-            setting("late_swap", "短缓冲对照（上游缓冲 20 ns）", {"swap_buffer": dict(delay_ns=20.0)}),
+            setting("on_time_swap", "预设组态（缓冲器件设为 75 ns）", {"swap_buffer": dict(delay_ns=75.0)}),
+            setting("late_swap", "短缓冲对照（缓冲器件设为 20 ns）", {"swap_buffer": dict(delay_ns=20.0)}),
         ]
     elif circuit is nongaussian_cat_subtraction:
         protocol["settings"] = [

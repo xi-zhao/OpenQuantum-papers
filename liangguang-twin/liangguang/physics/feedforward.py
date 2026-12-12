@@ -49,7 +49,7 @@ class FeedForwardRule(BaseModel):
     trigger_detectors: list[str] = Field(default_factory=list)
     target_component_ids: list[str] = Field(default_factory=list)
     buffer_component_id: str | None = None
-    outcome_actions: dict[str, dict[str, dict[str, Any]]] = Field(default_factory=dict)
+    outcome_actions: dict[str, dict[str, dict[str, Any]]] | None = None
     electronic_latency_ns: float = Field(default=50.0, ge=0.0)
     fiber_buffer_delay_ns: float = Field(default=75.0, ge=0.0)
     trigger_optical_delay_ns: float = Field(default=0.0, ge=0.0)
@@ -263,12 +263,12 @@ def _modulator_unitary(hwp_deg: float, phase_deg: float) -> tuple[str, np.ndarra
 
 
 def _resolve_outcome_action(
-    outcome_actions: dict[str, dict[str, dict[str, Any]]],
+    outcome_actions: dict[str, dict[str, dict[str, Any]]] | None,
     outcome_id: str,
     target_comp_ids: list[str],
     default_label: str,
 ) -> tuple[str, np.ndarray, str | None]:
-    if not outcome_actions:
+    if outcome_actions is None:
         return default_label, _PAULI_BY_LABEL[default_label], None
     spec_by_comp = outcome_actions.get(outcome_id)
     if not isinstance(spec_by_comp, dict) or not spec_by_comp:
@@ -381,8 +381,8 @@ def _teleportation_single(
     switching_efficiency: float,
     trigger_error_prob: float,
     target_comp_ids: list[str],
-    outcome_actions: dict[str, dict[str, dict[str, Any]]],
-) -> tuple[np.ndarray, np.ndarray, list[FeedForwardBranchResult]]:
+    outcome_actions: dict[str, dict[str, dict[str, Any]]] | None,
+) -> tuple[np.ndarray, np.ndarray, list[FeedForwardBranchResult], list[str]]:
     """Exact 3-qubit CPTP teleportation on (in, Alice, Bob)."""
     bell_ab = _bell_ket(bell_state)
     rho_ab = np.outer(bell_ab, bell_ab.conj())
@@ -442,7 +442,7 @@ def _teleportation_single(
         pur = float(np.real(np.trace(rho_bob_corr @ rho_bob_corr)))
         actions = (
             outcome_actions.get(outcome_id, {})
-            if outcome_actions
+            if outcome_actions is not None
             else _pauli_eom_action(target_comp_ids, corr_label)
         )
         disp_label, applied, commanded = _branch_action_labels(
@@ -517,7 +517,7 @@ def simulate_teleportation_ff(
         switching_efficiency=switching_efficiency,
         trigger_error_prob=trigger_error_prob,
         target_comp_ids=target_component_ids or ["ff_mod"],
-        outcome_actions=outcome_actions or {},
+        outcome_actions=outcome_actions,
     )
 
     f_uncond = _density_fidelity(rho_in, rho_uncond)
@@ -535,7 +535,7 @@ def simulate_teleportation_ff(
             switching_efficiency=switching_efficiency,
             trigger_error_prob=trigger_error_prob,
             target_comp_ids=target_component_ids or ["ff_mod"],
-            outcome_actions=outcome_actions or {},
+            outcome_actions=outcome_actions,
         )
         cardinal_fids.append(_pure_state_fidelity(k, r_out))
     avg_cardinal = float(np.mean(cardinal_fids))
@@ -621,7 +621,7 @@ def simulate_entanglement_swapping_ff(
     branches: list[FeedForwardBranchResult] = []
     action_diagnostics: list[str] = []
     comp_ids = target_component_ids or ["swap_eom"]
-    actions_map = outcome_actions or {}
+    actions_map = outcome_actions
 
     for outcome_id, click_sig, b_ket in bell_outcomes:
         b_mat = b_ket.reshape(2, 2)
@@ -662,7 +662,7 @@ def simulate_entanglement_swapping_ff(
         pur = float(np.real(np.trace(rho_14_corr @ rho_14_corr)))
         actions = (
             actions_map.get(outcome_id, {})
-            if actions_map
+            if actions_map is not None
             else _pauli_eom_action(comp_ids, corr_label)
         )
         disp_label, applied, commanded = _branch_action_labels(
@@ -1013,7 +1013,11 @@ def _node_arrival_bounds_ns(
             if nxt in visited or nxt not in comps_by_id:
                 continue
             comp_v = comps_by_id[nxt]
-            air_ns = math.hypot((comp_v.x - comp_u.x) * pitch_mm, (comp_v.y - comp_u.y) * pitch_mm) / c_mm_per_ns
+            air_ns = (
+                math.hypot((comp_v.x - comp_u.x) * pitch_mm, (comp_v.y - comp_u.y) * pitch_mm)
+                * 1.00027
+                / c_mm_per_ns
+            )
             visited.add(nxt)
             _dfs(nxt, lo_t + d_lo + air_ns, hi_t + d_hi + air_ns, visited)
             visited.remove(nxt)

@@ -602,7 +602,7 @@ def _eval_s3_10_neergaard2006_cat() -> dict[str, Any]:
             f"R={assump['tap_reflectivity_nominal']}）下由 Fig. 3a 标定等效本底 "
             f"p_dark={fit['fitted_params']['trigger_false_click_prob']:.6f}，"
             f"留出 Fig. 3b 预测 W(0,0)={hold['wigner_origin_hbar1_cal']:.4f}（实测 {w_exp:.3f}±{w_err:.3f}，"
-            f"{hold['wigner_z_sigma']:+.2f}σ 落入 1σ，本项仅判 W(0,0)）；"
+            f"{hold['wigner_z_sigma']:+.2f}σ {'落入 1σ' if hold['within_1sigma'] else '超出 1σ'}，本项仅判 W(0,0)）；"
             f"另列对照：固定论文 α={paper_alpha:.2f} 保真度 F={hold['cat_fidelity_at_paper_alpha']:.4f}"
             f"（实测 {paper_f:.2f}，差 {hold['cat_fidelity_abs_gap']:.4f}，未纳入通过判据；"
             f"扫描最优 α={hold['best_cat_alpha_scan']:.3f} 得 {hold['cat_fidelity_scan_opt']:.4f}）。"
