@@ -4,6 +4,7 @@ import { api } from './api';
 import { AdvancedOpticsView, type AdvancedSubTab } from './components/AdvancedOpticsView';
 import type { DesignKey, CustomDesignSpec } from './types';
 import { ExplorationView } from './components/ExplorationView';
+import { InventorView } from './components/InventorView';
 import { BenchmarksView } from './components/BenchmarksView';
 import { CurriculumView } from './components/CurriculumView';
 import { InspectorPanel, type InspectorTabId } from './components/InspectorPanel';
@@ -38,7 +39,7 @@ import type {
   VerificationReport,
 } from './types';
 
-type PageId = 'bench' | 'exploration' | 'advanced' | 'curriculum' | 'trajectories' | 'benchmarks' | 'validation';
+type PageId = 'bench' | 'exploration' | 'inventor' | 'advanced' | 'curriculum' | 'trajectories' | 'benchmarks' | 'validation';
 
 const CATEGORY_ORDER = [
   { key: 'source_filter', title: '光源与滤波' },
@@ -493,6 +494,9 @@ export default function App() {
           </button>
           <button className={`nav-tab ${page === 'exploration' ? 'active' : ''}`} onClick={() => setPage('exploration')}>
             <IconExplore /> Agent 探索
+          </button>
+          <button className={`nav-tab ${page === 'inventor' ? 'active' : ''}`} onClick={() => setPage('inventor')}>
+            <IconWave /> AI 发明
           </button>
           <button className={`nav-tab ${page === 'advanced' ? 'active' : ''}`} onClick={() => setPage('advanced')}>
             <IconOptics /> 前沿光学与标定
@@ -1009,6 +1013,8 @@ export default function App() {
       )}
 
       {page === 'exploration' && <ExplorationView onOpen={openBench} />}
+
+      {page === 'inventor' && <InventorView onOpenBench={openBench} />}
 
       {page === 'trajectories' && (
         <TrajectoriesView onOpenTrajectoryOnBench={(epId, stepIdx) => void handleOpenTrajectoryOnBench(epId, stepIdx)} />

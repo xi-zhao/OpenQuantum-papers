@@ -186,11 +186,11 @@ def test_reference_export_vs_installable_and_protocol_denominators(key, tmp_path
 
 
 def test_v31_wheel_record_and_studio(tmp_path):
-    assert __version__ == "3.1.0"
+    assert __version__ == "4.0.0"
     subprocess.run(["uv", "build", "--wheel", "--out-dir", str(tmp_path)], cwd=ROOT, check=True)
-    with ZipFile(tmp_path / "liangguang_twin-3.1.0-py3-none-any.whl") as wheel:
-        prefix = "liangguang_twin-3.1.0.dist-info/"
-        assert b"Version: 3.1.0" in wheel.read(prefix + "METADATA")
+    with ZipFile(tmp_path / "liangguang_twin-4.0.0-py3-none-any.whl") as wheel:
+        prefix = "liangguang_twin-4.0.0.dist-info/"
+        assert b"Version: 4.0.0" in wheel.read(prefix + "METADATA")
         assert "liangguang/_bundled/frontend_dist/index.html" in wheel.namelist()
         assert "liangguang/physics/readiness.py" in wheel.namelist()
         assert any(

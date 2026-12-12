@@ -279,7 +279,7 @@ export function WignerHeatmapSvg({ ng }: { ng: NonGaussianCVReadout }) {
       <figcaption>
         二维 Wigner 准概率分布 W(x, p) · {ng.wigner_is_nonclassical ? '非经典负核' : '经典非负'}
       </figcaption>
-      <svg viewBox="0 0 264 212" role="img" aria-label="二维 Wigner 分布热图">
+      <svg viewBox="0 0 282 212" role="img" aria-label="二维 Wigner 分布热图">
         {grid.values.map((row, iy) => {
           const py = y0 + (n - 1 - iy) * cell;
           return row.map((val, ix) => (

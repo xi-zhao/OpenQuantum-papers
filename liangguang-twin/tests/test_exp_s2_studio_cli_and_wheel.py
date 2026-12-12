@@ -81,7 +81,7 @@ def test_release_wheel_over_loopback(tmp_path):
     package = tmp_path / "wheel"
     cwd = tmp_path / "empty"
     cwd.mkdir()
-    with ZipFile(build / "liangguang_twin-3.1.0-py3-none-any.whl") as archive:
+    with ZipFile(build / "liangguang_twin-4.0.0-py3-none-any.whl") as archive:
         archive.extractall(package)
         for ext in ("json", "md"):
             name = f"{STEM}.{ext}"
@@ -152,7 +152,7 @@ with socket.socket() as sock:
                     assert all(t["done"] and t["history"][-1]["verdict_card"] for t in traces)
                     assert response.json() == json.loads((FROZEN / TRACE_NAME).read_bytes())
                 if path == "/api/health":
-                    assert response.json()["version"] == "3.1.0"
+                    assert response.json()["version"] == "4.0.0"
                 if path == "/api/discovery/rehearsal":
                     assert response.json() == json.loads((FROZEN / f"{STEM}.json").read_bytes())
     finally:

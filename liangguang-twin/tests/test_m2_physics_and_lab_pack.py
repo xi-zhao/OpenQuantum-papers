@@ -61,6 +61,10 @@ def test_level3_evidence_denominator():
         "published_experiment",
         "synthetic_self_benchmark",
         "published_source_data",
+        "published_source_data",
+        "published_source_data",
+        "published_source_data",
+        "published_source_data",
     ]
     assert all(
         r["source_reference_detail"] and r["unit"] and r["evidence_label_zh"]
