@@ -196,3 +196,51 @@ def test_high_squeezing_converges_and_api_allows_cutoff_112(tmp_path):
     )
     assert resp.status_code == 200
     assert resp.json()["numerical_converged"] is True
+
+
+@pytest.mark.parametrize(("squeezing_db", "angle_deg"), [(10.0, 45.0), (12.0, 45.0), (12.0, 30.0)])
+def test_rotated_high_squeezing_cat_preserves_wigner_negativity_invariance(
+    squeezing_db: float, angle_deg: float
+):
+    exact_neg = 2.0 / math.sqrt(math.e) - 1.0
+    res = simulate_photon_subtraction(
+        squeezing_db=squeezing_db,
+        squeeze_angle_deg=angle_deg,
+        tap_reflectivity=0.05,
+        subtract_photons=1,
+    )
+    assert res["numerical_converged"] is True
+    assert abs(res["wigner_negativity_volume"] / exact_neg - 1.0) < 0.005
+
+
+def test_zero_herald_full_tap_and_blocked_homodyne_port_accounting():
+    eng = QuantumOpticsEngine()
+
+    b_zero_qe = _cat_bench()
+    b_zero_qe.get_component("herald_pnrd").params["quantum_efficiency"] = 0.0
+    s_zero_qe = eng.simulate(b_zero_qe, deterministic_counts=True)
+    assert s_zero_qe.multidof["nongaussian"]["herald_event_defined"] is False
+    assert s_zero_qe.total_detected_prob == pytest.approx(0.0, abs=1e-9)
+    assert s_zero_qe.port_accounting["heralded_event_prob_per_pulse"] == pytest.approx(0.0, abs=1e-9)
+    assert s_zero_qe.port_accounting["channel_transmission"] == pytest.approx(1.0, abs=1e-9)
+
+    b_zero_r = _cat_bench()
+    b_zero_r.get_component("tap_bs").params["reflectivity"] = 0.0
+    s_zero_r = eng.simulate(b_zero_r, deterministic_counts=True)
+    assert s_zero_r.multidof["nongaussian"]["herald_event_defined"] is False
+    assert s_zero_r.total_detected_prob == pytest.approx(0.0, abs=1e-9)
+
+    b_full_r = _cat_bench()
+    b_full_r.get_component("tap_bs").params["reflectivity"] = 1.0
+    b_full_r.get_component("herald_pnrd").params["detector_mode"] = "threshold"
+    s_full_r = eng.simulate(b_full_r, deterministic_counts=True)
+    assert s_full_r.total_detected_prob == pytest.approx(0.0, abs=1e-9)
+    assert s_full_r.port_accounting["channel_transmission"] == pytest.approx(0.0, abs=1e-9)
+
+    b_blk_hd = _cat_bench()
+    s_blk_hd = eng.simulate(
+        b_blk_hd, deterministic_counts=True, blocked_incidence=("homodyne", Direction("E"))
+    )
+    assert s_blk_hd.total_detected_prob == pytest.approx(0.0, abs=1e-9)
+    assert s_blk_hd.port_accounting["open_port_prob"] == pytest.approx(0.0, abs=1e-9)
+    assert s_blk_hd.port_accounting["lost_prob"] == pytest.approx(1.0, abs=1e-9)
