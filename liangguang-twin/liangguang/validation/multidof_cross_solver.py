@@ -395,8 +395,20 @@ def stress():
 
                 cov = np.asarray(obs.multidof["cv"]["covariance"])
                 eigen = min(eigen, np.linalg.eigvalsh(cov + 1j * omega(len(cov) // 2))[0])
+            elif "nongaussian" in obs.multidof:
+                ng = obs.multidof["nongaussian"]
+                residual = max(residual, float(obs.multidof.get("completeness_residual", 0.0)))
+                eigen = min(eigen, float(ng["purity"]))
             else:
-                residual = max(residual, obs.multidof["completeness_residual"])
+                residual = max(
+                    residual,
+                    float(
+                        obs.multidof.get(
+                            "completeness_residual",
+                            obs.port_accounting.get("completeness_residual", 0.0),
+                        )
+                    ),
+                )
             trials += 1
     return row(
         "U",
@@ -407,6 +419,151 @@ def stress():
         trials=trials,
         max_residual=residual,
         min_eigenvalue=eigen,
+    )
+
+
+def feedforward_protocols():
+    import qutip as qt
+    from liangguang.physics.feedforward import (
+        simulate_entanglement_swapping_ff,
+        simulate_mbqc_cluster_ff,
+        simulate_teleportation_ff,
+    )
+
+    # Independent QuTiP 3-qubit teleportation cross-check on |R>
+    h_q, v_q = qt.basis(2, 0), qt.basis(2, 1)
+    r_ket = (h_q + 1j * v_q).unit()
+    phi_plus = (qt.tensor(h_q, h_q) + qt.tensor(v_q, v_q)).unit()
+    psi_123 = qt.tensor(r_ket, phi_plus)
+    bell_ops = [
+        (phi_plus, qt.qeye(2)),
+        ((qt.tensor(h_q, h_q) - qt.tensor(v_q, v_q)).unit(), qt.sigmaz()),
+        ((qt.tensor(h_q, v_q) + qt.tensor(v_q, h_q)).unit(), qt.sigmax()),
+        ((qt.tensor(h_q, v_q) - qt.tensor(v_q, h_q)).unit(), qt.sigmax() * qt.sigmaz()),
+    ]
+    rho_qt = 0 * qt.ket2dm(h_q)
+    for b_ket, corr in bell_ops:
+        proj = qt.tensor(b_ket.dag(), qt.qeye(2))
+        branch = proj * psi_123
+        p_m = float((branch.dag() * branch).real)
+        ket_b = corr * qt.Qobj(branch.full(), dims=[[2], [1]]).unit()
+        rho_qt = rho_qt + p_m * qt.ket2dm(ket_b)
+    qt_tele_fid = float(qt.expect(qt.ket2dm(r_ket), rho_qt))
+
+    tele_ok = simulate_teleportation_ff(input_state="R", electronic_latency_ns=50, fiber_buffer_delay_ns=75)
+    tele_late = simulate_teleportation_ff(input_state="R", electronic_latency_ns=50, fiber_buffer_delay_ns=20)
+    swap_ok = simulate_entanglement_swapping_ff(electronic_latency_ns=50, fiber_buffer_delay_ns=75)
+    swap_late = simulate_entanglement_swapping_ff(electronic_latency_ns=50, fiber_buffer_delay_ns=10)
+    mbqc_ok = simulate_mbqc_cluster_ff(angles_deg=(27.5, -41.0, 68.0), electronic_latency_ns=50, fiber_buffer_delay_ns=75)
+
+    # Independent QuTiP reference for MBQC target state H Rz(γ) H Rz(β) H Rz(α) |+>
+    h_gate = (qt.sigmax() + qt.sigmaz()) / np.sqrt(2.0)
+    plus = (h_q + v_q).unit()
+
+    def _rz(deg):
+        return (-0.5j * np.deg2rad(deg) * qt.sigmaz()).expm()
+
+    mbqc_target_qt = h_gate * _rz(68.0) * h_gate * _rz(-41.0) * h_gate * _rz(27.5) * plus
+    mbqc_qt_bloch = [
+        float(qt.expect(qt.sigmax(), mbqc_target_qt)),
+        float(qt.expect(qt.sigmay(), mbqc_target_qt)),
+        float(qt.expect(qt.sigmaz(), mbqc_target_qt)),
+    ]
+    mbqc_bloch_err = float(np.max(np.abs(np.array(mbqc_ok.output_bloch) - np.array(mbqc_qt_bloch))))
+
+    ok = (
+        abs(tele_ok.unconditional_fidelity - qt_tele_fid) < 1e-8
+        and abs(tele_ok.cardinal_avg_fidelity - 1.0) < 1e-8
+        and abs(tele_late.unconditional_fidelity - 0.5) < 1e-8
+        and not tele_late.causal_on_time
+        and abs(swap_ok.unconditional_concurrence - 1.0) < 1e-8
+        and abs(swap_late.unconditional_concurrence) < 1e-8
+        and abs(mbqc_ok.unconditional_fidelity - 1.0) < 1e-8
+        and mbqc_bloch_err < 1e-8
+    )
+    return row(
+        "V",
+        "主动经典前馈（隐形传态、纠缠交换与 4 比特 MBQC）",
+        "QuTiP 3-qubit/4-qubit CPTP quantum-instrument cross-check & causal buffer threshold",
+        ok,
+        "准时 F = 1.0, C = 1.0, MBQC 误差 < 1e-8; 超延迟退化 F = 0.5, C = 0",
+        tele_uncond_fid=tele_ok.unconditional_fidelity,
+        tele_late_fid=tele_late.unconditional_fidelity,
+        swap_concurrence=swap_ok.unconditional_concurrence,
+        swap_late_concurrence=swap_late.unconditional_concurrence,
+        mbqc_uncond_fid=mbqc_ok.unconditional_fidelity,
+        mbqc_bloch_err=mbqc_bloch_err,
+    )
+
+
+def nongaussian_cv_hybrid():
+    import qutip as qt
+    from liangguang.physics.nongaussian_cv import (
+        _bs_kraus_operators,
+        _pdc_addition_kraus_operators,
+        simulate_photon_addition,
+        simulate_photon_subtraction,
+    )
+
+    # 1. Independent 2-mode QuTiP tensor unitary cross-check (BS subtraction & PDC addition)
+    n_a, n_b = 20, 12
+    r_sq, r_tap, g_add = 0.45, 0.08, 0.12
+    a = qt.tensor(qt.destroy(n_a), qt.qeye(n_b))
+    b = qt.tensor(qt.qeye(n_a), qt.destroy(n_b))
+    proj1 = qt.tensor(qt.qeye(n_a), qt.basis(n_b, 1).dag())
+
+    u_bs = (np.arcsin(np.sqrt(r_tap)) * (a.dag() * b - a * b.dag())).expm()
+    psi_sub = proj1 * (u_bs * qt.tensor(qt.squeeze(n_a, r_sq) * qt.basis(n_a, 0), qt.basis(n_b, 0)))
+    p_sub_qt = float((psi_sub.dag() * psi_sub).real)
+    rho_sub_qt = (psi_sub * psi_sub.dag() / p_sub_qt).full()
+    k1 = _bs_kraus_operators(n_a, r_tap)[1]
+    rho0 = qt.ket2dm(qt.squeeze(n_a, r_sq) * qt.basis(n_a, 0)).full()
+    r_sub_k = k1 @ rho0 @ k1.conj().T
+    p_sub_k = float(np.real(np.trace(r_sub_k)))
+    bs_err = float(max(abs(p_sub_qt - p_sub_k), np.max(np.abs(rho_sub_qt - r_sub_k / p_sub_k))))
+
+    u_pdc = (g_add * (a.dag() * b.dag() - a * b)).expm()
+    psi_add = proj1 * (u_pdc * qt.tensor(qt.coherent(n_a, 0.4), qt.basis(n_b, 0)))
+    p_add_qt = float((psi_add.dag() * psi_add).real)
+    rho_add_qt = (psi_add * psi_add.dag() / p_add_qt).full()
+    a1 = _pdc_addition_kraus_operators(n_a, g_add)[1]
+    rho_c = qt.ket2dm(qt.coherent(n_a, 0.4)).full()
+    r_add_k = a1 @ rho_c @ a1.conj().T
+    p_add_k = float(np.real(np.trace(r_add_k)))
+    pdc_err = float(max(abs(p_add_qt - p_add_k), np.max(np.abs(rho_add_qt - r_add_k / p_add_k))))
+
+    # 2. Cat-state Wigner negativity, 50% optical loss threshold & photon addition
+    sub1 = simulate_photon_subtraction(squeezing_db=4.78, tap_reflectivity=0.05, subtract_photons=1)
+    sub50 = simulate_photon_subtraction(squeezing_db=4.78, tap_reflectivity=0.05, subtract_photons=1, eta_out=0.50)
+    add1 = simulate_photon_addition(input_kind="coherent", coherent_alpha=0.5, gain_g=0.10, add_photons=1)
+    w0_exact = -1.0 / (2.0 * np.pi)
+    w0_err = abs(sub1["wigner_origin"] - w0_exact)
+
+    ok = (
+        bs_err < 1e-10
+        and pdc_err < 1e-10
+        and w0_err < 1e-5
+        and sub1["best_cat_fidelity"] > 0.98
+        and sub1["wigner_negativity_volume"] > 0.15
+        and sub1["numerical_converged"]
+        and abs(sub50["wigner_origin"]) < 1e-5
+        and sub50["wigner_negativity_volume"] < 1e-5
+        and add1["wigner_min"] < -0.05
+        and add1["wigner_negativity_volume"] > 0.05
+    )
+    return row(
+        "W",
+        "非高斯 CV-DV 混合态（光子减法/加法猫态与 Wigner 负性）",
+        "2-mode QuTiP Fock tensor BS/PDC cross-check, W(0,0)=-1/(2π), 50% loss threshold",
+        ok,
+        "2-mode 误差 < 1e-10, W(0,0) 误差 < 1e-5, F_cat > 0.98, η=0.50 负性归零",
+        bs_2mode_err=bs_err,
+        pdc_2mode_err=pdc_err,
+        wigner_origin=sub1["wigner_origin"],
+        wigner_neg_vol=sub1["wigner_negativity_volume"],
+        best_cat_fidelity=sub1["best_cat_fidelity"],
+        loss50_neg_vol=sub50["wigner_negativity_volume"],
+        add1_wigner_min=add1["wigner_min"],
     )
 
 
@@ -422,6 +579,8 @@ def run_multidof_checks():
             number_statistics,
             gaussian,
             stress,
+            feedforward_protocols,
+            nongaussian_cv_hybrid,
         )
     ]
 

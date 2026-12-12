@@ -456,6 +456,14 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
     def analyze_photon_number(req: dof.PhotonRequest):
         return explore(dof.photon, req)
 
+    @app.post("/api/physics/feedforward")
+    def analyze_feedforward(req: dof.FeedForwardRequest):
+        return explore(dof.feedforward_analysis, req)
+
+    @app.post("/api/physics/nongaussian-cv")
+    def analyze_nongaussian_cv(req: dof.NonGaussianCVRequest):
+        return explore(dof.nongaussian_cv_analysis, req)
+
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {

@@ -173,6 +173,42 @@ def analyze_photon_number_statistics(
 
 
 @mcp.tool()
+def simulate_feedforward_protocol(
+    protocol: str = "teleportation",
+    input_state: str = "D",
+    bell_state: str = "phi_plus",
+    electronic_latency_ns: float = 50.0,
+    fiber_buffer_delay_ns: float = 75.0,
+    switching_efficiency: float = 1.0,
+    trigger_error_prob: float = 0.0,
+    enabled: bool = True,
+) -> str:
+    """Simulate active classical feed-forward (teleportation, entanglement_swapping, mbqc_cluster) with causal buffer latency."""
+    return dof.tool_json(dof.feedforward_analysis(dof.FeedForwardRequest(**locals())))
+
+
+@mcp.tool()
+def simulate_nongaussian_cat(
+    operation: str = "photon_subtraction",
+    squeezing_db: float = 4.78,
+    tap_reflectivity: float = 0.05,
+    herald_photons: int = 1,
+    detector_mode: str = "pnrd",
+    eta_out: float = 1.0,
+    eta_herald: float = 1.0,
+    p_dark: float = 0.0,
+    input_kind: str = "squeezed",
+    coherent_alpha: float = 0.6,
+    gain_g: float = 0.15,
+) -> str:
+    """Simulate heralded photon-subtracted / photon-added non-Gaussian cat states with exact QuTiP Wigner negativity."""
+    out = dof.nongaussian_cv_analysis(dof.NonGaussianCVRequest(**locals()))
+    # Strip the 33x33 display grid for compact LLM/MCP token budget while keeping all exact scalar diagnostics
+    compact = {k: v for k, v in out.items() if k != "wigner_grid"}
+    return dof.tool_json(compact)
+
+
+@mcp.tool()
 def list_tasks() -> str:
     """List all 15 L1–L4 parameterized quantum optics RLVR tasks and their specs."""
     specs = [s.model_dump() for s in list_task_specs()]

@@ -196,15 +196,35 @@ class QuantumOpticsEngine:
         full_precision: bool = False,
         preserve_paths: bool = False,
     ) -> SimulationResult:
+        from liangguang.physics.feedforward import attach_feedforward_to_result
         from liangguang.physics.multidof import requires_multidof, simulate_multidof_bench
 
         if any(c.type in (ComponentType.SQUEEZER, ComponentType.HOMODYNE) for c in bench.components):
-            from .cv_gaussian import compile_and_simulate_cv_bench
+            from .nongaussian_cv import is_nongaussian_cv_bench, simulate_nongaussian_cv_bench
 
-            return compile_and_simulate_cv_bench(bench, seed)
+            if is_nongaussian_cv_bench(bench):
+                res = simulate_nongaussian_cv_bench(
+                    bench,
+                    seed=seed,
+                    integration_time_s=integration_time_s,
+                    deterministic_counts=deterministic_counts,
+                )
+            else:
+                from .cv_gaussian import compile_and_simulate_cv_bench
+
+                res = compile_and_simulate_cv_bench(bench, seed)
+            return attach_feedforward_to_result(bench, res)
         if requires_multidof(bench):
-            return simulate_multidof_bench(bench, seed, integration_time_s, deterministic_counts,
-                engine=self, blocked_incidence=blocked_incidence, path_trace=path_trace)
+            res = simulate_multidof_bench(
+                bench,
+                seed,
+                integration_time_s,
+                deterministic_counts,
+                engine=self,
+                blocked_incidence=blocked_incidence,
+                path_trace=path_trace,
+            )
+            return attach_feedforward_to_result(bench, res)
         rng = np.random.default_rng(seed)
         int_time = float(integration_time_s if integration_time_s is not None else bench.integration_time_s)
         int_time = max(1e-4, int_time)
@@ -755,7 +775,7 @@ class QuantumOpticsEngine:
 
         beams = [BeamSegment(**b) for b in beam_map.values()]
 
-        return SimulationResult(
+        result = SimulationResult(
             spdc_mode=spdc_mode,
             beams=beams,
             dangling_beams=dangling,
@@ -780,6 +800,7 @@ class QuantumOpticsEngine:
             chsh_exact=round(chsh_exact, 6),
             warnings=warnings,
         )
+        return attach_feedforward_to_result(bench, result)
 
     def _build_single_input_rho(
         self,

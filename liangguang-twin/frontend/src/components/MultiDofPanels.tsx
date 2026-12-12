@@ -2,8 +2,10 @@ import { useState } from 'react';
 import type {
   APDReadout,
   Ellipse,
+  FeedForwardSummary,
   GaussianReadout,
   MultiReadout,
+  NonGaussianCVReadout,
   NumberCounts,
   PhotonStats,
   Qfi,
@@ -19,6 +21,8 @@ const labels: Record<string, string> = {
   freq: '频率箱',
   photon_number: '光子数',
   cv_quadrature: '连续变量',
+  feedforward: '主动前馈',
+  nongaussian: '非高斯猫态',
 };
 
 export function DofPills({ tags, entangled = [] }: { tags: string[]; entangled?: string[] }) {
@@ -241,6 +245,170 @@ function TimeDifference({ data }: { data: MultiReadout }) {
   );
 }
 
+function wignerColor(value: number, scale: number): string {
+  const norm = Math.max(-1, Math.min(1, value / Math.max(scale, 1e-6)));
+  if (norm < 0) {
+    const t = Math.pow(-norm, 0.72);
+    const r = Math.round(15 + t * 218);
+    const g = Math.round(23 + t * 28);
+    const b = Math.round(42 + t * 52);
+    return `rgb(${r},${g},${b})`;
+  }
+  const t = Math.pow(norm, 0.72);
+  const r = Math.round(15 + t * 40);
+  const g = Math.round(23 + t * 176);
+  const b = Math.round(42 + t * 190);
+  return `rgb(${r},${g},${b})`;
+}
+
+export function WignerHeatmapSvg({ ng }: { ng: NonGaussianCVReadout }) {
+  const grid = ng.wigner_grid;
+  if (!grid || !grid.axis.length || !grid.values.length) return null;
+  const n = grid.axis.length;
+  const plotSize = 176;
+  const x0 = 36;
+  const y0 = 10;
+  const cell = plotSize / n;
+  const limit = Math.max(Math.abs(ng.wigner_min), Math.abs(ng.wigner_max), 1 / (2 * Math.PI));
+  const loAxis = grid.axis[0];
+  const hiAxis = grid.axis[n - 1];
+  const midX = x0 + plotSize / 2;
+  const midY = y0 + plotSize / 2;
+  return (
+    <figure className="dof-figure wigner-figure">
+      <figcaption>
+        二维 Wigner 准概率分布 W(x, p) · {ng.wigner_is_nonclassical ? '非经典负核' : '经典非负'}
+      </figcaption>
+      <svg viewBox="0 0 264 212" role="img" aria-label="二维 Wigner 分布热图">
+        {grid.values.map((row, iy) => {
+          const py = y0 + (n - 1 - iy) * cell;
+          return row.map((val, ix) => (
+            <rect
+              key={`${ix}-${iy}`}
+              x={x0 + ix * cell}
+              y={py}
+              width={cell + 0.35}
+              height={cell + 0.35}
+              fill={wignerColor(val, limit)}
+            />
+          ));
+        })}
+        <rect x={x0} y={y0} width={plotSize} height={plotSize} fill="none" stroke="var(--border-strong)" strokeWidth="0.9" />
+        <line x1={x0} y1={midY} x2={x0 + plotSize} y2={midY} stroke="rgba(226,232,240,0.4)" strokeDasharray="2.5 2.5" strokeWidth="0.8" />
+        <line x1={midX} y1={y0} x2={midX} y2={y0 + plotSize} stroke="rgba(226,232,240,0.4)" strokeDasharray="2.5 2.5" strokeWidth="0.8" />
+        <circle cx={midX} cy={midY} r="2.6" fill="none" stroke="#f8fafc" strokeWidth="1.1">
+          <title>W(0, 0) = {ng.wigner_origin.toFixed(6)}</title>
+        </circle>
+        <text x={x0 - 4} y={y0 + 7} textAnchor="end">{hiAxis}</text>
+        <text x={x0 - 4} y={midY + 3} textAnchor="end">0</text>
+        <text x={x0 - 4} y={y0 + plotSize} textAnchor="end">{loAxis}</text>
+        <text x={x0} y={y0 + plotSize + 13}>{loAxis}</text>
+        <text x={midX} y={y0 + plotSize + 13} textAnchor="middle">x (SNU)</text>
+        <text x={x0 + plotSize} y={y0 + plotSize + 13} textAnchor="end">{hiAxis}</text>
+        <text x={11} y={midY} textAnchor="middle" transform={`rotate(-90 11 ${midY})`}>p (SNU)</text>
+        {/* Diverging color legend */}
+        <defs>
+          <linearGradient id="wigner-scale-grad" x1="0" y1="1" x2="0" y2="0">
+            <stop offset="0%" stopColor="rgb(233,51,94)" />
+            <stop offset="50%" stopColor="rgb(15,23,42)" />
+            <stop offset="100%" stopColor="rgb(55,199,232)" />
+          </linearGradient>
+        </defs>
+        <rect x={222} y={y0} width={10} height={plotSize} fill="url(#wigner-scale-grad)" stroke="var(--border-subtle)" strokeWidth="0.7" />
+        <text x={236} y={y0 + 7}>+{limit.toFixed(2)}</text>
+        <text x={236} y={midY + 3}>0</text>
+        <text x={236} y={y0 + plotSize}>−{limit.toFixed(2)}</text>
+      </svg>
+      <small>红核表示 W(x, p) &lt; 0 量子干涉负性，ħ = 2 约定下真空 W(0, 0) = +0.1592。</small>
+    </figure>
+  );
+}
+
+export function NonGaussianPanel({ ng }: { ng: NonGaussianCVReadout }) {
+  return (
+    <section className="section-block">
+      <div className="section-title">
+        <span>非高斯猫态与 Wigner 负性</span>
+        <span className={ng.wigner_is_nonclassical ? 'pill ok' : 'pill warn'}>
+          {ng.wigner_is_nonclassical ? 'Wigner 负性确认' : '经典非负区域'}
+        </span>
+      </div>
+      <WignerHeatmapSvg ng={ng} />
+      <Metric label="原点 W(0, 0)" value={ng.wigner_origin} />
+      <Metric label="全局最小值 W_min" value={ng.wigner_min} />
+      <Metric label="Wigner 负体积 δ_W" value={ng.wigner_negativity_volume} />
+      <Metric label={`最优${ng.cat_parity === 'odd' ? '奇' : '偶'}猫态保真度`} value={ng.best_cat_fidelity} />
+      <Metric label="最优猫态振幅 |α|" value={ng.best_cat_alpha} />
+      <Metric label="预报概率 P_herald" value={ng.p_herald} />
+      <Metric label={`Fock 截断 N=${ng.fock_cutoff_used} 尾概率`} value={ng.tail_probability} />
+      <div className="ff-compare-grid">
+        {(['pnrd', 'threshold'] as const).map((mode) => {
+          const item = ng.pnrd_vs_threshold[mode];
+          if (!item) return null;
+          return (
+            <div key={mode} className="metric-box">
+              <span className="metric-k">{mode === 'pnrd' ? 'PNRD 数分辨' : '阈值 APD'}</span>
+              <span className="metric-v">
+                W(0,0) = {item.wigner_origin.toFixed(4)} · F = {item.best_cat_fidelity.toFixed(4)}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+      <SpectrumPlot title="输出光子数分布 P(n)" axis="n" data={ng.fock_probs} />
+    </section>
+  );
+}
+
+export function FeedForwardPanel({ ff }: { ff: FeedForwardSummary }) {
+  return (
+    <section className="section-block">
+      <div className="section-title">
+        <span>主动经典前馈与因果时序</span>
+        <span className={ff.causal_on_time && ff.enabled ? 'pill ok' : 'pill warn'}>
+          {!ff.enabled ? '前馈已关闭' : ff.causal_on_time ? '准时前馈' : '超延迟因果失效'}
+        </span>
+      </div>
+      <Metric label="光纤延迟缓冲" value={ff.fiber_buffer_delay_ns} unit=" ns" />
+      <Metric label="电学响应总延迟" value={ff.electronic_latency_ns} unit=" ns" />
+      <Metric label="因果时间余量" value={ff.timing_margin_ns} unit=" ns" />
+      <Metric label="对应 SMF 光纤长度" value={ff.buffer_length_m} unit=" m" />
+      <Metric label="前馈无条件保真度" value={ff.unconditional_fidelity} />
+      <Metric label="无前馈基线保真度" value={ff.no_feedforward_fidelity} />
+      {ff.cardinal_avg_fidelity != null && (
+        <Metric label="六基态平均保真度（经典界 0.6667）" value={ff.cardinal_avg_fidelity} />
+      )}
+      {ff.unconditional_concurrence != null && (
+        <Metric label="无条件 Concurrence（无前馈为 0）" value={ff.unconditional_concurrence} />
+      )}
+      <div className="dof-matrix-scroll">
+        <table className="data-table ff-branch-table">
+          <thead>
+            <tr>
+              <th>分支</th>
+              <th>触发签名</th>
+              <th>修正</th>
+              <th className="num-col">概率</th>
+              <th className="num-col">分支 F</th>
+            </tr>
+          </thead>
+          <tbody>
+            {ff.branches.map((b) => (
+              <tr key={b.outcome_id}>
+                <td>{b.outcome_id}</td>
+                <td>{b.click_signature}</td>
+                <td>{b.correction_label}</td>
+                <td className="num-col">{b.probability.toFixed(3)}</td>
+                <td className="num-col">{b.branch_fidelity.toFixed(4)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
+}
+
 export function MultiDofPanels({
   data,
   tags,
@@ -259,6 +427,8 @@ export function MultiDofPanels({
   const factorial = bins.reduce((s, [n, p]) => s + Number(n) * (Number(n) - 1) * p, 0);
   return (
     <div className="multi-readouts">
+      {data.nongaussian && <NonGaussianPanel ng={data.nongaussian} />}
+      {data.feedforward && <FeedForwardPanel ff={data.feedforward} />}
       {data.cv && <GaussianPanel cv={data.cv} references={data.cv.ideal_mzi_reference} />}
       {apd && (
         <section aria-label={apd.detector_id + ' 模态读数'}>

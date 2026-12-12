@@ -4,11 +4,20 @@ import type {
   AnalyzerCV,
   APDReadout,
   Capabilities,
+  FeedForwardSummary,
   MultiReadout,
+  NonGaussianCVReadout,
   NumberAnalysis,
   PresetInfo,
 } from '../types';
-import { GaussianPanel, Metric, MultiDofPanels, PhotonPanel } from './MultiDofPanels';
+import {
+  FeedForwardPanel,
+  GaussianPanel,
+  Metric,
+  MultiDofPanels,
+  NonGaussianPanel,
+  PhotonPanel,
+} from './MultiDofPanels';
 
 const engines: Record<string, [string, string]> = {
   pol: ['偏振', 'QuTiP 自旋张量'],
@@ -259,6 +268,112 @@ function NumberExperiment() {
   );
 }
 
+function NonGaussianCatExperiment() {
+  const [operation, setOperation] = useState<'photon_subtraction' | 'photon_addition'>('photon_subtraction');
+  const [squeezeDb, setSqueezeDb] = useState(4.78);
+  const [tapR, setTapR] = useState(0.05);
+  const [etaOut, setEtaOut] = useState(1.0);
+  const [heraldK, setHeraldK] = useState(1);
+  const [detMode, setDetMode] = useState<'pnrd' | 'threshold'>('pnrd');
+  const { data, error } = usePhysics<NonGaussianCVReadout>('/api/physics/nongaussian-cv', {
+    operation,
+    input_kind: operation === 'photon_addition' ? 'coherent' : 'squeezed',
+    squeezing_db: squeezeDb,
+    tap_reflectivity: tapR,
+    herald_photons: heraldK,
+    detector_mode: detMode,
+    eta_out: etaOut,
+    coherent_alpha: 0.6,
+    gain_g: 0.15,
+  });
+  return (
+    <article className="panel-surface dof-experiment">
+      <h3>非高斯光子减法 / 加法薛定谔猫态</h3>
+      <label className="dof-field">
+        非高斯操作
+        <select
+          className="select"
+          aria-label="非高斯操作"
+          value={operation}
+          onChange={(e) => setOperation(e.target.value as 'photon_subtraction' | 'photon_addition')}
+        >
+          <option value="photon_subtraction">光子减法（弱分束 + 预报）</option>
+          <option value="photon_addition">光子加法（弱参量增益）</option>
+        </select>
+      </label>
+      <label className="dof-field">
+        预报探测器与光子数
+        <select
+          className="select"
+          aria-label="预报探测器"
+          value={`${detMode}-${heraldK}`}
+          onChange={(e) => {
+            const [m, k] = e.target.value.split('-');
+            setDetMode(m as 'pnrd' | 'threshold');
+            setHeraldK(Number(k));
+          }}
+        >
+          <option value="pnrd-1">PNRD k = 1（奇猫态）</option>
+          <option value="pnrd-2">PNRD k = 2（偶猫态）</option>
+          <option value="threshold-1">阈值 APD（含多光子混入）</option>
+        </select>
+      </label>
+      {operation === 'photon_subtraction' && (
+        <>
+          <Slider label="OPO 压缩量" unit=" dB" min={1.0} max={9.0} step={0.1} value={squeezeDb} set={setSqueezeDb} />
+          <Slider label="分束比 R" min={0.01} max={0.25} step={0.01} value={tapR} set={setTapR} />
+        </>
+      )}
+      <Slider label="输出总传输效率 η_out（0.50 阈值）" min={0.2} max={1.0} step={0.02} value={etaOut} set={setEtaOut} />
+      {error && <p role="alert">{error}</p>}
+      {data && <NonGaussianPanel ng={data} />}
+    </article>
+  );
+}
+
+function FeedForwardExperiment() {
+  const [protocol, setProtocol] = useState<'teleportation' | 'entanglement_swapping' | 'mbqc_cluster'>('teleportation');
+  const [bufferNs, setBufferNs] = useState(75);
+  const [latencyNs, setLatencyNs] = useState(50);
+  const [switchEff, setSwitchEff] = useState(1.0);
+  const [errProb, setErrProb] = useState(0.0);
+  const { data, error } = usePhysics<FeedForwardSummary>('/api/physics/feedforward', {
+    protocol,
+    input_state: 'D',
+    bell_state: 'phi_plus',
+    mbqc_angles_deg: [30, 45, 60],
+    electronic_latency_ns: latencyNs,
+    fiber_buffer_delay_ns: bufferNs,
+    switching_efficiency: switchEff,
+    trigger_error_prob: errProb,
+    enabled: true,
+  });
+  return (
+    <article className="panel-surface dof-experiment">
+      <h3>主动经典前馈与因果缓冲实验室</h3>
+      <label className="dof-field">
+        前馈协议
+        <select
+          className="select"
+          aria-label="前馈协议"
+          value={protocol}
+          onChange={(e) => setProtocol(e.target.value as 'teleportation' | 'entanglement_swapping' | 'mbqc_cluster')}
+        >
+          <option value="teleportation">量子隐形传态（2-bit Pauli）</option>
+          <option value="entanglement_swapping">四光子纠缠交换（无条件 Bell）</option>
+          <option value="mbqc_cluster">4 比特线性簇态 MBQC（8 分支自适应）</option>
+        </select>
+      </label>
+      <Slider label="光纤延迟缓冲" unit=" ns" min={0} max={150} step={5} value={bufferNs} set={setBufferNs} />
+      <Slider label="电学响应延迟" unit=" ns" min={10} max={120} step={5} value={latencyNs} set={setLatencyNs} />
+      <Slider label="普克尔盒切换效率" min={0} max={1} step={0.05} value={switchEff} set={setSwitchEff} />
+      <Slider label="经典误触发概率" min={0} max={0.5} step={0.02} value={errProb} set={setErrProb} />
+      {error && <p role="alert">{error}</p>}
+      {data && <FeedForwardPanel ff={data} />}
+    </article>
+  );
+}
+
 interface Preview {
   active_dofs: string[];
   multidof: MultiReadout;
@@ -343,6 +458,8 @@ export function MultiDofWorkbench({
         </div>
       </section>
       <div className="dof-analyzers">
+        <NonGaussianCatExperiment />
+        <FeedForwardExperiment />
         <CVExperiment />
         <NumberExperiment />
       </div>
