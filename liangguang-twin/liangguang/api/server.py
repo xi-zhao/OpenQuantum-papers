@@ -450,6 +450,21 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
 
         return {k.value: v for k, v in HARDWARE_CATALOG.items()}
 
+    @app.get("/api/calibration/multidof/datasets")
+    def list_multidof_calibration_datasets():
+        from liangguang.physics.multidof_calibration import list_multidof_published_datasets
+
+        return list_multidof_published_datasets()
+
+    @app.post("/api/calibration/multidof")
+    def run_multidof_published_calibration(dataset_id: str | None = Query(None)):
+        from liangguang.physics.multidof_calibration import run_multidof_calibration
+
+        try:
+            return run_multidof_calibration(dataset_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/physics/multidof")
     def simulate_multidof(req: dof.MultiExperiment):
         return explore(dof.experiment, req)

@@ -777,6 +777,7 @@ export interface ValidationPaperCheck {
 export interface ValidationLevel3Check {
   evidence_type: 'published_experiment' | 'literature_envelope' | 'synthetic_self_benchmark' | 'published_source_data';
   evidence_label_zh: string;
+  reference_label?: string;
   source_reference_detail: string;
   unit: string;
   id: string;

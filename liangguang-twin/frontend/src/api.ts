@@ -378,6 +378,9 @@ export const api = {
   runPublishedCalibration: () =>
     request<PublishedCalibration>('/api/calibration/published-source-data/run', { method: 'POST' }),
 
+  runMultiDofPublishedCalibration: () =>
+    request<{ count: number; datasets: Record<string, any> }>('/api/calibration/multidof', { method: 'POST' }),
+
   runSystemIdCsv: (payload: { preset_id: string; csv_text: string; reg_weight?: number }) =>
     request<SystemIdResult>('/api/calibration/system-id', {
       method: 'POST',
