@@ -13,15 +13,15 @@ class BenchNetwork:
 
     def __init__(self, bench: BenchState):
         self.nodes = {c.id: c for c in bench.components}
-        self.positions = {c.id: (c.x, c.y) for c in bench.components}
+        self.positions = {c.id: (c.x, c.y, c.z) for c in bench.components}
         if len(self.nodes) != len(bench.components) or len(set(self.positions.values())) != len(
             self.nodes
         ):
             raise ValueError("Expected unique component IDs and mounting positions")
-        if any(x >= bench.width or y >= bench.height for x, y in self.positions.values()):
+        if any(x >= bench.width or y >= bench.height for x, y, _ in self.positions.values()):
             raise ValueError("A component is outside the board")
         self.pitch = number(bench.grid_pitch_mm, 1e-6)
-        optics = [OpticalNode(node_id=c.id, type=c.type, params=c.params) for c in bench.components]
+        optics = [OpticalNode(node_id=c.id, type=c.type, z=c.z, params=c.params) for c in bench.components]
         edges = trace_connections(optics, self.positions)
         self.inputs = defaultdict(dict)
         self.outputs = defaultdict(dict)
@@ -32,7 +32,9 @@ class BenchNetwork:
         for source in self.sources:
             order.add(source)
         for e in edges:
-            src, dst = (e.src_node, e.src_port), (e.dst_node, e.dst_port)
+            # A spanning optic has one wire per illuminated plane.
+            src = e.src_node, e.src_port if e.src_z is None else (e.src_port, e.src_z)
+            dst = e.dst_node, e.dst_port if e.dst_z is None else (e.dst_port, e.dst_z)
             if (
                 self.inputs[dst[0]].setdefault(dst[1], src) != src
                 or self.outputs[src[0]].setdefault(src[1], dst) != dst
@@ -52,11 +54,17 @@ class BenchNetwork:
         nodes = []
         link = self.outputs[source].get(port)
         while link is not None:
-            node, _ = link
+            node, entrance = link
             nodes.append(self.nodes[node])
             if self.nodes[node].type == T.APD:
                 return nodes
             exits = self.outputs[node]
+            if isinstance(entrance, tuple):
+                link = exits.get(("out", entrance[1]))
+                continue
+            if "out" in exits and all(isinstance(k, tuple) or k == "out" for k in exits):
+                link = exits["out"]
+                continue
             if len(exits) != 1 or len(self.inputs[node]) != 1:
                 break
             link = next(iter(exits.values()))

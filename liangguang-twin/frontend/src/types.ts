@@ -1236,6 +1236,7 @@ export interface ExplorationStep {
   falsification_gates: Record<string, { passed: boolean; status?: string; reason?: string }>;
   verdict_card: null | { verdict: string; reason?: string; seal_sha256?: string;
     completed_rebuilds?: number; mean_signed_delta?: number; directional_lcb?: number;
+    discovery_score?: number; beats_baseline?: boolean; novel_topology?: boolean;
     paired_stats?: Record<string, { relative_improvement_mean: number; lcb_95: number }> };
 }
 export interface ExplorationTrace {

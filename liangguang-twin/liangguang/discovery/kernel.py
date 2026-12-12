@@ -65,14 +65,21 @@ class AtomicOpticalGenerator:
     splitters = (T.BS, T.PBS, T.BD)
     plates = (T.HWP, T.QWP)
 
-    def __init__(self, inventory: InventorySpec, contract=None):
+    def __init__(self, inventory: InventorySpec, contract=None, *, full_dof=None):
         self.inventory = inventory
         self.contract = contract
         self.stock = {i.component_type: i for i in inventory.items if i.quantity}
 
-    def start(self):
+        self.full_dof = T.EOM in self.stock if full_dof is None else full_dof
+        if self.full_dof:
+            self.splitters = (*self.splitters, T.OAM_SORTER, T.WDM)
+
+    def start(self, source=T.PPKTP):
+        source = T(source)
+        if source != T.PPKTP and not (self.full_dof and source == T.SQUEEZER and source in self.stock):
+            raise ValueError("Expected an available source")
         return BenchState(
-            width=32, height=32, components=[ComponentSpec(id="source", type=T.PPKTP, x=1, y=16)]
+            width=32, height=32, components=[ComponentSpec(id="source", type=source, x=1, y=16)]
         )
 
     def open_sockets(self, bench):
@@ -80,19 +87,21 @@ class AtomicOpticalGenerator:
         ends = {}
         bench_to_optical_graph(bench, free_ends=ends)
         return [
-            dict(socket=list(socket), from_id=cid, port=port)
+            dict(socket=[*socket[:4], list(socket[4])], from_id=cid, port=port)
             for socket, cid, port in ends
-            if 0 <= socket[0] < bench.width and 0 <= socket[1] < bench.height
+            if 0 <= socket[0] < bench.width and 0 <= socket[1] < bench.height and abs(socket[2]) <= 8
         ]
 
-    def _place(self, bench, kind, x, y, **params):
+    def _place(self, bench, kind, x, y, z=0, **params):
         if not (0 <= x < bench.width and 0 <= y < bench.height) or any(
-            (c.x, c.y) == (x, y) for c in bench.components
+            (c.x, c.y, c.z) == (x, y, z) for c in bench.components
         ):
             raise ValueError("Atomic move collides or leaves board")
         if kind not in self.stock:
             raise ValueError("Unavailable optic")
         lot = self.stock[kind]
+        if self.full_dof and sum(c.type == kind for c in bench.components) >= lot.quantity:
+            raise ValueError("Inventory quantity exceeded")
         index = len(bench.components)
         while bench.get_component(f"n{index}"):
             index += 1
@@ -101,15 +110,35 @@ class AtomicOpticalGenerator:
             type=kind,
             x=x,
             y=y,
+            z=z,
             params=lot.fixed_params | {"inventory_item_id": lot.item_id} | params,
         )
         bench.components.append(c)
         return c
 
     def append_optic(self, b, socket, kind, **params):
-        x, y, d = socket
-        c = self._place(b, kind, x, y, **params)
-        return [(x + dx, y + dy, out) for _, out, (dx, dy) in output_rays(c, d)]
+        kind = T(kind)
+        if len(socket) == 3:
+            x, y, d = socket
+            z = 0
+        else:
+            x, y, z, d = socket[:4]
+        d = Direction(d)
+        if self.full_dof:
+            cv = any(c.type == T.SQUEEZER for c in b.components)
+            if len(socket) not in (3, 4, 5) or any(type(v) is not int for v in (x,y,z)):
+                raise ValueError("Use integer socket coordinates")
+            if kind in (T.PPKTP, T.SQUEEZER) or (kind == T.HOMODYNE and not cv):
+                raise ValueError("Incompatible source or detector")
+            if cv and kind not in (T.HOMODYNE, T.BS, T.MIRROR, T.DELAY_LINE, T.EOM,
+                                  T.IF, T.SMF, T.FC, T.LENS, T.HWP, T.QWP):
+                raise ValueError("Incompatible Gaussian optic")
+            if not any(row["socket"][:4] == [x, y, z, d] for row in self.open_sockets(b)):
+                raise ValueError("Select an illuminated socket")
+        c = self._place(b, kind, x, y, z, **params)
+        if not self.full_dof and len(socket) == 3:
+            return [(x + dx, y + dy, out) for _, out, (dx, dy) in output_rays(c, d)]
+        return [tuple(row["socket"]) for row in self.open_sockets(b) if row["from_id"] == c.id]
 
     def branch_splitter(self, b, socket, kind, **params):
         if kind not in self.splitters:
@@ -118,7 +147,7 @@ class AtomicOpticalGenerator:
 
     def rewire_port(self, b, cid, orientation):
         c = b.get_component(cid)
-        if c.type not in (T.BS, T.PBS, T.MIRROR) or orientation not in ("/", "\\"):
+        if c.type not in (T.BS, T.PBS, T.MIRROR, T.WDM, T.OAM_SORTER) or orientation not in ("/", "\\"):
             raise ValueError("Invalid port rewiring")
         c.params["orientation"] = orientation
 
@@ -137,7 +166,46 @@ class AtomicOpticalGenerator:
     def prune_and_retune(self, b, **options):
         return simplify_and_prune_bench(b, **options)
 
+    def _propose_full(self, rng, ports):
+        cv = ports >= 2 and T.SQUEEZER in self.stock and T.HOMODYNE in self.stock and rng.random() < .1
+        b = self.start(T.SQUEEZER if cv else T.PPKTP)
+        terminal = T.HOMODYNE if cv else T.APD
+        moves = []
+        try:
+            while rows := self.open_sockets(b):
+                socket = rows[int(rng.integers(len(rows)))]["socket"]
+                total = len(rows) + sum(c.type == terminal for c in b.components)
+                if total < ports:
+                    choices = (T.BS,) if cv else self.splitters
+                elif rng.random() < .5 and len(b.components) < 24:
+                    choices = (T.HWP, T.QWP, T.MIRROR, T.LENS, T.IF, T.SMF, T.FC, T.DELAY_LINE, T.EOM)
+                    if not cv:
+                        choices += (T.DM, T.QPLATE, T.SLM, T.DOVE, T.PULSE_SHAPER)
+                else:
+                    choices = (terminal,)
+                kind = T(rng.choice([k.value for k in choices if k in self.stock]))
+                params = {}
+                if kind == T.BD:
+                    params["walkoff_axis"] = str(rng.choice(["H", "V"]))
+                if kind == T.EOM and not cv:
+                    params["mode"] = str(rng.choice(["time_pol", "rf_freq", "time_phase"]))
+                if kind in self.plates or kind == T.DOVE:
+                    params["angle_deg"] = float(rng.uniform(0, 180))
+                self.append_optic(b, socket, kind, **params)
+                moves.append(["append_optic", b.components[-1].id, kind.value, params])
+            from liangguang.core.optical_graph import validate_optical_graph
+
+            if not validate_optical_graph(bench_to_optical_graph(b)).valid:
+                raise ValueError("Invalid routed graph")
+            if sum(c.type == terminal for c in b.components) != ports:
+                raise ValueError("Output count changed on routing")
+            return b, moves, None
+        except (ValueError, KeyError) as exc:
+            return b, moves, str(exc)
+
     def propose(self, rng, ports):
+        if self.full_dof:
+            return self._propose_full(rng, ports)
         b = self.start()
         sockets = [(2, 16, Direction.E)]
         moves = []

@@ -113,6 +113,14 @@ def output_rays(node, incoming, reverse=False):
         yield "out", d, d.delta()
 
 
+def exit_height(node, port, z):
+    if node.type == T.MIRROR:
+        return z + node.params.get("z_shift", 0)
+    if node.type == T.BD and port == "e" and node.params.get("walkoff_axis") == "V":
+        return z + node.params.get("displacement_dir", 1)
+    return z
+
+
 def open_inputs(graph):
     """Entrance nodes of passive subassemblies that have no attached PPKTP."""
     destinations = {e.dst_node for e in graph.edges}
@@ -130,11 +138,21 @@ def trace_connections(
     ray_directions=None,
 ):
     """Trace nearest intersections independently of input polarization or intensity."""
-    grid = SpatialIndex((*positions[n.node_id], n) for n in nodes)
     if not nodes:
         return []
+    # Legacy layout optimizers supply xy and carry z on the node. Network
+    # clients may instead supply a complete xyz placement.
+    if any(len(pos) == 3 for pos in positions.values()):
+        nodes = [
+            n.model_copy(update={"z": positions[n.node_id][2]})
+            if len(positions[n.node_id]) == 3 else n
+            for n in nodes
+        ]
+        positions = {key: xyz[:2] for key, xyz in positions.items()}
+    grid = SpatialIndex((*positions[n.node_id], n) for n in nodes)
     xs, ys = zip(*positions.values())
     xmin, xmax, ymin, ymax = min(xs), max(xs), min(ys), max(ys)
+    gaussian = any(n.type == T.SQUEEZER or n.params.get("source_kind") in ("wcs", "tmsv") for n in nodes)
     queue = deque(
         (n, Direction.E, "signal", n.z) for n in nodes if n.type in (T.PPKTP, T.SQUEEZER) or n.node_id in open_entrances
     )
@@ -148,14 +166,10 @@ def trace_connections(
         # Horizontal incidence defines the A input of a two-input cube.
         reverse = n.type in (T.BS, T.PBS, T.WDM, T.OAM_SORTER) and d in (Direction.N, Direction.S)
         for port, direction, (dx, dy) in output_rays(n, d, reverse):
-            out_z = z
-            if n.type == T.MIRROR:
-                out_z += n.params.get("z_shift", 0)
-            if n.type == T.BD and port == "e" and n.params.get("walkoff_axis") == "V":
-                out_z += n.params.get("displacement_dir", 1)
+            out_z = exit_height(n, port, z)
             x, y = positions[n.node_id]
             x, y = x + dx, y + dy
-            first_step = (x, y, direction.value)
+            first_step = (x, y, out_z, direction.value, ("gaussian" if gaussian else "discrete",))
             sx, sy = direction.delta()
             next_arm = port if n.type in (T.PPKTP, T.SQUEEZER) else arm
             while xmin <= x <= xmax and ymin <= y <= ymax:
@@ -207,7 +221,7 @@ def resolved_physical_ids(graph, positions=None, incidences=None, beam_radius_mm
         (direction,) = dirs
         x, y = positions[n.node_id]
         station, rail = (x, y) if direction.delta()[0] else (y, x)
-        layers[direction, station].append((rail, n))
+        layers[direction, station, n.z].append((rail, n))
     for layer in layers.values():
         start = 0
         first = prev = None

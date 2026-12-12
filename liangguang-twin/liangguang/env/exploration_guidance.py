@@ -98,7 +98,11 @@ def describe(env, templates):
             targets["misalign_coupler_um"].append(c.id)
     return dict(
         candidate_id=env.candidate_id,
-        open_sockets=[] if kind == "continuous" else env.generator.open_sockets(bench),
+        # Preserve the planar action ABI in the three frozen arenas.
+        open_sockets=[] if kind == "continuous" else [
+            dict(row, socket=[*row["socket"][:2], row["socket"][3]])
+            for row in env.generator.open_sockets(bench)
+        ],
         tunable_components=knobs,
         intervenable_components=targets,
         inventory_remaining=inventory,

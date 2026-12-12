@@ -353,7 +353,17 @@ def _active(bench, modes):
     ]
 
 
-def _qfp_readout(engine, bench, src, grid, params):
+def probe_frequency_router(bench, outputs):
+    """Simultaneous H probes on bins 0,1 with a fixed detector assignment."""
+    from .engine import QuantumOpticsEngine
+
+    src, = [c for c in bench.components if c.type == T.PPKTP]
+    grid = SpatialIndex((c.x, c.y, c) for c in bench.components)
+    params = {c.id: COMPONENT_CATALOG[c.type].default_params | c.params for c in bench.components}
+    return _qfp_readout(QuantumOpticsEngine(), bench, src, grid, params, outputs)
+
+
+def _qfp_readout(engine, bench, src, grid, params, outputs=None):
     """Transfer on bins 0 and 1 for an incident H photon.
 
     A WDM may relabel a bin with a unique output port. Only publish a single
@@ -370,23 +380,48 @@ def _qfp_readout(engine, bench, src, grid, params):
         engine, bench, src, grid, params, "signal", modes, np.eye(4) / 4, None
     )
     channels = defaultdict(list)
+    load = defaultdict(lambda: np.zeros(2))
     for (port, name, ray), a in ports.items():
+        if outputs is not None and port == "detected":
+            load[name] += np.sum(abs(a[:, ::2]) ** 2, axis=0)
         if (
             port != "detected"
             or ray.m not in modes
             or params[name]["time_gate_bin"] not in (None, ray.m.t)
         ):
             continue
+        if outputs is not None and outputs[ray.m.f] != name:
+            continue
         if np.linalg.norm(a[:, ::2]) > 1e-13:
             channels[ray.m.f].append(a[:, ::2])
-    if any(len(channels[f]) != 1 for f in (0, 1)):
-        return None
+    for f in (0, 1):
+        if len(channels[f]) != 1:
+            if outputs is None:
+                return None
+            # Missing or unresolved output cannot certify this logical row.
+            channels[f] = [np.zeros((2, 2), complex)]
     # Orthogonal output polarizations are distinct Kraus operators.
     blocks = np.stack([channels[f][0] for f in (0, 1)], axis=1)
     success = np.linalg.norm(blocks) ** 2 / 2
     hadamard = np.array([[1, 1], [1, -1]]) / sqrt(2)
-    fidelity = sum(abs(np.vdot(hadamard, b)) ** 2 for b in blocks) / (4 * success)
+    fidelity = sum(abs(np.vdot(hadamard, b)) ** 2 for b in blocks) / (4 * success) if success else 0.0
+    extra = {}
+    if outputs is not None:
+        # Phase comes from the coherent simulation. Bucket clicks alone cannot
+        # measure it. Keep optical success separate from live detector counts.
+        matrix = np.sum(abs(blocks) ** 2, axis=0)
+        click = np.zeros_like(matrix)
+        flux = params[src.id]["pair_rate_hz"] * params[src.id]["pump_power_mw"] / 10
+        for f, name in enumerate(outputs):
+            if name is None:
+                continue
+            det = params[name]
+            qe = calibrated_apd_qe(bench.get_component(name))
+            rate = flux * load[name] * qe + det["dark_count_hz"]
+            click[f] = matrix[f] * qe / (1 + rate * det["dead_time_ns"] * 1e-9)
+        extra = dict(transfer_probabilities=matrix.tolist(), click_probabilities=click.tolist())
     return dict(
+        **extra,
         success_probability=float(success),
         gate_fidelity=float(fidelity),
         probe_completeness_residual=residual,

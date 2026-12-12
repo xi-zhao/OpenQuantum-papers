@@ -130,7 +130,7 @@ def build(task, seed):
             continue
         knobs[c.id] = key
         value = c.params.get(key, 1 if key == "displacement_dir" else 0)
-        if key == "spectral_phases_deg":
+        if key in ("spectral_phases_deg","bin_phases_deg","bin_angles_deg"):
             value = {k: float(rng.uniform(50, 105)) for k in value}
         elif key == "rf_mod_depth_rad":
             value = float(rng.uniform(0.15, 0.44))
@@ -185,7 +185,7 @@ def check_controls(initial, candidate, knobs):
         if c is None or key not in c.params:
             raise ValueError(f"Missing calibration control {cid}.{key}")
         val = c.params[key]
-        if key == "spectral_phases_deg":
+        if key in ("spectral_phases_deg","bin_phases_deg","bin_angles_deg"):
             if not isinstance(val, dict) or set(val) != set(
                 initial.get_component(cid).params[key]
             ):

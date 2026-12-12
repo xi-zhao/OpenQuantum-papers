@@ -53,6 +53,29 @@
 
 `ScientificExplorationEnv("multidof_discovery")` 和 `GymnasiumExplorationEnv(arena_id="multidof_discovery")` 提供六种台面。Agent 可按紧凑观测的 `available_actions` 测量、干预和登记假说，也可通过 `propose_bench` 提交带模板标识的台面。封存后在六次独立重装上检验干预效应。探索目录使用 `include_multidof=true` 列出第四个场景。
 
+### 从单个光源开始探索
+
+在第四场景中用 `reset(options={"blank_task": "dual_plane"})` 从单个 PPKTP 开始。也可在首次试测前提交 `propose_bench`，参数为 `{"blank_task": "spin_oam"}` 或 `{"blank_task": "frequency_router"}`。空台只接受逐件安装和调参，最多 16 件器件，按安装顺序标记 APD 0 和 1。开放端使用 `[x,y,z,方向,允许模式]`。例如下面的 Gym 动作把 H、V 输入分到相同 xy 的两层。
+
+```python
+from liangguang.env.exploration import GymnasiumExplorationEnv
+
+env = GymnasiumExplorationEnv(arena_id="multidof_discovery")
+obs, info = env.reset(seed=42, options={"blank_task": "dual_plane"})
+for move in ["append_0_V_BD", "append_0_APD", "append_0_APD",
+             "measure_pilot", "seal_and_submit_claim"]:
+    index = env.action_names.index(move)
+    assert obs["action_mask"][index]
+    obs, reward, done, truncated, info = env.step(index)
+print(info["record"]["verdict_card"])
+```
+
+运行 `python -m liangguang.discovery.multidof_discovery` 得到 20 个固定实例的合成基准。增量搜索在给定的单器件操作中枚举八种组合。每种方法每实例消耗 8 次先导评估和 6 次独立重装，每次 1,000 个入射光子。在线封存把已用先导次数计入预算，连同六组对照合计 98,000 个光子。小库存穷举仅覆盖预定义的八种配置，分别为三组 |ℓ| 分流选择、三个有序频率器件的全部子集、BD 的轴向与位移符号和偏振选择。求解率按六次重装全部达标统计。前向次数按求解器调用统计，双频箱输入由同一传递矩阵并行传播。
+
+自旋与 OAM 任务逐一探测 H、V 与 ℓ=−2…2，空间任务要求 H、V 分别到 z=0、1。两者均要求每个输入的已收集光子正确率超过 90%，绝对正确率至少 48%。频率任务将两个逻辑输出的点击率乘以分光平衡因子和过程保真度，要求得分至少 0.36、保真度至少 0.99、子空间成功率至少 0.66，每列相对不平衡小于 0.25。相位由仿真器的相干传递矩阵提供，实际测量还需相敏探针。
+
+`CALIBRATED_INTERVENTION_ONLY` 表示登记的干预复测通过，`ROUTING_SOLVED_ONLY` 表示空台功能达标。两者发现分均为零。只有通过功能、拓扑与响应非等价审查，且在独立重装上对各基线的配对差值双侧 95% 区间下限均为正，才可判为 `CONFIRMED_DISCOVERY`。此裁决限于仿真库存、搜索空间和读出协议。
+
 ## 从光路到操作单
 
 ```sh

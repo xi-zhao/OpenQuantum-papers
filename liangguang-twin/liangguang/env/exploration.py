@@ -83,7 +83,10 @@ TITLES = dict(
 )
 REWARDS = {
     CONFIRMED: 1.0,
-    md.REPRODUCED: 0.4,
+    md.REPRODUCED: 0.0,
+    md.blank.DISCOVERY: 1.0,
+    "ROUTING_SOLVED_ONLY": 0.0,
+    "ROUTING_FAILED": 0.0,
     INSTRUMENT: 0.4,
     NULL: 0.0,
     VIOLATION: -1.0,
@@ -140,12 +143,27 @@ def list_arenas(include_multidof=False):
             data_origin=ORIGIN,
             max_steps=DEFAULT_STEPS,
             photon_budget=DEFAULT_BUDGET,
-            action_protocol=ACTIONS | md.ACTION_HELP if k == md.ARENA else ACTIONS.copy(),
+            action_protocol=ACTIONS | md.ACTION_HELP
+            if k == md.ARENA
+            else ACTIONS.copy(),
             interventions=list(md.INTERVENTIONS if k == md.ARENA else INTERVENTIONS),
             confirmation_rebuilds=REBUILDS,
             confirmation_trials_per_arm=CONFIRM_TRIALS,
-            **(dict(confirmation_endpoint="paired intervention effect", directional_alpha=.05)
-               if k == md.ARENA else dict(relative_improvement_margin=MARGIN)),
+            **(
+                dict(
+                    confirmation_endpoint="paired intervention effect",
+                    blank_tasks=md.blank.GOALS.copy(),
+                    blank_budget=dict(
+                        trials=md.blank.TRIALS,
+                        search=md.blank.SEARCH,
+                        rebuilds=md.blank.REBUILDS,
+                        methods=list(md.blank.METHODS),
+                    ),
+                    directional_alpha=0.05,
+                )
+                if k == md.ARENA
+                else dict(relative_improvement_margin=MARGIN)
+            ),
         )
         for k, (name, names) in (ALL_ARENAS if include_multidof else ARENAS).items()
     ]
@@ -212,7 +230,12 @@ class ScientificExplorationEnv:
         self._pilot = np.random.default_rng(
             [seed, list(ALL_ARENAS).index(self.arena_id)]
         )
-        self.inventory = sandbox.inventory_for(self.arena_id, seed)
+        blank_mode = self.arena_id == md.ARENA and "blank_task" in (options or {})
+        self.inventory = (
+            md.blank.inventory()
+            if blank_mode
+            else sandbox.inventory_for(self.arena_id, seed)
+        )
         self.generator = AtomicOpticalGenerator(self.inventory)
         self.generator.stock.update(
             {
@@ -221,11 +244,12 @@ class ScientificExplorationEnv:
                 if i.item_id == i.component_type.value and i.quantity
             }
         )
-        self._bench = (
-            md.template("franson")
-            if self.arena_id == md.ARENA
-            else self.generator.start()
-        )
+        if blank_mode:
+            self._bench = md.blank.start(options["blank_task"], self.generator)
+        elif self.arena_id == md.ARENA:
+            self._bench = md.template("franson")
+        else:
+            self._bench = self.generator.start()
         if self.arena_id == PHASE:
             self._bench.graph_metadata["read_all_ports"] = True
         self._guide_cache = None
@@ -431,7 +455,9 @@ class ScientificExplorationEnv:
 
     def _sample(self, bench, n, rebuild, shot, intervention=None, band="middle"):
         if self.arena_id == md.ARENA:
-            return md.measure(bench, n, rebuild, shot, intervention)
+            return md.measure(
+                bench, n, rebuild, shot, intervention, instance=self._seed
+            )
         if sandbox.family(bench) != "single_photon":
             return sandbox.sample(bench, n, rebuild, shot, intervention)
         return acquire(
@@ -608,6 +634,8 @@ class ScientificExplorationEnv:
             mse=row.get("mse"),
             first_port_rate=row["first_port_rate"],
         )
+        if self.arena_id == md.ARENA:
+            self._metric["discovery_score"] = 0.0
         self._book["leaderboard"].append(entry)
         self._book["leaderboard"].sort(
             key=lambda x: x["mse"] if x["mse"] is not None else 1e9
@@ -787,6 +815,11 @@ class ScientificExplorationEnv:
                 raise guide.ActionError(
                     "UNKNOWN_ACTION", "Unknown action. Choose " + ", ".join(ACTIONS)
                 )
+            if self.arena_id == md.ARENA and "blank_task" in self._bench.graph_metadata:
+                if name != "propose_bench" and name not in self._available():
+                    raise ValueError(
+                        "Use available blank-bench operations within the fixed probe budget"
+                    )
             check_fields(action, ["action_type", "action", "params"])
             payload = action.get("params", {})
             if isinstance(payload, dict) and isinstance(
@@ -856,6 +889,11 @@ class ScientificExplorationEnv:
                 if self.arena_id == md.ARENA
                 else guide.repair(self, layout, name, action)
             )
+            if "blank_task" in layout:
+                example = dict(
+                    action_type="propose_bench",
+                    params=dict(blank_task=layout["blank_task"]),
+                )
             hint = f"Use the supplied {example['action_type']} example with its listed params."
             if (
                 name == "seal_and_submit_claim"
@@ -864,7 +902,9 @@ class ScientificExplorationEnv:
                 hint = "Start a fresh session in this arena and use the supplied opening action."
                 example = dict(
                     action_type="propose_bench",
-                    params=dict(template=layout["valid_templates"][0]),
+                    params=dict(template=layout["valid_templates"][0])
+                    if layout["valid_templates"]
+                    else dict(blank_task=layout["blank_task"]),
                 )
             # Failed requests are never echoed into replay snapshots.
             result = dict(
@@ -888,7 +928,18 @@ class ScientificExplorationEnv:
                 )
         if name == "seal_and_submit_claim":
             self.terminated = True
-            reward = REWARDS[result["verdict_card"]["verdict"]]
+            card = result["verdict_card"]
+            if self.arena_id == md.ARENA and card["verdict"] == VIOLATION:
+                card.update(
+                    verdict_category=VIOLATION,
+                    discovery_score=0.0,
+                    beats_baseline=False,
+                    novel_topology=False,
+                    intervention_verified=False,
+                )
+            if self.arena_id == md.ARENA:
+                self._metric["discovery_score"] = card["discovery_score"]
+            reward = REWARDS[card["verdict"]]
         idx = len(self._history) + 1
         record: ExplorationStepRecord = dict(
             step_index=idx,
@@ -1159,6 +1210,12 @@ class GymnasiumExplorationEnv(gym.Env):
         if arena_id == md.ARENA:
             self.action_names = (
                 *("template_" + k for k in md.TEMPLATES),
+                *("blank_" + t for t in md.blank.TASKS),
+                *(
+                    f"append_{slot}_{label}"
+                    for slot in range(16)
+                    for label in md.blank.moves()
+                ),
                 *md.INTERVENTIONS,
                 "prune_and_simplify",
                 "measure_pilot",
@@ -1167,7 +1224,7 @@ class GymnasiumExplorationEnv(gym.Env):
                 "seal_and_submit_claim",
                 *(
                     f"tune_{i}_{direction}"
-                    for i in range(64)
+                    for i in range(md.CONTROL_SLOTS)
                     for direction in ("up", "down")
                 ),
             )
@@ -1179,8 +1236,13 @@ class GymnasiumExplorationEnv(gym.Env):
                 action_mask=gym.spaces.MultiBinary(len(self.action_names)),
                 **(
                     dict(
-                        control_settings=gym.spaces.Box(-1.0, 1.0, (64, 4), np.float32),
-                        template=gym.spaces.Discrete(len(md.TEMPLATES)),
+                        control_settings=gym.spaces.Box(
+                            -1.0, 1.0, (md.CONTROL_SLOTS, 4), np.float32
+                        ),
+                        template=gym.spaces.Discrete(
+                            len(md.TEMPLATES) + len(md.blank.TASKS)
+                        ),
+                        sockets=gym.spaces.Box(-1.0, 1.0, (16, 5), np.float32),
                     )
                     if arena_id == md.ARENA
                     else {}
@@ -1238,6 +1300,36 @@ class GymnasiumExplorationEnv(gym.Env):
             if k in self.action_names
         }
         if self.lab.arena_id == md.ARENA:
+            if "blank_task" in s:
+                for slot, row in enumerate(s["open_sockets"][:16]):
+                    for label, (kind, settings) in md.blank.moves().items():
+                        if (
+                            s["inventory_remaining"][kind.value] <= 0
+                            or len(self.lab._bench.components) >= 16
+                        ):
+                            continue
+                        if (
+                            kind == T.APD
+                            and sum(c.type == T.APD for c in self.lab._bench.components)
+                            >= 2
+                        ):
+                            continue
+                        choices[f"append_{slot}_{label}"] = dict(
+                            action_type="propose_bench",
+                            params=guide.atomic(
+                                "append_optic",
+                                socket=row["socket"],
+                                kind=kind.value,
+                                settings=settings,
+                            ),
+                        )
+                choices.update(self._control_commands)
+                return choices
+            if self.lab.remaining == self.lab.photon_budget:
+                for task in md.blank.TASKS:
+                    choices["blank_" + task] = dict(
+                        action_type="propose_bench", params=dict(blank_task=task)
+                    )
             for t in md.TEMPLATES:
                 choices["template_" + t] = dict(
                     action_type="propose_bench", params=dict(template=t)
@@ -1332,9 +1424,16 @@ class GymnasiumExplorationEnv(gym.Env):
         extra = {}
         if lab.arena_id == md.ARENA:
             controls, self._control_commands = md.numeric_controls(lab._bench)
+            sockets = np.zeros((16, 5), np.float32)
+            for i, row in enumerate(s["open_sockets"][:16]):
+                x, y, z, d, _ = row["socket"]
+                sockets[i] = [x / 63, y / 63, z / 8, *Direction(d).delta()]
             extra.update(
+                sockets=sockets,
                 control_settings=controls,
-                template=list(md.TEMPLATES).index(s["template"]),
+                template=(*md.TEMPLATES, *md.blank.TASKS).index(
+                    s["template"] or s["blank_task"]
+                ),
             )
         self._choices = self._macros(obs)
         mask = np.array(

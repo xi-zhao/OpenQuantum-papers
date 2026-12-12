@@ -14,7 +14,7 @@ import numpy as np
 import gymnasium as gym
 from gymnasium import spaces
 
-from liangguang.core.catalog import COMPONENT_CATALOG, CORE_EQUIPMENT_TYPES
+from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import TaskTier, Action, ActionType, ComponentType, EpisodeTrajectory
 from liangguang.core.optical_graph import bench_to_optical_graph
 from liangguang.env.exploration import (
@@ -79,8 +79,9 @@ class JSONActionSpace(JSONTextSpace):
             return False
 
 
-KINDS = list(CORE_EQUIPMENT_TYPES)
-BINS = np.array([13, 13, 64, 64, 64, 181])
+KINDS = list(ComponentType)
+NODE_WIDTH = len(KINDS) + 18
+BINS = np.array([13, len(KINDS), 64, 64, 64, 181])
 VERBS = (
     "place_component",
     "remove_component",
@@ -329,25 +330,25 @@ class GymnasiumOpticalEnv(gym.Env):
             )
             self.observation_space = spaces.Dict(
                 {
-                    "node_features": spaces.Box(-1.0, 1.0, (64, 30), np.float32),
+                    "node_features": spaces.Box(-1.0, 1.0, (64, NODE_WIDTH), np.float32),
                     "adjacency": spaces.Box(0.0, 1.0, (64, 64), np.float32),
                     "detector_readouts": spaces.Box(-1.0, 1.0, (16, 9), np.float32),
                     "edge_ports": spaces.Box(0.0, 1.0, (64, 64, 4), np.float32),
                     "coincidence_readouts": spaces.Box(0.0, 1.0, (16, 4), np.float32),
                     "measurement_summary": spaces.Box(-1.0, 1.0, (8,), np.float32),
-                    "remaining_inventory": spaces.Box(0.0, 1.0, (13,), np.float32),
+                    "remaining_inventory": spaces.Box(0.0, 1.0, (len(KINDS),), np.float32),
                     "custom_goal_tensor": spaces.Box(-1.0, 1.0, (96,), np.float32),
                     "custom_goal_mask": spaces.MultiBinary(16),
                     "goal_features": spaces.Box(-1.0, 1.0, (48,), np.float32),
                     "node_action_mask": spaces.MultiBinary((6, 64)),
-                    "inventory_mask": spaces.MultiBinary(13),
+                    "inventory_mask": spaces.MultiBinary(len(KINDS)),
                     "budget_vec": spaces.Box(0.0, 1.0, (3,), np.float32),
                     "action_mask": spaces.MultiBinary(13),
                 }
             )
 
     def _numeric(self, obs):
-        nodes = np.zeros((64, 30), np.float32)
+        nodes = np.zeros((64, NODE_WIDTH), np.float32)
         adjacency = np.zeros((64, 64), np.float32)
         ports = np.zeros((64, 64, 4), np.float32)
         readouts = np.zeros((16, 9), np.float32)
@@ -374,9 +375,10 @@ class GymnasiumOpticalEnv(gym.Env):
                 c.type in WAVEPLATES and angle_ok and remaining_time >= 0.0005 - 1e-6,
                 True,
             ]
-            nodes[i, 13:] = [
+            nodes[i, len(KINDS):] = [
                 c.x / 63,
                 c.y / 63,
+                c.z / 8,
                 np.sin(angle),
                 np.cos(angle),
                 c.locked,
@@ -512,7 +514,7 @@ class GymnasiumOpticalEnv(gym.Env):
                 params["component_id"]
             )
             if key:
-                if key == "spectral_phases_deg":
+                if key in ("spectral_phases_deg", "bin_angles_deg", "bin_phases_deg"):
                     value = dict(selected.params[key])
                     bins = sorted(value, key=int)
                     value[bins[x % len(bins)]] = setting * 2.0

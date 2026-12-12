@@ -333,6 +333,8 @@ def contrast(before, after, intervention, bench):
         else:
 
             def fraction(row):
+                if "qfp" in row:
+                    return 1 - row["gain_adjusted_mse"]
                 counts = row["counts"]
                 return counts[row["first_port"]] / max(
                     1, row["event_trials"] - counts["uncollected"]

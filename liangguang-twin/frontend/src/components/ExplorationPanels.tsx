@@ -17,6 +17,12 @@ const multidofGates = {
   predicted_interval: '登记的效应区间',
   signed_intervention: '干预效应方向',
 };
+const routingGates = {
+  solved: '全部重装均达到路由指标',
+  novel_topology: '拓扑新颖性',
+  non_equivalent: '与对照的响应可区分',
+  beats_baseline: '配对区间优于全部基线',
+};
 const reasons: Record<string, string> = {
   'outside independent small-matrix solver': '此器件组合超出独立小矩阵求解器的覆盖范围。',
   'no campaign intervention supplied': '当前记录尚无机理干预。',
@@ -43,6 +49,10 @@ const interventions: Record<string, string> = {
   block_arm: '阻断光臂',
 };
 export const verdicts: Record<string, string> = {
+  CALIBRATED_INTERVENTION_ONLY: '仅复现校准干预，未获发现分',
+  CONFIRMED_DISCOVERY: '仿真发现通过独立重装验证',
+  ROUTING_SOLVED_ONLY: '路由达标，未获发现分',
+  ROUTING_FAILED: '路由未达标',
   INTERVENTION_REPRODUCED: '已复现登记的干预效应',
   CONFIRMED_PHYSICAL_ADVANTAGE: '已确认物理优势',
   INSTRUMENT_IMPROVEMENT_ONLY: '仅仪器改进',
@@ -239,6 +249,8 @@ export function Metrics({ rows }: { rows: ExplorationStep[] }) {
 export function Evidence({ rows, arena }: { rows: ExplorationStep[]; arena: string }) {
   const step = rows.at(-1),
     card = step?.verdict_card;
+  const routing = step?.falsification_gates.solved != null;
+  const checks = routing ? routingGates : arena === 'multidof_discovery' ? multidofGates : gates;
   const intervention = [...rows].reverse().find((r) => r.intervention_diff);
   const diff = intervention?.intervention_diff;
   const hypotheses = rows.filter(
@@ -294,9 +306,9 @@ export function Evidence({ rows, arena }: { rows: ExplorationStep[]; arena: stri
         )}
       </section>
       <section>
-        <h3>{arena === 'multidof_discovery' ? '配对干预复测' : '六关证伪'}</h3>
+        <h3>{routing ? '空台路由验证' : arena === 'multidof_discovery' ? '配对干预复测' : '六关证伪'}</h3>
         <dl className="exp-gates">
-          {Object.entries(arena === 'multidof_discovery' ? multidofGates : gates).map(([key, title]) => {
+          {Object.entries(checks).map(([key, title]) => {
             const gate = step?.falsification_gates[key];
             const pending = !gate || gate.status === 'pending';
             return (
@@ -324,8 +336,13 @@ export function Evidence({ rows, arena }: { rows: ExplorationStep[]; arena: stri
             {card.reason && <p>{card.reason}</p>}
             {card.completed_rebuilds != null && <dl className="exp-gates">
               <div><dt>独立重装次数</dt><dd className="num-col">{card.completed_rebuilds}</dd></div>
-              <div><dt>平均带符号差值</dt><dd className="num-col">{number(card.mean_signed_delta)}</dd></div>
-              <div><dt>方向性 95% 下限</dt><dd className="num-col">{number(card.directional_lcb)}</dd></div>
+              {card.mean_signed_delta != null && <div><dt>干预平均差值</dt><dd className="num-col">{number(card.mean_signed_delta)}</dd></div>}
+              {card.directional_lcb != null && <div><dt>方向性 95% 下限</dt><dd className="num-col">{number(card.directional_lcb)}</dd></div>}
+              {card.discovery_score != null && <>
+                <div><dt>胜过基线</dt><dd>{card.beats_baseline ? '是' : '否'}</dd></div>
+                <div><dt>新拓扑</dt><dd>{card.novel_topology ? '是' : '否'}</dd></div>
+                <div><dt>发现分</dt><dd className="num-col">{number(card.discovery_score)}</dd></div>
+              </>}
             </dl>}
             {card.paired_stats && (
               <table className="data-table">

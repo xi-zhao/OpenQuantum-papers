@@ -8,6 +8,7 @@ import numpy as np
 from pydantic import BaseModel
 
 from liangguang.core.types import BenchState
+from liangguang.discovery import multidof_discovery as blank
 from liangguang.discovery.inventory import (
     audit_bench_against_inventory,
     default_assumed_lab_inventory,
@@ -27,14 +28,16 @@ from liangguang.physics.cv_gaussian import homodyne_frame
 from liangguang.physics.dof_analysis import simulate
 
 ARENA = "multidof_discovery"
-REPRODUCED = "INTERVENTION_REPRODUCED"
+REPRODUCED = "CALIBRATED_INTERVENTION_ONLY"
+CONTROL_SLOTS = 128
+BIN_KEYS = ("spectral_phases_deg", "bin_phases_deg", "bin_angles_deg")
 ACTION_HELP = {
-    "propose_bench": "template | bench | operation=tune_knobs with params {cid, param, value}",
+    "propose_bench": "template | bench | blank_task | operation=append_optic {socket,kind,settings} or tune_knobs {cid,param,value}",
     "prune_and_simplify": "Remove added optics with equivalent resolved output statistics",
     "measure_pilot": "trials (incident photons for discrete optics, quadrature shots for homodyne)",
     "run_intervention": "intervention_type, component_id, optional value and trials per arm",
     "check_novelty_and_baselines": "trials per instrument; compare the current candidate and nominal template",
-    "seal_and_submit_claim": "hypothesis_id, optional candidate_id and baseline_id",
+    "seal_and_submit_claim": "blank task: candidate_id. Calibration: hypothesis_id, optional candidate_id and baseline_id",
 }
 INTERVENTIONS = {
     "delay_phase_shift": ("DELAY_LINE", "phase_deg", 120.0),
@@ -69,12 +72,22 @@ def inventory():
 
 
 def knobs(b):
-    name = b.graph_metadata["template"]
+    name = b.graph_metadata.get("template")
     return {
         c.id: control(c)
         for c in b.components
-        if c.type.value in EDITABLE[name] and control(c) in c.params
+        if (not name or c.type.value in EDITABLE[name]) and control(c) in c.params
     }
+
+
+def control_fields(b):
+    allowed = knobs(b)
+    for c in b.components:
+        if c.id in allowed:
+            yield c, allowed[c.id]
+        for key in BIN_KEYS:
+            if key != allowed.get(c.id) and c.params.get(key):
+                yield c, key
 
 
 def targets(b):
@@ -152,11 +165,36 @@ def proposed_layout(env, raw):
             raise ValueError(str(audit["violations"]))
     check_controls(b, b, knobs(b))
     # Compile and check that the declared endpoint can still be acquired.
+    numeric_controls(b)
     measure(b, 24, 0, 0)
     return b
 
 
 def proposal(env, p):
+    if set(p) == {"blank_task"}:
+        if env._book["leaderboard"] or env.remaining != env.photon_budget:
+            raise ValueError("Start a fresh blank session before probing")
+        from liangguang.discovery.kernel import AtomicOpticalGenerator
+
+        generator = AtomicOpticalGenerator(blank.inventory())
+        b = blank.start(p["blank_task"], generator)
+        env.inventory, env.generator = generator.inventory, generator
+        return b
+    if "blank_task" in env._bench.graph_metadata:
+        if p.get("operation") in ("append_optic", "branch_splitter"):
+            args = p["params"]
+            guide.require(args, "socket", "kind")
+            if (
+                p["operation"] == "branch_splitter"
+                and args["kind"] not in env.generator.splitters
+            ):
+                raise ValueError("Expected branching optic")
+            b = env._bench.model_copy(deep=True)
+            blank.append(b, env.generator, **args)
+            numeric_controls(b)
+            return b
+        if p.get("operation") != "tune_knobs":
+            raise ValueError("Use incremental moves on the single-source bench")
     if set(p) == {"bench"}:
         return proposed_layout(env, p["bench"])
     if set(p) == {"template"}:
@@ -166,12 +204,13 @@ def proposal(env, p):
     args = p["params"]
     guide.require(args, "cid", "param", "value")
     b = env._bench.model_copy(deep=True)
-    allowed = knobs(b)
-    if args["cid"] not in allowed or allowed[args["cid"]] != args["param"]:
+    cid, key = args["cid"], args["param"]
+    if (cid, key) not in {(c.id, k) for c, k in control_fields(b)}:
         raise ValueError("Choose a listed control")
-    b.get_component(args["cid"]).params[args["param"]] = args["value"]
-    check_controls(env._bench, b, allowed)
-    simulate(b)
+    b.get_component(cid).params[key] = deepcopy(args["value"])
+    check_controls(env._bench, b, {cid: key})
+    if "blank_task" not in b.graph_metadata:
+        simulate(b)
     return b
 
 
@@ -191,7 +230,13 @@ def spec(b, p):
     return dict(intervention_type=name, component_id=cid, value=delta)
 
 
-def measure(b, trials, rebuild, shot, intervention=None):
+def measure(b, trials, rebuild, shot, intervention=None, *, instance=0):
+    if "blank_task" in b.graph_metadata:
+        if intervention or trials != blank.TRIALS:
+            raise ValueError("Use the fixed blank-bench probe budget")
+        row = blank.acquire(b, trials, rebuild, shot, instance)
+        row.pop("response")
+        return dict(data_origin=ORIGIN, family=b.graph_metadata["blank_task"], **row)
     trial = b.model_copy(deep=True)
     name = trial.graph_metadata["template"]
     rng = np.random.default_rng(rebuild)
@@ -214,18 +259,29 @@ def measure(b, trials, rebuild, shot, intervention=None):
         c = trial.get_component(action["component_id"])
         kind = action["intervention_type"]
         key = INTERVENTIONS[kind][1]
-        c.params[key] = 0.0 if kind == "vbd_block" else c.params.get(key, 0.0) + action["value"]
+        c.params[key] = (
+            0.0 if kind == "vbd_block" else c.params.get(key, 0.0) + action["value"]
+        )
     if name == "franson":
         for c in trial.components:
             if c.type.value == "APD":
                 c.params["time_gate_bin"] = 1
+    if name == "qfp":
+        return dict(
+            data_origin=ORIGIN,
+            family=name,
+            **blank.frequency_measure(trial, ("0zero", "0rest"), trials, shot),
+        )
     sim = simulate(trial)
     # Reuse the calibrated, gated, live-time corrected signal rates from
     # the engine. Incident-budget trials exclude independent dark triggers.
     if name != "cv_epr":
         flux = sim.multidof["preparation_rate_hz"]
         singles = sim.multidof["observed_signal_per_preparation"]
-        pairs = {(c.apd_a, c.apd_b): c.true_rate_hz / flux if flux else 0.0 for c in sim.coincidences}
+        pairs = {
+            (c.apd_a, c.apd_b): c.true_rate_hz / flux if flux else 0.0
+            for c in sim.coincidences
+        }
     if name == "cv_epr":
         cov = homodyne_frame(trial, sim.multidof["cv"])
         corr = cov[0, 2] / np.sqrt(cov[0, 0] * cov[2, 2])
@@ -241,7 +297,7 @@ def measure(b, trials, rebuild, shot, intervention=None):
         p = sum(singles.values())
         endpoint = "collected lattice output"
     else:
-        endpoint = "odd" if name == "oam_parity" else "0zero"
+        endpoint = "odd"
         p = singles[endpoint]
     events = trials
     if name in ("franson", "hyper_bsm"):
@@ -278,12 +334,19 @@ def measure(b, trials, rebuild, shot, intervention=None):
 
 def summary(env):
     b = env._bench
+    task = b.graph_metadata.get("blank_task")
     counts = Counter(c.type.value for c in b.components)
     return dict(
         candidate_id=env.candidate_id,
-        template=b.graph_metadata["template"],
-        valid_templates=list(TEMPLATES),
-        open_sockets=[],
+        template=b.graph_metadata.get("template"),
+        valid_templates=[] if task else list(TEMPLATES),
+        blank_tasks=list(blank.TASKS),
+        **(
+            dict(blank_task=task, goal=blank.GOALS[task], probe_trials=blank.TRIALS)
+            if task
+            else {}
+        ),
+        open_sockets=env.generator.open_sockets(b),
         controls=knobs(b),
         settings={
             cid: b.get_component(cid).params[key] for cid, key in knobs(b).items()
@@ -291,13 +354,39 @@ def summary(env):
         inventory_remaining={
             i.item_id: i.quantity - counts[i.item_id] for i in env.inventory.items
         },
-        intervenable_components={k: v for k, v in targets(b).items() if v},
+        intervenable_components={}
+        if task
+        else {k: v for k, v in targets(b).items() if v},
     )
 
 
 def actions(env, s):
     if env.done:
         return {}
+    if "blank_task" in s:
+        out = (
+            {}
+            if env._book["leaderboard"]
+            else {"propose_bench": dict(blank_task=s["blank_task"])}
+        )
+        if s["open_sockets"] and len(env._bench.components) < 16:
+            kind = next(
+                k
+                for k in ("APD", "HWP", "QWP", "DM")
+                if s["inventory_remaining"][k] > 0
+            )
+            out["propose_bench"] = guide.atomic(
+                "append_optic", socket=s["open_sockets"][0]["socket"], kind=kind
+            )
+        if any(c.type.value == "APD" for c in env._bench.components):
+            if (
+                len(env._book["leaderboard"]) < blank.SEARCH
+                and env.remaining >= blank.TRIALS
+            ):
+                out["measure_pilot"] = dict(trials=blank.TRIALS)
+            if env.photon_budget >= blank.TOTAL_TRIALS:
+                out["seal_and_submit_claim"] = dict(candidate_id=env.candidate_id)
+        return out
     out = dict(propose_bench={"template": s["template"]}, prune_and_simplify={})
     for stage, factor in (
         ("measure_pilot", 1),
@@ -337,7 +426,7 @@ CONTROL_KEYS = (
     "phase_deg",
     "delta_deg",
     "lo_phase_deg",
-    "spectral_phases_deg",
+    *BIN_KEYS,
     "rf_mod_depth_rad",
     "displacement_dir",
     "reflectivity",
@@ -345,20 +434,32 @@ CONTROL_KEYS = (
 
 
 def numeric_controls(b):
-    """Rows follow component indices, as do the discrete tuning actions."""
-    values = np.zeros((64, 4), np.float32)
+    """Keep scalar indices stable. Extra table cells use deterministic overflow rows."""
+    values = np.zeros((CONTROL_SLOTS, 4), np.float32)
     commands = {}
-    allowed = knobs(b)
-    for idx, c in enumerate(b.components):
-        key = allowed.get(c.id)
-        if not key:
-            continue
+    slots = []
+    occupied = set()
+    extra = 64
+    indices = {c.id: i for i, c in enumerate(b.components)}
+    for c, key in control_fields(b):
         current = c.params[key]
-        phase = (
-            sum(current.values()) / max(1, len(current))
-            if isinstance(current, dict)
-            else current
-        )
+        for cell in sorted(current, key=int) if key in BIN_KEYS else [None]:
+            idx = indices[c.id]
+            if idx in occupied:
+                idx = extra
+                extra += 1
+            if idx >= CONTROL_SLOTS:
+                raise ValueError("Too many control cells for the action space")
+            occupied.add(idx)
+            slots.append((idx, c, key, current, cell))
+    for idx, c, key, current, cell in slots:
+        phase = current[cell] if cell is not None else current
+        if (
+            type(phase) not in (float, int)
+            or not np.isfinite(phase)
+            or abs(phase) > 3600
+        ):
+            raise ValueError("Invalid control value")
         values[idx] = [
             (1 + CONTROL_KEYS.index(key)) / len(CONTROL_KEYS),
             np.sin(np.deg2rad(phase)),
@@ -366,8 +467,8 @@ def numeric_controls(b):
             np.tanh(phase),
         ]
         for sign, label in ((1, "up"), (-1, "down")):
-            if key == "spectral_phases_deg":
-                new = {k: (v + 5 * sign) % 360 for k, v in current.items()}
+            if cell is not None:
+                new = {**current, cell: (phase + 5 * sign) % 360}
             elif key == "displacement_dir":
                 if current == sign:
                     continue
@@ -416,7 +517,12 @@ def compact(env, s):
             current_bench_summary=s,
             metrics=env._metric,
             available_actions=actions(env, s),
-            atomic_operations={"tune_knobs": ["cid", "param", "value"]},
+            atomic_operations={
+                "tune_knobs": ["cid", "param", "value"],
+                "append_optic": ["socket", "kind", "settings"],
+            }
+            if "blank_task" in s
+            else {"tune_knobs": ["cid", "param", "value"]},
             lab_notebook=[
                 dict(step=r["step_index"], action=r["action"].get("action_type"))
                 for r in env._history[-3:]
@@ -441,6 +547,10 @@ def signature(b):
         elif isinstance(data, (int, float)):
             values[prefix] = float(data)
 
+    if b.graph_metadata.get("template") == "qfp":
+        from liangguang.physics.multidof import probe_frequency_router
+
+        collect(("logical_transfer",), probe_frequency_router(b, ("0zero", "0rest")))
     for d in sim.apds:
         for key in (
             "exact_prob",
@@ -521,6 +631,7 @@ def compare(env, p):
         dict(candidate_id=env.candidate_id, baseline=name, mse=base["mse"])
     )
     audit = dict(
+        novel_topology=blank.novel_wiring(b, [ref]),
         classification="reference_readouts"
         if deviation < 1e-10
         else "distinct_measured_response",
@@ -536,6 +647,40 @@ def compare(env, p):
 def seal(env, p):
     from .exploration import REBUILDS, CONFIRM_TRIALS, check_fields
 
+    if "blank_task" in env._bench.graph_metadata:
+        check_fields(p, ["candidate_id"])
+        if p.get("candidate_id") != env.candidate_id:
+            raise ValueError("Submit the current candidate identity")
+        pilots = len(env._book["leaderboard"])
+        cost = blank.TOTAL_TRIALS - pilots * blank.TRIALS
+        env._book_cost(cost)
+        task = env._bench.graph_metadata["blank_task"]
+        manifest = dict(
+            candidate=env.candidate_id,
+            task=task,
+            methods=list(blank.METHODS),
+            trials=blank.TRIALS,
+            rebuilds=blank.REBUILDS,
+            search=blank.SEARCH,
+        )
+        receipt = commitment(manifest)
+        results = blank.run_instance(
+            task,
+            env._seed,
+            candidate=env._bench,
+            confirmation_seed=env._confirmation_key,
+            prior_pilots=pilots,
+        )
+        env.remaining -= cost
+        card = results.pop("incremental")
+        card.update(seal_sha256=receipt, manifest=manifest, intervention_verified=False)
+        gates = {
+            key: dict(passed=card[key])
+            for key in ("solved", "novel_topology", "non_equivalent", "beats_baseline")
+        }
+        return dict(
+            verdict_card=card, falsification_gates=gates, baselines=results
+        ), "空台任务已完成等预算对照和六轮独立重装。"
     check_fields(p, ["candidate_id", "baseline_id", "hypothesis_id"])
     b = env._bench
     name = b.graph_metadata["template"]
@@ -572,9 +717,49 @@ def seal(env, p):
     env.remaining -= 3 * n * REBUILDS
     lo, hi = h["predicted_interval"]
     signed = paired_stats(np.array(deltas) * h["expected_sign"], 0, 0.05)
-    confirmed = lo <= np.mean(deltas) <= hi and signed["lcb_95"] > 0
+    verified = bool(lo <= np.mean(deltas) <= hi and signed["lcb_95"] > 0)
+    audit = env._book["novelty"][env.candidate_id]
+    ci = blank.paired_advantage(baseline_differences)
+    distinct = audit["max_observable_difference"] > 1e-10
+    novel = audit["novel_topology"]
+    beats = distinct and ci[0] > 0
+    eligible = False
+    redundant = []
+    if novel and distinct:
+        from liangguang.verifier.multidof import evaluate
+
+        try:
+            _, eligible = evaluate(TEMPLATES[name], b)
+            if name == "qfp":
+                from liangguang.physics.multidof import probe_frequency_router
+
+                probe = probe_frequency_router(b, ("0zero", "0rest"))
+                eligible &= (
+                    probe["gate_fidelity"] >= 0.995
+                    and probe["success_probability"] >= 0.95
+                )
+            if eligible:
+                original = signature(b)
+                for c in b.components:
+                    if c.type.value in ("APD", "HOMODYNE", "SQUEEZER", "PPKTP"):
+                        continue
+                    reduced = b.model_copy(
+                        update={"components": [v for v in b.components if v.id != c.id]}
+                    )
+                    if distance(original, signature(reduced)) < 1e-10:
+                        redundant.append(c.id)
+        except (ValueError, KeyError, IndexError, ZeroDivisionError):
+            eligible = False
+    discovery = bool(verified and novel and beats and eligible and not redundant)
+    category = blank.DISCOVERY if discovery else REPRODUCED if verified else NULL
     card = dict(
-        verdict=REPRODUCED if confirmed else NULL,
+        verdict=category,
+        verdict_category=category,
+        intervention_verified=verified,
+        beats_baseline=bool(beats),
+        novel_topology=bool(novel and distinct and not redundant),
+        discovery_score=float(discovery),
+        baseline_ci_95=ci,
         completed_rebuilds=REBUILDS,
         seal_sha256=receipt,
         manifest=manifest,
@@ -584,6 +769,12 @@ def seal(env, p):
     )
     gates = dict(
         candidate_identity=dict(passed=True, candidate_id=env.candidate_id),
+        baseline_advantage=dict(passed=bool(beats), ci_95=ci),
+        non_equivalence=dict(passed=distinct),
+        topology=dict(passed=card["novel_topology"], redundant=redundant),
+        functional_protocol=dict(
+            checked=bool(novel and distinct), passed=bool(eligible)
+        ),
         paired_acquisition=dict(passed=True, trials_per_arm=n, rebuilds=REBUILDS),
         predicted_interval=dict(
             passed=bool(lo <= np.mean(deltas) <= hi), interval=[lo, hi]
