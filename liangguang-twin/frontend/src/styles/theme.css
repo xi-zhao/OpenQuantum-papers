@@ -169,8 +169,9 @@ body,
 .nav-tab {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 5px 12px;
+  white-space: nowrap;
+  gap: 5px;
+  padding: 5px 9px;
   border: none;
   border-radius: 6px;
   background: transparent;

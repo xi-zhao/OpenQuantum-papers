@@ -381,6 +381,24 @@ export const api = {
   runMultiDofPublishedCalibration: () =>
     request<{ count: number; datasets: Record<string, any> }>('/api/calibration/multidof', { method: 'POST' }),
 
+  getInventorTargets: () =>
+    request<Array<{ id: string; title: string; dof: string; works_with_xue_13: boolean; goal_summary: string; threshold: number }>>(
+      '/api/inventor/targets',
+    ),
+
+  runExperimentInventor: (spec: {
+    target_family: string;
+    inventory_profile: 'full_dof' | 'xue_13';
+    seed: number;
+    max_evals: number;
+    angle_sigma_deg: number;
+    phase_sigma_deg: number;
+  }) =>
+    request<any>('/api/inventor/run', {
+      method: 'POST',
+      body: JSON.stringify(spec),
+    }),
+
   runSystemIdCsv: (payload: { preset_id: string; csv_text: string; reg_weight?: number }) =>
     request<SystemIdResult>('/api/calibration/system-id', {
       method: 'POST',

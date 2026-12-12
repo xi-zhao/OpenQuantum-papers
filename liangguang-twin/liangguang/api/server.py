@@ -465,6 +465,22 @@ def create_app(trajectory_dir: str | Path | None = None, frontend_dist: str | Pa
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    @app.get("/api/inventor/targets")
+    def get_inventor_targets():
+        from liangguang.discovery.inventor import list_invention_targets
+
+        return list_invention_targets()
+
+    @app.post("/api/inventor/run")
+    def run_experiment_inventor(req: dict[str, Any]):
+        from liangguang.discovery.inventor import InventionSpec, invent_experiment
+
+        try:
+            spec = InventionSpec.model_validate(req)
+            return invent_experiment(spec)
+        except Exception as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     @app.post("/api/physics/multidof")
     def simulate_multidof(req: dof.MultiExperiment):
         return explore(dof.experiment, req)

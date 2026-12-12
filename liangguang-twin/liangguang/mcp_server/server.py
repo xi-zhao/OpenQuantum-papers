@@ -217,6 +217,35 @@ def calibrate_multidof_published_data(dataset_id: str | None = None) -> str:
 
 
 @mcp.tool()
+def list_invention_targets() -> str:
+    """List all 6 autonomous blank-bench Multi-DOF quantum experiment invention target families."""
+    from liangguang.discovery.inventor import list_invention_targets as _list_targets
+
+    return dof.tool_json(_list_targets())
+
+
+@mcp.tool()
+def invent_quantum_experiment(
+    target_family: str = "dual_plane_3d_router",
+    inventory_profile: str = "full_dof",
+    seed: int = 42,
+    max_evals: int = 200,
+) -> str:
+    """Synthesize a verified Multi-DOF quantum optics experiment from a blank bench with causal falsification, tolerance stress testing, and 4-stage CAD readiness."""
+    from liangguang.discovery.inventor import InventionSpec, invent_experiment
+
+    spec = InventionSpec(
+        target_family=target_family,  # type: ignore[arg-type]
+        inventory_profile=inventory_profile,  # type: ignore[arg-type]
+        seed=seed,
+        max_evals=max_evals,
+    )
+    res = invent_experiment(spec)
+    compact = {k: v for k, v in res.items() if k != "schematic_svg"}
+    return dof.tool_json(compact)
+
+
+@mcp.tool()
 def list_tasks() -> str:
     """List all 15 L1–L4 parameterized quantum optics RLVR tasks and their specs."""
     specs = [s.model_dump() for s in list_task_specs()]

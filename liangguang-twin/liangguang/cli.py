@@ -628,5 +628,63 @@ def calibrate(
         )
 
 
+@app.command()
+def invent(
+    target: str = typer.Option("dual_plane_3d_router", "--target", help="Target family ID (use --list to view all 6)"),
+    list_targets: bool = typer.Option(False, "--list", help="List all 6 autonomous Multi-DOF invention targets"),
+    inventory: str = typer.Option("full_dof", help="Inventory profile: full_dof | xue_13"),
+    seed: int = typer.Option(42, min=0),
+    max_evals: int = typer.Option(200, min=20),
+    out: Path | None = typer.Option(None, "--out", help="Optional directory to write SVG blueprints, BOM, and Run Sheet"),
+) -> None:
+    """Autonomously synthesize a Multi-DOF quantum optics experiment from a blank bench."""
+    from liangguang.discovery.inventor import (
+        InventionSpec,
+        export_invention_bundle,
+        invent_experiment,
+        list_invention_targets,
+    )
+
+    if list_targets:
+        t = Table(title="Autonomous Multi-DOF AI Experiment Inventor Targets")
+        t.add_column("Target ID", style="cyan")
+        t.add_column("DOF")
+        t.add_column("Xue-13?")
+        t.add_column("Goal")
+        for item in list_invention_targets():
+            t.add_row(item["id"], item["dof"], "Yes" if item["works_with_xue_13"] else "No", item["goal_summary"])
+        console.print(t)
+        return
+
+    try:
+        spec = InventionSpec(
+            target_family=target,  # type: ignore[arg-type]
+            inventory_profile=inventory,  # type: ignore[arg-type]
+            seed=seed,
+            max_evals=max_evals,
+        )
+    except Exception as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    res = invent_experiment(spec)
+    console.print(
+        f"[bold cyan]{res['target_title']}[/bold cyan] ({res['target_family']}) -> "
+        f"[bold {'green' if res['passed'] else 'yellow'}]{res['status']}[/bold {'green' if res['passed'] else 'yellow'}]\n"
+        f"  Score: {res['winning_score']:.5f} (threshold {res['threshold']}, bare={res['bare_baseline_score']:.3f}, random={res['random_baseline_score']:.3f})\n"
+        f"  Evals: {res['total_evaluations']} in {res['elapsed_s']}s | Topology: {res.get('winning_topology', '—')} | Hash: {res.get('invention_hash', '—')}"
+    )
+    if "falsification" in res:
+        f = res["falsification"]
+        console.print(f"  Causal Falsification: {f['control_name']} -> drop={f['drop']:.4f} ({'PASS' if f['passed'] else 'FAIL'})")
+    if "tolerance_robustness" in res:
+        r = res["tolerance_robustness"]
+        console.print(f"  Lab Tolerance MC: mean={r['mean']:.4f}, min={r['min']:.4f}, std={r['std']:.4f}")
+    if out is not None:
+        files = export_invention_bundle(res, out)
+        typer.echo(json.dumps(files, ensure_ascii=False))
+    if not res["passed"]:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()
