@@ -367,7 +367,7 @@ class NonGaussianCVRequest(BaseModel, extra="forbid", allow_inf_nan=False):
     eta_out: float = Field(default=1.0, gt=0.0, le=1.0)
     eta_herald: float = Field(default=1.0, gt=0.0, le=1.0)
     p_dark: float = Field(default=0.0, ge=0.0, le=0.5)
-    fock_cutoff: int = Field(default=32, ge=24, le=48)
+    fock_cutoff: int = Field(default=32, ge=24, le=128)
 
 
 def nongaussian_cv_analysis(req: NonGaussianCVRequest) -> dict:

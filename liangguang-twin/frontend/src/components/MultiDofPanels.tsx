@@ -263,21 +263,26 @@ function wignerColor(value: number, scale: number): string {
 
 export function WignerHeatmapSvg({ ng }: { ng: NonGaussianCVReadout }) {
   const grid = ng.wigner_grid;
-  if (!grid || !grid.axis.length || !grid.values.length) return null;
+  if (!grid || !grid.axis.length || !grid.values.length || ng.herald_event_defined === false) return null;
   const n = grid.axis.length;
   const plotSize = 176;
   const x0 = 36;
   const y0 = 10;
   const cell = plotSize / n;
-  const limit = Math.max(Math.abs(ng.wigner_min), Math.abs(ng.wigner_max), 1 / (2 * Math.PI));
+  const limit = Math.max(Math.abs(ng.wigner_min ?? 0), Math.abs(ng.wigner_max ?? 0), 1 / (2 * Math.PI));
   const loAxis = grid.axis[0];
   const hiAxis = grid.axis[n - 1];
   const midX = x0 + plotSize / 2;
   const midY = y0 + plotSize / 2;
+  const captionStatus = !ng.numerical_converged
+    ? 'Fock 截断未收敛'
+    : ng.wigner_is_nonclassical
+      ? '检出非经典负核'
+      : '当前分辨率未检出负值';
   return (
     <figure className="dof-figure wigner-figure">
       <figcaption>
-        二维 Wigner 准概率分布 W(x, p) · {ng.wigner_is_nonclassical ? '非经典负核' : '经典非负'}
+        二维 Wigner 准概率分布 W(x, p) · {captionStatus}
       </figcaption>
       <svg viewBox="0 0 282 212" role="img" aria-label="二维 Wigner 分布热图">
         {grid.values.map((row, iy) => {
@@ -297,7 +302,7 @@ export function WignerHeatmapSvg({ ng }: { ng: NonGaussianCVReadout }) {
         <line x1={x0} y1={midY} x2={x0 + plotSize} y2={midY} stroke="rgba(226,232,240,0.4)" strokeDasharray="2.5 2.5" strokeWidth="0.8" />
         <line x1={midX} y1={y0} x2={midX} y2={y0 + plotSize} stroke="rgba(226,232,240,0.4)" strokeDasharray="2.5 2.5" strokeWidth="0.8" />
         <circle cx={midX} cy={midY} r="2.6" fill="none" stroke="#f8fafc" strokeWidth="1.1">
-          <title>W(0, 0) = {ng.wigner_origin.toFixed(6)}</title>
+          <title>W(0, 0) = {ng.wigner_origin != null ? ng.wigner_origin.toFixed(6) : '未定义'}</title>
         </circle>
         <text x={x0 - 4} y={y0 + 7} textAnchor="end">{hiAxis}</text>
         <text x={x0 - 4} y={midY + 3} textAnchor="end">0</text>
@@ -306,7 +311,6 @@ export function WignerHeatmapSvg({ ng }: { ng: NonGaussianCVReadout }) {
         <text x={midX} y={y0 + plotSize + 13} textAnchor="middle">x (SNU)</text>
         <text x={x0 + plotSize} y={y0 + plotSize + 13} textAnchor="end">{hiAxis}</text>
         <text x={11} y={midY} textAnchor="middle" transform={`rotate(-90 11 ${midY})`}>p (SNU)</text>
-        {/* Diverging color legend */}
         <defs>
           <linearGradient id="wigner-scale-grad" x1="0" y1="1" x2="0" y2="0">
             <stop offset="0%" stopColor="rgb(233,51,94)" />
@@ -319,20 +323,39 @@ export function WignerHeatmapSvg({ ng }: { ng: NonGaussianCVReadout }) {
         <text x={236} y={midY + 3}>0</text>
         <text x={236} y={y0 + plotSize}>−{limit.toFixed(2)}</text>
       </svg>
-      <small>红核表示 W(x, p) &lt; 0 量子干涉负性，ħ = 2 约定下真空 W(0, 0) = +0.1592。</small>
+      <small>红核表示 W(x, p) &lt; 0 量子干涉负性，ħ = 2 约定下真空 W(0, 0) = +0.1592；非负分布不能推出经典性。</small>
     </figure>
   );
 }
 
 export function NonGaussianPanel({ ng }: { ng: NonGaussianCVReadout }) {
+  const defined = ng.herald_event_defined !== false;
+  const pillClass = !defined || !ng.numerical_converged ? 'pill warn' : ng.wigner_is_nonclassical ? 'pill ok' : 'pill warn';
+  const pillLabel = !defined
+    ? '无预报事件（P_herald = 0）'
+    : !ng.numerical_converged
+      ? `Fock 截断未收敛（N=${ng.fock_cutoff_used}）`
+      : ng.wigner_is_nonclassical
+        ? 'Wigner 负性确认'
+        : '当前分辨率未检出负值';
   return (
     <section className="section-block">
       <div className="section-title">
         <span>非高斯猫态与 Wigner 负性</span>
-        <span className={ng.wigner_is_nonclassical ? 'pill ok' : 'pill warn'}>
-          {ng.wigner_is_nonclassical ? 'Wigner 负性确认' : '经典非负区域'}
-        </span>
+        <span className={pillClass}>{pillLabel}</span>
       </div>
+      {!ng.numerical_converged && (
+        <p className="warn-note">
+          截断警告：N = {ng.fock_cutoff_used} 尾概率 {ng.tail_probability.toExponential(2)} ≥ 1e-6，Wigner 负体积与保真度未收敛。
+        </p>
+      )}
+      {ng.diagnostics && ng.diagnostics.length > 0 && (
+        <ul className="note-list">
+          {ng.diagnostics.map((d) => (
+            <li key={d}>{d}</li>
+          ))}
+        </ul>
+      )}
       <WignerHeatmapSvg ng={ng} />
       <Metric label="原点 W(0, 0)" value={ng.wigner_origin} />
       <Metric label="全局最小值 W_min" value={ng.wigner_min} />
@@ -349,7 +372,7 @@ export function NonGaussianPanel({ ng }: { ng: NonGaussianCVReadout }) {
             <div key={mode} className="metric-box">
               <span className="metric-k">{mode === 'pnrd' ? 'PNRD 数分辨' : '阈值 APD'}</span>
               <span className="metric-v">
-                W(0,0) = {item.wigner_origin.toFixed(4)} · F = {item.best_cat_fidelity.toFixed(4)}
+                W(0,0) = {item.wigner_origin != null ? item.wigner_origin.toFixed(4) : '—'} · F = {item.best_cat_fidelity.toFixed(4)}
               </span>
             </div>
           );
