@@ -1,4 +1,4 @@
-# 量光孪生 · LiangGuang Twin v4.0.0
+# 量光孪生 · LiangGuang Twin v4.0.1
 
 量光孪生提供一个自由空间量子光学实验台。研究者在 Web Studio 拖放器件，Agent 通过 Python、Gymnasium、REST 或 MCP 在同一物理模型中搭建、测量并提交光路。环境记录轨迹，由数值验证器计算奖励。
 
@@ -12,9 +12,9 @@
 
 实验组可从器件与端口约定、毫米蓝图打印和标定 CSV 开始。[实验组协作指南](docs/LAB_COLLABORATION_GUIDE.md)
 
-## v4.0.0 核心新能力与实验准备状态
+## v4.0.1 核心新能力与实验准备状态
 
-v4.0.0 在 v3.1.0 全 8 自由度基座上完成了四项重大升级：
+v4.0.1 在 v4.0.0 四条主线基础上完成了全量对抗审查漏洞收口：
 
 1. **主动经典前馈与非高斯 CV-DV 混合光子学**：支持隐形传态、四光子纠缠交换与 4 比特线性簇态 MBQC 的因果延迟前馈（光纤缓冲 vs 电学延迟、切换效率与误触发率），以及基于 QuTiP Fock 空间的光子减法/加法薛定谔猫态（二维 Wigner 负性热图、精确 50% 损耗阈值与 PNRD/阈值 APD 对比）。
 2. **精细物理、商业料号接线表与 Studio 3D 立体实验台**：新增经 LightPipes.Forvard 验证的 LG 模 Gouy 相位、银镜/BK7 道威棱镜 Fresnel TIR 偏振相移、23 类器件商业参考料号与光纤/RF/TTL/前馈接线表，以及主实验台一键可拖拽旋转的「3D 立体视图」。
@@ -237,7 +237,7 @@ reading = lab.step({"action_type": "measure_pilot", "params": params})
 安装发行 wheel 需要 Python 3.11 或更高版本。GUI 与冻结基准已随 wheel 分发。
 
 ```sh
-python -m pip install ./liangguang_twin-4.0.0-py3-none-any.whl
+python -m pip install ./liangguang_twin-4.0.1-py3-none-any.whl
 liangguang serve
 ```
 
