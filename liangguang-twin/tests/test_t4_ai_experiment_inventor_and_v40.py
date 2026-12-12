@@ -72,7 +72,7 @@ def test_inventor_deterministic_reproducibility_and_inventory_gate():
 
 
 def test_multidof_knob_extraction_and_cli_rest_mcp_v40(tmp_path: Path):
-    assert liangguang.__version__ == "4.0.0"
+    assert liangguang.__version__ == "4.0.1"
 
     # Knob extraction covers waveplates, EOM, Squeezer, BS, Homodyne
     for key in ("dof_3d_2d_walk", "dof_qfp_freq_hadamard", "dof_nongaussian_cat_subtraction"):
@@ -103,7 +103,7 @@ def test_multidof_knob_extraction_and_cli_rest_mcp_v40(tmp_path: Path):
     # REST endpoints & v4.0.0 health
     app = create_app(trajectory_dir=tmp_path / "trajs")
     client = TestClient(app)
-    assert client.get("/api/health").json()["version"] == "4.0.0"
+    assert client.get("/api/health").json()["version"] == "4.0.1"
     r_t = client.get("/api/inventor/targets")
     assert r_t.status_code == 200 and len(r_t.json()) == 6
     r_run = client.post(

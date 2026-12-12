@@ -338,6 +338,8 @@ def _compute_homodyne_readout(
         "variance_snu": round(var_phi, 9),
         "variance_db": round(var_db, 6),
         "electronic_noise_db": float(electronic_noise_db),
+        "covariance": [[round(vxx, 9), round(vxp, 9)], [round(vxp, 9), round(vpp, 9)]],
+        "displacement": [round(mean_x, 9), round(mean_p, 9)],
         "wigner_ellipse": {
             "center_x": round(mean_x, 6),
             "center_p": round(mean_p, 6),
@@ -1153,7 +1155,11 @@ def simulate_nongaussian_cv_bench(
             rng=rng,
         )
         cv_payload = {
+            "hbar": 2,
             "conditional_on_herald": True,
+            "mode_labels": [f"{sq.id}/conditional"],
+            "covariance": homodyne_readout["covariance"],
+            "displacement": homodyne_readout["displacement"],
             "detectors": {homodyne.id: homodyne_readout},
             "differential_phase_qfi": {},
         }

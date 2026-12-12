@@ -109,10 +109,10 @@ export const Bench3DView: React.FC<Bench3DViewProps> = ({
 
   const viewW = 920;
   const viewH = 540;
-  const pitchMm = 25;
+  const pitchMm = Number(bench.grid_pitch_mm) > 0 ? Number(bench.grid_pitch_mm) : 25;
   const boardW = Math.max(4, bench.width) * pitchMm;
   const boardH = Math.max(4, bench.height) * pitchMm;
-  const baseBeamZ = 100; // Standard 100 mm optical beam height above M6 breadboard
+  const baseBeamZ = Number(bench.beam_height_mm) > 0 ? Number(bench.beam_height_mm) : 100;
 
   // Build map from component id -> physical heights (mm) for multi-layer spanning optics
   const zListByComp = useMemo(() => {
@@ -176,7 +176,7 @@ export const Bench3DView: React.FC<Bench3DViewProps> = ({
       }
     }
     return arr;
-  }, [bench.width, bench.height, stride]);
+  }, [bench.width, bench.height, stride, pitchMm]);
 
   // Painter's-algorithm depth-sorted components
   const sortedComps = useMemo(() => {
@@ -193,7 +193,7 @@ export const Bench3DView: React.FC<Bench3DViewProps> = ({
         return { comp, xMm, yMm, minZGrid, maxZGrid, pBase, pLow, pHigh, depth: pLow.depth };
       })
       .sort((a, b) => a.depth - b.depth);
-  }, [bench.components, zListByComp, yawRad, pitchRad, scale, zExaggeration]);
+  }, [bench.components, zListByComp, yawRad, pitchRad, scale, zExaggeration, pitchMm, baseBeamZ]);
 
   const projectedBeams = useMemo(() => {
     return beams
@@ -203,7 +203,7 @@ export const Bench3DView: React.FC<Bench3DViewProps> = ({
         return { b, idx, p1, p2, depth: (p1.depth + p2.depth) * 0.5 };
       })
       .sort((a, b) => a.depth - b.depth);
-  }, [beams, yawRad, pitchRad, scale, zExaggeration]);
+  }, [beams, yawRad, pitchRad, scale, zExaggeration, pitchMm]);
 
   return (
     <div className="bench-3d-shell">
@@ -226,7 +226,9 @@ export const Bench3DView: React.FC<Bench3DViewProps> = ({
           </button>
         </div>
         <div className="bench-3d-meta">
-          <span>左键拖拽旋转 · 方位 {yawDeg.toFixed(0)}° · 俯仰 {pitchDeg.toFixed(0)}°</span>
+          <span>
+            孔距 {pitchMm} mm · {boardW.toFixed(0)}×{boardH.toFixed(0)} mm（Z 轴放大示意，不可直接量取净空）· 方位 {yawDeg.toFixed(0)}° · 俯仰 {pitchDeg.toFixed(0)}°
+          </span>
           <label className="bench-3d-zscale">
             Z 轴层距放大
             <input
