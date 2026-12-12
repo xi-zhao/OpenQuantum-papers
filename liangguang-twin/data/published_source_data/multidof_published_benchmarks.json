@@ -194,7 +194,7 @@
         "tap_reflectivity_nominal": 0.05,
         "state_a_squeezing_db": 2.4,
         "state_b_squeezing_db": 3.0,
-        "note": "Paper reports CW OPO parametric gains 1.8 and 2.3 and 3%-7% tap range; 2.4/3.0 dB and R=0.05 are single-mode model assumptions."
+        "note": "Paper reports CW OPO parametric gains 1.8 and 2.3 and 3%-7% tap range; state_a/b squeezing dB and tap reflectivity in this block are single-mode model assumptions."
       },
       "measurements": {
         "eta_opo": 0.86,

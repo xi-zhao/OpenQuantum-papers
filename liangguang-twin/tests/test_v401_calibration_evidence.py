@@ -140,3 +140,26 @@ def test_validation_markdown_exposes_s3_members_eberle_sigma_and_dynamic_neergaa
         assert member_id in md
     assert "+7.0σ" in md
     assert "仅判 W(0,0)" in md
+
+    s3_9_row = next(line for line in md.splitlines() if line.startswith("| `S3-9-Eberle2013-CV-EPR` |"))
+    unescaped_pipes = len(s3_9_row.replace("\\|", "").split("|")) - 2
+    assert unescaped_pipes == 8
+
+
+def test_neergaard_out_of_1sigma_note_and_assumption_note_stay_honest(monkeypatch):
+    import copy
+    import liangguang.physics.multidof_calibration as mc
+    from liangguang.validation.level3_sim2real import _eval_s3_10_neergaard2006_cat
+
+    bundle = json.loads(
+        (published_source_dir() / "multidof_published_benchmarks.json").read_text(encoding="utf-8")
+    )
+    assert "3.0 dB" not in bundle["datasets"]["neergaard2006_cat_state"]["model_assumptions"]["note"]
+
+    mutated = copy.deepcopy(bundle)
+    mutated["datasets"]["neergaard2006_cat_state"]["model_assumptions"]["state_b_squeezing_db"] = 2.0
+    monkeypatch.setattr(mc, "_load_bundle", lambda: mutated)
+    s10_fail = _eval_s3_10_neergaard2006_cat()
+    assert s10_fail["passed"] is False
+    assert "超出 1σ" in s10_fail["note"]
+    assert "落入 1σ" not in s10_fail["note"]

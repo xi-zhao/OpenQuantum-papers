@@ -158,18 +158,19 @@ def add_protocol_tables(sheet, landmark):
             obs[s["id"] + "_uncond_fidelity"] = ff["unconditional_fidelity"]
             if ff.get("unconditional_concurrence") is not None:
                 obs[s["id"] + "_concurrence"] = ff["unconditional_concurrence"]
+            buf_tag = ff.get("resolved_buffer_id") or "无上游缓冲"
             rows.append(
                 [
                     s["label"],
                     "准时" if ff["causal_on_time"] else "超延迟",
-                    f"{ff['fiber_buffer_delay_ns']:.1f} / {ff['electronic_latency_ns']:.1f} ns",
+                    f"{buf_tag}: {ff['fiber_buffer_delay_ns']:.1f} / {ff['electronic_latency_ns']:.1f} ns (Δt={ff['timing_margin_ns']:+.2f} ns)",
                     f"{ff['unconditional_fidelity']:.6f}",
                     f"{ff['no_feedforward_fidelity']:.6f}",
                 ]
             )
         table(
             "主动前馈因果时序与无条件保真度",
-            ["组态", "因果状态", "缓冲 / 电学延迟", "前馈无条件 F", "无前馈基线 F"],
+            ["组态", "因果状态", "解析上游缓冲 / 电学延迟 (余量)", "前馈无条件 F", "无前馈基线 F"],
             rows,
         )
     elif landmark == "nongaussian_cat_subtraction":

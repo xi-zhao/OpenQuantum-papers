@@ -13,6 +13,10 @@ from liangguang.validation.level2_papers import run_level2_validation
 from liangguang.validation.level3_sim2real import run_level3_sim2real_validation
 
 
+def _md_cell(value: Any) -> str:
+    return str(value).replace("|", "\\|")
+
+
 def reference_value(check: dict[str, Any]) -> str:
     if check["evidence_type"] == "literature_envelope":
         return f"{check['envelope_center']} ± {check['envelope_half_width']}（包络）"
@@ -99,9 +103,9 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
             else:
                 status = "**PASS**"
             lines.append(
-                f"| `{s['id']}` | {s['evidence_label_zh']} · {s['citation']} · {s['source_reference_detail']} | {s['observable']} ({s['unit']}) | `{reference_value(s)}` "
-                f"| `{s['ideal_twin']}` | `{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}` "
-                f"| `{s['calibrated_gap_pct']}%` | {status} |"
+                f"| `{_md_cell(s['id'])}` | {_md_cell(s['evidence_label_zh'])} · {_md_cell(s['citation'])} · {_md_cell(s['source_reference_detail'])} | {_md_cell(s['observable'])} ({_md_cell(s['unit'])}) | `{_md_cell(reference_value(s))}` "
+                f"| `{_md_cell(s['ideal_twin'])}` | `{_md_cell(s['calibrated_twin_mean'])} ± {_md_cell(s['calibrated_twin_std'])}` "
+                f"| `{_md_cell(s['calibrated_gap_pct'])}%` | {_md_cell(status)} |"
             )
 
         for row in l3["checks"]:
