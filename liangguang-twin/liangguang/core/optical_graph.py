@@ -301,8 +301,10 @@ def validate_optical_graph(graph: OpticalGraph) -> GraphValidation:
             or n.params.get("displacement_dir", 1) not in (-1, 1)
         ):
             issue("INVALID_SETTING", [n.node_id], "Invalid crystal displacement.")
-        if "clear_aperture_mm" in n.params:
-            diameter = n.params["clear_aperture_mm"]
+        for key in ("clear_aperture_mm", "vertical_clear_aperture_mm"):
+            if key not in n.params:
+                continue
+            diameter = n.params[key]
             if not isinstance(diameter, (float, int)) or not math.isfinite(diameter) or diameter <= 0:
                 issue("INVALID_SETTING", [n.node_id], "Aperture diameter must be positive and finite.")
         if n.node_id in nodes:

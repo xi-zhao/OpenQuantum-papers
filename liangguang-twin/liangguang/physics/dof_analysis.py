@@ -11,8 +11,6 @@ from liangguang.core.catalog import COMPONENT_CATALOG
 from liangguang.core.types import BenchState
 from .cv_gaussian import (
     compile_and_simulate_cv_bench,
-    epr_metrics,
-    homodyne_frame,
     squeezed_mzi_qfi,
 )
 from .engine import QuantumOpticsEngine
@@ -171,6 +169,7 @@ def readouts(sim):
         cv = data["cv"]
         out.update(
             epr=cv.get("epr"),
+            epr_at_lo=cv.get("epr_at_lo"),
             quadrature_variance={k: v["variance"] for k, v in cv["detectors"].items()},
         )
     if "photon_number" in data:
@@ -254,8 +253,6 @@ def gaussian(req):
     for detector in cv["detectors"].values():
         detector.pop("samples")
         detector.pop("histogram")
-    if req.squeeze_mode == "two_mode":
-        cv["epr_at_lo"] = epr_metrics(homodyne_frame(b, cv))
     cv["lo_phase_sweep"] = sweep
     cv["ideal_mzi_reference"] = squeezed_mzi_qfi(
         sqrt(req.coherent_n), req.squeezing_db * np.log(10) / 20

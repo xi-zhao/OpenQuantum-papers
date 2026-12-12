@@ -8,6 +8,9 @@ from html import escape
 
 from liangguang.core.optical_graph import bench_to_optical_graph
 from liangguang.core.protocol import validate_protocol
+from liangguang.physics._mount_layout import PLACEHOLDER
+from liangguang.physics._protocol_tables import add_protocol_tables
+from liangguang.physics.readiness import STAGES, numerical_checks, update_readiness
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.layout import (
     compile_blueprint,
@@ -111,7 +114,20 @@ def _compile(bench, board_size_mm, engine):
     sheet = dict(
         version_hash=digest,
         schema_version=1,
-        installable=blueprint["export_ok"],
+        **{
+            k: blueprint[k]
+            for k in (
+                *STAGES,
+                "readiness",
+                "installable",
+                "export_ok",
+                "numerical_converged",
+                "numerical_truncation_prob",
+                "completeness_residual",
+                "interface_status",
+                "placeholder_ids",
+            )
+        },
         board_mm=list(layout.breadboard_mm),
         errors=list(blueprint["errors"]),
         hardware=[],
@@ -120,9 +136,10 @@ def _compile(bench, board_size_mm, engine):
         readouts={},
     )
     if baseline_error:
-        sheet["installable"] = False
+        sheet.update(export_ok=False, topology_verified=False)
         sheet["errors"].append(dict(code="INVALID_BASELINE", message=baseline_error))
-    if not sheet["installable"]:
+        update_readiness(sheet)
+    if not sheet["export_ok"]:
         return sheet, blueprint, layout
     graph = bench_to_optical_graph(base)
     protocol, owners, roles, changes = validate_protocol(graph)
@@ -152,6 +169,11 @@ def _compile(bench, board_size_mm, engine):
         trial = _expand(execution, owners, changes.get(sid, {}), devices)
         trace = {}
         sim = engine.simulate(trial, full_precision=True, deterministic_counts=True, path_trace=trace)
+        checks = numerical_checks(sim, trace)
+        for key in ("numerical_converged", "topology_verified"):
+            sheet[key] = sheet[key] and checks[key]
+        for key in ("numerical_truncation_prob", "completeness_residual"):
+            sheet[key] = max(sheet[key] or 0, checks[key])
         if sim.multidof:
             sheet["active_dofs"] = sim.active_dofs
         angles = {
@@ -170,6 +192,9 @@ def _compile(bench, board_size_mm, engine):
         singles = [
             dict(
                 detector_id=a.detector_id,
+                exact_prob=a.exact_prob,
+                time_bin_probs=a.time_bin_probs,
+                freq_bin_probs=a.freq_bin_probs,
                 arm=a.arm,
                 signal_rate_hz=a.signal_rate_hz,
                 total_rate_hz=a.total_rate_hz,
@@ -206,14 +231,14 @@ def _compile(bench, board_size_mm, engine):
         if (
             missing
             or wrong_arms
-            or trace.get("truncated")
+            or not checks["topology_verified"]
             or not fixed_ok
             or audit["opl_status"] != "matched"
         ):
-            sheet["installable"] = False
+            sheet["export_ok"] = False
             sheet["errors"].append(
                 dict(
-                    code="NUMERICAL_TRUNCATION" if trace.get("truncated") else "SETTING_VALIDATION",
+                    code="NUMERICAL_TRUNCATION" if not checks["numerical_converged"] else "SETTING_VALIDATION",
                     setting_id=sid,
                     message=f"OPL {audit['opl_status']}, missing pairs {missing}, arm mismatch {wrong_arms}, truncated {trace.get('truncated', False)}",
                 )
@@ -227,6 +252,7 @@ def _compile(bench, board_size_mm, engine):
                 **({"device_params":devices} if devices else {}),
                 delta_deg=delta,
                 fixed_unchanged=fixed_ok,
+                **checks,
                 integration_time_s=integration,
                 delta_opl_um=audit["max_total_mismatch_um"],
                 opl_status=audit["opl_status"],
@@ -235,13 +261,13 @@ def _compile(bench, board_size_mm, engine):
                 coincidences=coincidences,
             )
         )
-    if sheet["installable"] and protocol.readouts.observables:
+    if sheet["export_ok"] and protocol.readouts.observables:
         probabilities = {}
         for s in sheet["settings"]:
             rates = {frozenset([c["apd_a"], c["apd_b"]]): c["true_rate_hz"] for c in s["coincidences"]}
             total = sum(rates.values())
             if total <= 0:
-                sheet["installable"] = False
+                sheet["export_ok"] = False
                 sheet["errors"].append(
                     dict(code="UNDEFINED_NORMALIZATION", message=f"No true coincidences in {s['id']}.")
                 )
@@ -255,6 +281,13 @@ def _compile(bench, board_size_mm, engine):
                 )
                 for name, terms in protocol.readouts.observables.items()
             }
+    if sheet["export_ok"]:
+        try:
+            add_protocol_tables(sheet, graph.protocol.get("landmark"))
+        except (KeyError, IndexError, StopIteration, ValueError) as exc:
+            sheet["export_ok"] = False
+            sheet["errors"].append(dict(code="PROTOCOL_READOUT", message=f"Missing protocol readout: {exc}"))
+    update_readiness(sheet)
     return sheet, blueprint, layout
 
 
@@ -297,22 +330,52 @@ def render_run_sheet(sheet, fmt):
             parts.append("")
 
     heading("多组态实验执行单")
-    para(f"{'可安装' if sheet['installable'] else '待解决冲突'} · 台幅 {sheet['board_mm']} mm")
+    status = "可安装（设计核对）" if sheet["installable"] else "仅供设计参考" if sheet["export_ok"] else "待解决冲突"
+    para(f"{status} · 台幅 {sheet['board_mm']} mm · 仿真预测，实测栏待填")
+    topology_detail = (
+        "高斯协方差物理性检查，端口截断不适用"
+        if "cv_quadrature" in sheet.get("active_dofs", [])
+        else f"完备性残差 {sheet['completeness_residual']}，截断概率 {sheet['numerical_truncation_prob']}，数值收敛 {sheet['numerical_converged']}"
+    )
+    table(
+        ["阶段", "状态", "判据"],
+        [
+            [label, "通过" if sheet[key] else "待核", detail]
+            for (key, label), detail in zip(
+                STAGES.items(),
+                [
+                    topology_detail,
+                    "台幅、支座碰撞、水平与竖直通光口径",
+                    PLACEHOLDER if sheet["placeholder_ids"] else "M6 目录与接口",
+                    "需导入并核验真实实验记录",
+                ],
+                strict=True,
+            )
+        ],
+    )
     para("版本 SHA-256 " + sheet["version_hash"])
     for error in sheet["errors"]:
         para(error["message"])
     heading("实物与安装位置")
     table(
-        ["物号", "类型", "固定/可调", "角度/范围 °", "M6 孔", "束轴 XYZ mm", "净宽 / 横调余量 mm"],
+        [
+            "物号",
+            "类型",
+            "固定/可调",
+            "角度/范围 °",
+            "M6 孔或占位",
+            "束轴 XYZ mm",
+            "净宽 / 净高 / 竖直余量 / 横调余量 mm",
+        ],
         [
             (
                 o["physical_id"],
                 o["type"],
                 o["role"],
                 o["adjustable_range_deg"] or (o["angle_deg"] if o["angle_deg"] is not None else "—"),
-                o["hole_xy"],
+                o["hole_xy"] if o["hardware_class"] == "free_space_m6" else PLACEHOLDER,
                 o["beam_axes_mm"],
-                f"{o['clear_aperture_mm']:g} / "
+                f"{o['clear_aperture_mm']:g} / {o['vertical_clear_aperture_mm']:g} / {o['vertical_clearance_mm']:.3g} / "
                 + str((o["narrow_strip_spec"] or {}).get("adjustment_margin_mm", "—")),
             )
             for o in sheet["hardware"]
@@ -328,8 +391,12 @@ def render_run_sheet(sheet, fmt):
         para(f"{detector} · 理想真符合目标 0 Hz · {basis}")
     for name, members in sheet["readouts"].get("groups", {}).items():
         para(f"{name} ↔ " + ", ".join(members))
+    for block in sheet.get("protocol_tables", []):
+        heading(block["title"])
+        table(block["columns"], block["rows"])
     for name, value in sheet.get("observables", {}).items():
-        para(f"{name} = {value:.8g} · 按每组全部真符合之和归一")
+        basis = "按每组全部真符合之和归一" if name in sheet["readouts"].get("observables", {}) else "模型预测"
+        para(f"{name} = {value:.8g} · {basis}")
     for target in sheet["readouts"].get("targets", []):
         para(target)
     for s in sheet["settings"]:
@@ -382,7 +449,7 @@ def render_run_sheet(sheet, fmt):
     return (
         '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>实验执行单</title>'
         "<style>@page{size:A4;margin:12mm}body{font:12px system-ui;color:#202831}h2{break-after:avoid}"
-        "h2.setting{break-before:page}body{overflow-wrap:anywhere}table{width:100%;border-collapse:collapse;margin:10px 0}"
+        "h2.setting{break-before:page}body{overflow-wrap:anywhere;font-variant-numeric:tabular-nums}table{width:100%;border-collapse:collapse;margin:10px 0}"
         "th,td{border:1px solid #aaa;text-align:left;padding:3px}tr{break-inside:avoid}</style><body>"
         + body
         + "</body></html>"
@@ -391,7 +458,7 @@ def render_run_sheet(sheet, fmt):
 
 def export_experiment_run_sheet(bench, out, *, board_size_mm=None):
     sheet, blueprint, layout = _compile(bench, board_size_mm, None)
-    if not sheet["installable"]:
+    if not sheet["export_ok"]:
         return {"export_ok": False, "errors": sheet["errors"]}
 
     def stamp(svg):

@@ -18,13 +18,13 @@ export function DualBlueprintPanel({ sessionId, drawings, error, sandbox }: {
   );
   const src = (value: string) => 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(value);
   const schematic = src(drawings.schematic_svg);
-  const physicalUrl = src(drawings.physical_mm_svg);
+  const physicalUrl = drawings.export_ok ? src(drawings.physical_mm_svg) : schematic;
   return <section className="section-block">
     <div className="section-title">
       <span>装调蓝图</span>
       <span className="pill mono">{layout.metrics.logical_node_count} 逻辑 → {layout.metrics.physical_optic_count} 实物</span>
     </div>
-    <p>{layout.breadboard_mm.join(' × ')} mm · {drawings.export_ok ? '可安装' : '布局待解决'} · BOM {layout.physical_optics.length} 件</p>
+    <p>{layout.breadboard_mm.join(' × ')} mm · {drawings.installable ? '设计可安装' : drawings.export_ok ? '仅供设计参考' : '布局待解决'} · BOM {layout.physical_optics.length} 件</p>
     {conflictGroups.length > 0 && (
       <div
         style={{
@@ -60,7 +60,7 @@ export function DualBlueprintPanel({ sessionId, drawings, error, sandbox }: {
     <img
       width="100%"
       style={{ display: 'block', borderRadius: 6, border: '1px solid var(--border-subtle)', background: '#0b0e14' }}
-      alt={physical ? '毫米孔位蓝图' : '逻辑光路示意'}
+      alt={physical && drawings.export_ok ? '毫米孔位蓝图' : '逻辑光路示意'}
       src={physical ? physicalUrl : schematic}
     />
     <div className="toolbar-group" style={{ marginTop: 8, flexWrap: 'wrap' }}>

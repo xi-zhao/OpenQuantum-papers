@@ -208,6 +208,7 @@ export default function App() {
 
   // Keep live physical manufacturability diagnostics synchronized with bench state
   useEffect(() => {
+    setManufacturability(null);
     if (!sessionId || !obs) return;
     let cancelled = false;
     void api
@@ -219,7 +220,7 @@ export default function App() {
     return () => {
       cancelled = true;
     };
-  }, [sessionId, obs?.step, obs?.bench.components.length, obs?.state_hash]);
+  }, [sessionId, obs?.bench]);
 
   const executeStep = async (actionType: string, params: Record<string, unknown>, explicitThought?: string) => {
     if (!sessionId) return;
@@ -570,7 +571,7 @@ export default function App() {
                   onChange={(e) => e.target.value === 'open-multidof' ? openWorkbench() : void handleSelectPresetOrWorkspace(e.target.value)}
                 >
                   {['core', 'multi_dof'].map(group => (
-                    <optgroup key={group} label={group === 'core' ? '核心实验预设' : '多自由度前沿实验 (v3.0)'}>
+                    <optgroup key={group} label={group === 'core' ? '核心实验预设' : '多自由度前沿实验 (v3.1)'}>
                       {presets.filter(p => (p.group ?? 'core') === group).map(p => (
                         <option key={p.id} value={p.id}>{p.name}</option>
                       ))}

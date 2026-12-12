@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type {
   APDReadout,
   Ellipse,
@@ -152,7 +153,7 @@ export function GaussianPanel({
   cv: GaussianReadout;
   references?: Record<string, Qfi>;
 }) {
-  const epr = cv.epr_at_lo ?? cv.epr;
+  const epr = cv.epr;
   return (
     <section className="section-block">
       <div className="section-title">平衡零拍与协方差</div>
@@ -165,7 +166,9 @@ export function GaussianPanel({
       ))}
       {epr && (
         <>
-          <Metric label="Duan–Simon（阈值 2）" value={epr.duan_simon_normalized} />
+          <p>模型预测 · 真空 1 SNU，判据阈值 2 · 实测待录入</p>
+          <Metric label="实验室固定系 Duan–Simon" value={epr.duan_simon_normalized} />
+          <Metric label="当前 LO 旋转系见证 (epr_at_lo)" value={cv.epr_at_lo?.duan_simon_normalized} />
           <Metric label="Reid 条件方差积（阈值 1）" value={epr.reid_product} />
           <Metric label="对数负性 Eₙ" value={epr.log_negativity} />
         </>
@@ -207,6 +210,33 @@ export function PhotonPanel({
           <Metric label="阈值符合 CHSH S" value={stats.polarization_spdc.threshold_chsh} />
         </>
       )}
+    </section>
+  );
+}
+
+function TimeDifference({ data }: { data: MultiReadout }) {
+  const [jitter, setJitter] = useState(false);
+  const spread: Spectrum = {};
+  for (const pair of data.time_tagger ?? []) {
+    for (const [bin, mass] of Object.entries(pair.jittered_delta_t_probs)) {
+      spread[bin] = (spread[bin] ?? 0) + mass;
+    }
+  }
+  const available = Object.keys(spread).length > 0;
+  const ideal = '理想时间箱 (Δt)';
+  const jittered = '含探测器抖动 (Jittered Δt)';
+  const showSpread = available && jitter;
+  return (
+    <section className="section-block">
+      <label className="dof-field">时差模型
+        <select className="select" value={showSpread ? 'jitter' : 'ideal'}
+          onChange={event => setJitter(event.target.value === 'jitter')}>
+          <option value="ideal">{ideal}</option>
+          <option value="jitter" disabled={!available}>{jittered}</option>
+        </select>
+      </label>
+      <SpectrumPlot title={showSpread ? jittered : ideal} axis="Δt" data={showSpread ? spread : data.delta_t_probs ?? {}} />
+      <p>每发射对的模型概率 · Franson 零时差可含同早和同晚，双端中央门按组态选择。实测待录入。</p>
     </section>
   );
 }
@@ -254,17 +284,11 @@ export function MultiDofPanels({
           )}
         </section>
       )}
-      {hist && (
-        <SpectrumPlot
-          title="符合概率 · 三个中心时差箱"
-          axis="Δt"
-          data={{ '-1': hist[-1] ?? 0, '0': hist[0] ?? 0, '1': hist[1] ?? 0 }}
-        />
-      )}
+      {hist && <TimeDifference data={data} />}
       {data.qfp && (
         <div className="dof-pills">
           <span className="pill">QFP 保真度 {data.qfp.gate_fidelity.toFixed(4)}</span>
-          <span className="pill">成功率 {(100 * data.qfp.success_probability).toFixed(2)}%</span>
+          <span className="pill">子空间成功率 {(100 * data.qfp.success_probability).toFixed(2)}%</span>
         </div>
       )}
       {counts && bins.length > 0 && (

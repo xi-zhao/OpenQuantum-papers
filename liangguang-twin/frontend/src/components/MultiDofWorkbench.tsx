@@ -169,6 +169,7 @@ function CVExperiment() {
             axis="本振相位 (°)"
             points={data.lo_phase_sweep.map((v) => [v.lo_phase_deg, v.difference_variance ?? v.variance])}
           />
+          {mode === 'two_mode' && <p>两臂 LO 同步旋转。完整重构交叉协方差还需独立扫描两臂相位。</p>}
           <GaussianPanel cv={data} references={{ '相干输入 n = 1': data.ideal_mzi_reference }} />
         </>
       )}

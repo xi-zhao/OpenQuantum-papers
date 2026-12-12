@@ -578,6 +578,8 @@ def trace_3d_gaussian_bench(
         {
             "component_id": src.id,
             "type": "PPKTP",
+            "layer": src.z,
+            "height_mm": bench.beam_height_mm + src.z * bench.graph_metadata.get("walkoff_mm", 4.0),
             "z_mm": round(beam.z_mm, 2),
             "wx_mm": round(beam.wx_mm(), 4),
             "wy_mm": round(beam.wy_mm(), 4),
@@ -723,6 +725,7 @@ def trace_3d_gaussian_bench(
                 "component_id": name,
                 "type": kind.value if kind else "FREE_SPACE",
                 "layer": layer,
+                "height_mm": bench.beam_height_mm + layer * bench.graph_metadata.get("walkoff_mm", 4.0),
                 "branch_id": branch_id,
                 "z_mm": round(beam.z_mm, 2),
                 "wx_mm": beam.wx_mm(),

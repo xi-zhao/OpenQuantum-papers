@@ -281,6 +281,10 @@ def compile_and_simulate_cv_bench(bench, seed=42):
     if len(modes) == 2:
         indices = [2 * m + i for m in modes for i in (0, 1)]
         cv["epr"] = epr_metrics(cov[np.ix_(indices, indices)])
+        if len(measurements) == 2:
+            frame = homodyne_frame(bench, cv, tuple(detectors))
+            cv["epr_at_lo"] = epr_metrics(frame)
+            cv["covariance_at_lo"] = frame.tolist()
     return SimulationResult(
         active_dofs=["path_2d", "cv_quadrature"],
         energy_conserved=True,

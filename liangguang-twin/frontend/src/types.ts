@@ -262,6 +262,7 @@ export interface MultiReadout {
   cv?: GaussianReadout & {ideal_mzi_reference: Record<string, Qfi>};
   photon_number?: PhotonStats & {pnrd_vs_threshold: Record<string, NumberCounts>};
   delta_t_probs?: Spectrum;
+  time_tagger?: { jittered_delta_t_probs: Spectrum }[];
   qfp?: {gate_fidelity: number; success_probability: number};
 }
 export interface Capabilities {
@@ -1089,10 +1090,20 @@ export interface PlacedOptic {
   hole_mm: number[];
   hole_xy: number[];
   beam_axes_mm: number[][];
+  hardware_class: 'free_space_m6' | 'fiber_rf_envelope';
+  vertical_clearance_mm: number;
   narrow_strip_spec?: {clear_width_mm: number; adjustment_margin_mm: number};
 }
 
 export interface DualBlueprint {
+  installable: boolean;
+  readiness: {
+    topology_verified: boolean;
+    mechanical_clearance_verified: boolean;
+    interface_and_calibration_ready: boolean;
+    lab_bench_verified: boolean;
+  };
+  placeholder_ids: string[];
   export_ok: boolean;
   schematic_svg: string;
   physical_mm_svg: string;

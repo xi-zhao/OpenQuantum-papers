@@ -85,7 +85,11 @@ def rail_mounts(groups, directions, transverse, footprints):
     for (a, port, b, _), direction in directions.items():
         dx, dy = direction.delta()
         t = int(bool(dx))
-        walk = 4 * nodes[a].params.get("displacement_dir", 1) if port == "e" and nodes[a].params.get("walkoff_axis") != "V" else 0
+        walk = (
+            4 * nodes[a].params.get("displacement_dir", 1)
+            if port == "e" and nodes[a].params.get("walkoff_axis") != "V"
+            else 0
+        )
         equal(t, a, b, walk)
         lo, hi = (a, b) if dx + dy > 0 else (b, a)
         bounds[1 - t].append((lo, hi, 25 * abs(grid[b][1 - t] - grid[a][1 - t])))
@@ -158,3 +162,53 @@ def rail_mounts(groups, directions, transverse, footprints):
             raise ValueError(f"Cannot separate mounts {a} and {b} while preserving beam axes.")
     beams = {n: (values[0][n], values[1][n]) for n in nodes}
     return holes, beams
+
+
+ENVELOPE_TYPES = {T.DELAY_LINE, T.EOM, T.PULSE_SHAPER, T.WDM, T.SQUEEZER, T.HOMODYNE}
+PLACEHOLDER = "设计预留占位 / 需按实物料号与光纤/RF接口核对"
+
+
+def station_envelopes(bench, routes, minimum_radius):
+    """Trace all structural rails, including dark ports needed during alignment.
+
+    Gaussian z_mm is propagation distance. Only layer identifies the physical
+    height. Keep the largest branch on each rail and the design radius floor.
+    """
+    from liangguang.physics.gaussian_3d import trace_3d_gaussian_bench
+
+    levels = defaultdict(set)
+    for edge in routes:
+        for node, layer in ((edge.src_node, edge.src_z), (edge.dst_node, edge.dst_z)):
+            levels[node].add(bench.get_component(node).z if layer is None else layer)
+    radii = defaultdict(float)
+    if any(
+        c.z
+        or c.params.get("walkoff_axis") == "V"
+        or c.params.get("z_shift")
+        or c.params.get("span_z")
+        or c.params.get("span_z_levels")
+        for c in bench.components
+    ):
+        trace = trace_3d_gaussian_bench(bench)
+        if trace.get("truncated_branch_power", 0) > 1e-6:
+            raise ValueError("Incomplete 3D Gaussian trace. Check branch limits.")
+        for pt in trace.get("branch_profile", []):
+            if pt["type"] == "FREE_SPACE":
+                continue
+            key = pt["component_id"], pt["layer"]
+            levels[key[0]].add(key[1])
+            radii[key] = max(radii[key], pt["wx_mm"], pt["wy_mm"])
+    pitch = bench.graph_metadata.get("walkoff_mm", 4.0)
+    result = {}
+    for c in bench.components:
+        planes = levels[c.id] or {c.z}
+        result[c.id] = [
+            dict(
+                layer=z,
+                height_mm=bench.beam_height_mm + pitch * z,
+                gaussian_radius_mm=radii.get((c.id, z)),
+                radius_mm=max(minimum_radius, radii[c.id, z]),
+            )
+            for z in sorted(planes)
+        ]
+    return result

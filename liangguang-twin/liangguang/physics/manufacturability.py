@@ -612,6 +612,13 @@ def build_assembly_plan(bench: BenchState, *, mounts=None) -> list[dict[str, Any
             optic = owners.get(comp.id)
             hole = optic["hole_xy"] if optic else (comp.x, comp.y)
             hw, setting, guide = _hardware_mount_spec(comp)
+            if optic and optic["hardware_class"] == "fiber_rf_envelope":
+                hw = optic["mount_note"]
+            axes = (
+                [p for p, r in zip(optic["beam_axes_mm"], optic["beam_envelopes"]) if r["node_id"] == comp.id]
+                if optic
+                else []
+            )
             items.append(
                 {
                     "build_order": order_counter,
@@ -620,11 +627,16 @@ def build_assembly_plan(bench: BenchState, *, mounts=None) -> list[dict[str, Any
                     "type": comp.type.value,
                     "label": comp.label or comp.id,
                     "grid": list(hole),
+                    "beam_axes_mm": axes,
                     "placement_status": mounts["placement_status"],
                     "position_mm": {
                         "x": round(hole[0] * pitch, 1),
                         "y": round(hole[1] * pitch, 1),
-                        "z": round(bench.beam_height_mm + comp.z*bench.graph_metadata.get("walkoff_mm",4.), 1),
+                        "z": optic["post_height_mm"]
+                        if optic
+                        else round(
+                            bench.beam_height_mm + comp.z * bench.graph_metadata.get("walkoff_mm", 4.0), 1
+                        ),
                     },
                     "hardware": hw,
                     "setting": setting,
@@ -700,10 +712,13 @@ def diagnose_bench_manufacturability(
     # 3D Gaussian beam envelope per component + clear-aperture clipping check
     beam_envelopes: dict[str, dict[str, Any]] = {}
     clipping_warnings: list[dict[str, Any]] = []
-    for pt in gauss.get("profile", []):
-        cid = pt.get("component_id", "")
-        if cid.startswith("air_"):
-            continue
+    by_node = {n: o for o in layout.physical_optics for n in o.logical_node_ids}
+    profiles = defaultdict(list)
+    for pt in gauss.get("branch_profile", []):
+        if pt["type"] != "FREE_SPACE":
+            profiles[pt["component_id"]].append(pt)
+    for cid, branches in profiles.items():
+        pt = max(branches, key=lambda p: max(p["wx_mm"], p["wy_mm"]))
         comp = bench.get_component(cid)
         if comp is None:
             continue
@@ -711,9 +726,17 @@ def diagnose_bench_manufacturability(
         wy = float(pt.get("wy_mm", 0.5))
         w_max = max(wx, wy)
         ap_r = _CLEAR_APERTURE_RADIUS_MM.get(comp.type, float(pt.get("aperture_mm", 11.5)))
-        fill_ratio = w_max / max(ap_r, 0.5)
+        optic = by_node.get(cid)
+        if optic:
+            ap_r = min(optic.clear_aperture_mm, optic.vertical_clear_aperture_mm) / 2
+        fill_ratio = w_max / ap_r
         is_clipping = fill_ratio > 0.55 or float(pt.get("clipping_transmission", 1.0)) < 0.96
+        if optic and optic.vertical_clearance_mm < 0:
+            is_clipping = True
         beam_envelopes[cid] = {
+            "beam_axes_mm": [p for p, r in zip(optic.beam_axes_mm, optic.beam_envelopes)
+                             if r["node_id"] == cid] if optic else [],
+            "branches": [{k: b[k] for k in ("layer", "height_mm", "wx_mm", "wy_mm")} for b in branches],
             "wx_mm": round(wx, 3),
             "wy_mm": round(wy, 3),
             "z_mm": pt.get("z_mm", 0.0),
@@ -763,9 +786,12 @@ def diagnose_bench_manufacturability(
     penalty += min(0.20, 0.08 * len(clipping_warnings))
     mfg_score = round(max(0.0, 1.0 - penalty), 4)
 
-    if mfg_score >= 0.85 and opl["all_matched"] and mounts["ok"] and len(clipping_warnings) == 0:
+    if any(o.hardware_class == "fiber_rf_envelope" for o in layout.physical_optics) and mounts["ok"]:
+        verdict = "NEEDS_COMPENSATION"
+        verdict_zh = "占位图，接口与标定待核"
+    elif mfg_score >= 0.85 and opl["all_matched"] and mounts["ok"] and len(clipping_warnings) == 0:
         verdict = "READY_TO_BUILD"
-        verdict_zh = "可直接上台搭建"
+        verdict_zh = "光程与布局自检通过"
     elif mfg_score >= 0.60:
         verdict = "NEEDS_COMPENSATION"
         verdict_zh = "需做光程/公差补偿后搭建"
@@ -828,7 +854,7 @@ def diagnose_bench_manufacturability(
         "gaussian_3d_summary": {
             "lenses_used": gauss.get("lenses_used", []),
             "couplings": gauss.get("couplings", []),
-            "profile_points": len(gauss.get("profile", [])),
+            "profile_points": len(gauss.get("branch_profile", [])),
         },
     }
 

@@ -277,7 +277,8 @@ def test_preset_public_entry_and_layout(preset):
         and blueprint["physical_layout_summary"]["physical_optics"]
     )
     sheet = compile_experiment_run_sheet(bench)
-    assert sheet["installable"] and len(sheet["hardware"]) > 0
+    assert sheet["export_ok"] and len(sheet["hardware"]) > 0
+    assert sheet["installable"] == sheet["interface_and_calibration_ready"]
     protocol = bench.graph_metadata["protocol"]
     assert len(sheet["settings"]) == len(protocol["settings"])
     for setting in protocol["settings"]:

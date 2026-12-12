@@ -31,9 +31,12 @@ from liangguang.core.optical_graph import (
     resolved_physical_ids,
 )
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType as T, Direction
-from liangguang.physics._mount_layout import footprint, grid_mounts, rail_mounts
+from liangguang.physics._mount_layout import (
+    ENVELOPE_TYPES, PLACEHOLDER, footprint, grid_mounts, rail_mounts, station_envelopes,
+)
 from liangguang.physics.engine import QuantumOpticsEngine, reflect_dir
 from liangguang.physics.manufacturability import _CLEAR_APERTURE_RADIUS_MM, _MOUNT_FOOTPRINT_MM
+from liangguang.physics.readiness import numerical_checks, update_readiness
 from liangguang.physics.optical_path import (
     WAVELENGTH_UM,
     _N_AIR_810,
@@ -54,6 +57,13 @@ class PlacedPhysicalOptic(StrictModel):
     beam_axes_mm: list[tuple[float, float, float]]
     mount_footprint_mm: tuple[float, float]
     clear_aperture_mm: float
+    vertical_clear_aperture_mm: float
+    required_vertical_mm: float
+    vertical_clearance_mm: float
+    post_height_mm: float
+    beam_envelopes: list[dict[str, Any]]
+    hardware_class: str
+    interface_status: str
     transverse_axis: int = 1
     walkoff_offset_mm: float | None = None
     hardware_role: str = "fixed"
@@ -166,13 +176,13 @@ def _coordinates(graph, beam_radius_mm):
             group.add(member)
             pending.extend(adjacent[member] - group)
         seen.update(group)
-        cells = {pos[k] for k in group}
+        cells = {(*pos[k], nodes[k].z) for k in group}
         if cells & occupied and all(nodes[k].rail is None for k in group):
-            shift = max(y for _, y in occupied) + 1 - min(y for _, y in cells)
+            shift = max(y for _, y, _ in occupied) + 1 - min(y for _, y, _ in cells)
             for k in group:
                 x, y = pos[k]
                 pos[k] = (x, y + shift)
-        occupied.update(pos[k] for k in group)
+        occupied.update((*pos[k], nodes[k].z) for k in group)
     if len({(*p, nodes[k].z) for k, p in pos.items()}) != len(pos):
         raise ValueError("Two devices require the same cell. Add rail or station hints.")
     if any(max(xy) > 63 for xy in pos.values()):
@@ -214,7 +224,8 @@ def _coordinates(graph, beam_radius_mm):
             or (
                 len(origins) == 1
                 and not all(
-                    nodes[n].params.get("span_z") and nodes[n].params.get("walkoff_axis") == "V"
+                    (nodes[n].params.get("span_z") or nodes[n].params.get("span_z_levels"))
+                    and nodes[n].params.get("walkoff_axis") == "V"
                     for n in origins
                 )
             )
@@ -382,7 +393,9 @@ def _place(graph, bench, result, beam_radius, anchors=None):
     effective = [
         n.model_copy(update={"params": dict(c.params)}) for n, c in zip(graph.nodes, bench.components)
     ]
-    trace_connections(effective, pos, open_inputs(graph), incidences=incidences, ray_directions=directions)
+    routes = trace_connections(effective, pos, open_inputs(graph), incidences=incidences, ray_directions=directions)
+    envelopes = station_envelopes(bench, routes, beam_radius)
+    pitch = bench.graph_metadata.get("walkoff_mm", 4.0)
     groups = defaultdict(list)
     for c in bench.components:
         groups[c.params.get("physical_id", c.id)].append(c)
@@ -428,7 +441,51 @@ def _place(graph, bench, result, beam_radius, anchors=None):
                 "clear_aperture_mm", 16.0 if c.type == T.BD else 2 * _CLEAR_APERTURE_RADIUS_MM[c.type]
             )
         )
-        span = max(ys) - min(ys) + 2 * beam_radius
+        # Preserve one point per logical ID first for the plan view. Further
+        # points represent additional heights of the same physical optic.
+        rails = [dict(node_id=q.id, **r) for q in cs for r in envelopes[q.id][:1]]
+        rails.extend(dict(node_id=q.id, **r) for q in cs for r in envelopes[q.id][1:])
+        points = [(*beams[r["node_id"]], r["height_mm"]) for r in rails]
+        z_values = [p[2] for p in points]
+        if c.type == T.BD and c.params.get("walkoff_axis") == "V":
+            z_values += [z + pitch * c.params.get("displacement_dir", 1) for z in z_values]
+        radius = max(r["radius_mm"] for r in rails)
+        vertical = float(c.params.get("vertical_clear_aperture_mm", aperture))
+        required = max(z_values) - min(z_values) + 2 * radius
+        if required > vertical:
+            _conflict(
+                result,
+                "VERTICAL_APERTURE_EXCEEDED",
+                [q.id for q in cs],
+                f"{pid} vertical clearance requires {required:g} mm, available {vertical:g} mm.",
+                "Increase clear aperture or specify the strip vertical_clear_aperture_mm.",
+            )
+        span = max(ys) - min(ys) + 2 * radius
+        if (
+            span <= aperture
+            and required <= vertical
+            and "vertical_clear_aperture_mm" not in c.params
+            and max(ys) > min(ys)
+            and max(z_values) > min(z_values)
+        ):
+            # A circular window also has to clear the corners. The vertical
+            # and horizontal checks alone suffice only for a rectangular strip.
+            yc = (max(ys) + min(ys)) / 2
+            zc = (max(z_values) + min(z_values)) / 2
+            dy, dz = 0, 0
+            if c.type == T.BD:
+                if c.params.get("walkoff_axis") == "V":
+                    dz = pitch * c.params.get("displacement_dir", 1)
+                else:
+                    dy = 4 * c.params.get("displacement_dir", 1)
+            span = 2 * (
+                radius
+                + max(
+                    math.hypot(p[t] + step * dy - yc, p[2] + step * dz - zc)
+                    for p in points
+                    for step in (0, 1)
+                )
+            )
         if span > aperture:
             _conflict(
                 result,
@@ -458,11 +515,24 @@ def _place(graph, bench, result, beam_radius, anchors=None):
                 logical_node_ids=[q.id for q in cs],
                 hole_xy=hole,
                 hole_mm=tuple(25 * v for v in hole),
-                beam_axes_mm=[(*beams[q.id], bench.beam_height_mm + q.z * bench.graph_metadata.get("walkoff_mm", 4.0)) for q in cs],
+                beam_axes_mm=points,
+                beam_envelopes=rails,
+                vertical_clear_aperture_mm=vertical,
+                required_vertical_mm=required,
+                vertical_clearance_mm=vertical - required,
+                post_height_mm=(max(z_values) + min(z_values)) / 2,
+                hardware_class="fiber_rf_envelope" if c.type in ENVELOPE_TYPES else "free_space_m6",
+                interface_status="placeholder_envelope_review_required"
+                if c.type in ENVELOPE_TYPES
+                else "catalog_ready",
                 transverse_axis=t,
-                walkoff_offset_mm=4 * c.params.get("displacement_dir", 1) if c.type == T.BD and c.params.get("walkoff_axis") != "V" else None,
-                mount_note=(_MOUNT_FOOTPRINT_MM[c.type][2] if c.type in _SYMBOLS else ""),
-                hardware_role=roles.get(pid,"fixed"),
+                walkoff_offset_mm=4 * c.params.get("displacement_dir", 1)
+                if c.type == T.BD and c.params.get("walkoff_axis") != "V"
+                else None,
+                mount_note=PLACEHOLDER
+                if c.type in ENVELOPE_TYPES
+                else (_MOUNT_FOOTPRINT_MM[c.type][2] if c.type in _SYMBOLS else ""),
+                hardware_role=roles.get(pid, "fixed"),
                 mount_footprint_mm=sizes[pid],
                 clear_aperture_mm=aperture,
                 aperture_center_mm=tuple(
@@ -489,28 +559,40 @@ def _place(graph, bench, result, beam_radius, anchors=None):
         )
 
 
-def _clear_parallel_rails(layout, bench, routed, radius):
+def _routed_points(layout):
+    points = {
+        (rail["node_id"], rail["layer"]): (*point, rail["radius_mm"], rail["gaussian_radius_mm"])
+        for optic in layout.physical_optics
+        for rail, point in zip(optic.beam_envelopes, optic.beam_axes_mm, strict=True)
+    }
+    for edge in layout.metrics.get("routes", []):
+        a = points[edge["src_node"], edge["source_layer"]]
+        b = points[edge["dst_node"], edge["destination_layer"]]
+        yield edge, a, b
+
+
+def _clear_parallel_rails(layout, bench):
     """Fit a transverse optic window between bypass beams at each BD-array station.
 
     Staggering clears the post bases. Edge mounts below the beam plane and the
     specified transverse window also keep a neighboring beam off the optic.
     """
-    points = {nid: pt for o in layout.physical_optics for nid, pt in zip(o.logical_node_ids, o.beam_axes_mm)}
+    routes = list(_routed_points(layout))
     for optic in layout.physical_optics:
+        radius = max(r["radius_mm"] for r in optic.beam_envelopes)
         across = optic.transverse_axis
         along = 1 - across
         x = optic.beam_axes_mm[0][along]
         ids = set(optic.logical_node_ids)
         bypass = set()
-        for e in routed:
-            if ids.intersection((e.src_node, e.dst_node)):
+        for e, a, b in routes:
+            if ids.intersection((e["src_node"], e["dst_node"])):
                 continue
-            a, b = points[e.src_node], points[e.dst_node]
-            if not min(p[2] for p in optic.beam_axes_mm) <= b[2] <= max(p[2] for p in optic.beam_axes_mm):
+            if abs(b[2] - optic.post_height_mm) > optic.required_vertical_mm / 2 + b[3]:
                 continue
             if min(a[along], b[along]) < x < max(a[along], b[along]):
                 # Extraordinary exit has already walked off when it reaches a later station.
-                bypass.add(b[across])
+                bypass.add((b[across], max(a[3], b[3])))
         if not bypass:
             continue
         center = optic.aperture_center_mm[across]
@@ -519,9 +601,9 @@ def _clear_parallel_rails(layout, bench, routed, radius):
             direction = bench.get_component(optic.logical_node_ids[0]).params.get("displacement_dir", 1)
             ys += [y + direction * 4 for y in list(ys)]
         low, high = min(ys) - radius, max(ys) + radius
-        left = max((y + radius for y in bypass if y < low), default=-math.inf)
-        right = min((y - radius for y in bypass if y > high), default=math.inf)
-        if any(low <= y <= high for y in bypass) or left > low or right < high:
+        left = max((y + r for y, r in bypass if y < low), default=-math.inf)
+        right = min((y - r for y, r in bypass if y > high), default=math.inf)
+        if any(low <= y <= high for y, _ in bypass) or left > low or right < high:
             _conflict(
                 layout,
                 "RAIL_OCCLUSION",
@@ -553,7 +635,7 @@ def _clear_parallel_rails(layout, bench, routed, radius):
             center if k == across else v for k, v in enumerate(optic.aperture_center_mm)
         )
         optic.aperture_center_y_mm = optic.aperture_center_mm[1]
-        nearest = min(abs(y - center) - diameter / 2 - radius for y in bypass)
+        nearest = min(abs(y - center) - diameter / 2 - r for y, r in bypass)
         optic.transverse_clearance_mm = round(nearest, 6)
         offset = center - optic.hole_mm[across]
         comp = bench.get_component(optic.logical_node_ids[0])
@@ -561,6 +643,7 @@ def _clear_parallel_rails(layout, bench, routed, radius):
         if optic.mount_note:
             optic.narrow_strip_spec = dict(
                 clear_width_mm=diameter,
+                clear_height_mm=optic.vertical_clear_aperture_mm,
                 edge_support="below_beam",
                 required_offset_mm=offset,
                 travel_mm=available,
@@ -739,9 +822,16 @@ def compile_physical_layout(
             open_inputs(graph),
             TopologicalSorter() if graph.family == "reciprocal_loop" else None,
         )
-        result.metrics["routes"] = [e.model_dump() for e in routed]
+        result.metrics["routes"] = [
+            dict(
+                e.model_dump(),
+                source_layer=bench.get_component(e.src_node).z if e.src_z is None else e.src_z,
+                destination_layer=bench.get_component(e.dst_node).z if e.dst_z is None else e.dst_z,
+            )
+            for e in routed
+        ]
         if any(c.type == T.BD for c in comps):
-            _clear_parallel_rails(result, bench, routed, beam_radius_mm)
+            _clear_parallel_rails(result, bench)
         if graph.family == "bd_array":
             flipped_ids = {c.id for c in comps if c.x in inverted and c.type == T.BD}
 
@@ -1156,7 +1246,9 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
     opts = layout.physical_optics
     # Size the page for every BOM field, including user-supplied IDs and settings.
     lines = [
-        f"{o.physical_id}   {o.type.value}   M6 {o.hole_xy}   Ø{o.clear_aperture_mm:g} mm   "
+        f"{o.physical_id}   {o.type.value}   "
+        + (f"M6 {o.hole_xy}   柱高 {o.post_height_mm:g} mm" if o.hardware_class == "free_space_m6" else f"占位中心 {o.hole_mm} mm")
+        + f"   净宽×净高 {o.clear_aperture_mm:g}×{o.vertical_clear_aperture_mm:g} mm   竖直余量 {o.vertical_clearance_mm:.2f} mm   "
         + o.mount_note
         + " "
         + o.setting_summary
@@ -1166,7 +1258,11 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
         for o in opts
     ]
     width = max(w + 20, max((4 * len(s) + 20 for s in lines), default=0))
-    height = h + 190 + len(lines) * 7
+    # The plan ends at h + 17.5. Leave room for the side-view legend
+    # above the highest clear window, including unusually tall strips.
+    top = max((o.post_height_mm + o.vertical_clear_aperture_mm / 2 for o in opts), default=100)
+    base = h + 42 + top
+    height = base + 52 + len(lines) * 7
     svg = _svg(width, height, "1:1 M6 光路工程图", True, theme == "dark")
     _label(svg, 6, 10, "真实毫米平面图 · M6 / 25 mm · " + layout.breadboard_stock, 5)
     if not layout.feasible:
@@ -1225,7 +1321,8 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
             stroke_width=0.55,
             data_mount_id=o.physical_id,
         )
-        _label(board, x, y - dy / 2 + 3.5, f"{i} · M6 {o.hole_xy[0]},{o.hole_xy[1]}", 2.5)
+        anchor = f"M6 {o.hole_xy[0]},{o.hole_xy[1]}" if o.hardware_class == "free_space_m6" else "接口占位"
+        _label(board, x, y - dy / 2 + 3.5, f"{i} · {anchor}", 2.5)
         if o.walkoff_offset_mm is not None:
             t = o.transverse_axis
             k = 1 - t
@@ -1262,13 +1359,78 @@ def render_physical_mm_blueprint_svg(layout, sim=None, theme="print"):
                 data_logical_id=node,
                 data_owner_id=o.physical_id,
             )
-    base = h + 138
     _line(svg, (12, base), (12 + w - 4, base), "#856e55")
-    for z in sorted({pt[2] for o in opts for pt in o.beam_axes_mm}):
-        _line(svg, (12, base-z), (12+w-4, base-z), "#18869c")
-        _label(svg, 12, base-z-2, f"侧视 · Z={z:g} mm")
-    for o in opts:
-        _line(svg, (18+o.hole_mm[0], base), (18+o.hole_mm[0], base-max(p[2] for p in o.beam_axes_mm)), "#84939d", .4)
+    levels = sorted({pt[2] for o in opts for pt in o.beam_axes_mm})
+    _label(svg, 12, h + 26, "侧视 · " + " / ".join(f"Z={z:g} mm" for z in levels))
+    _label(svg, 12, h + 32, "青色为光束包络，深色为高斯追迹，紫色为竖直通光窗口。柱高与余量见下表。", 3)
+    posts = defaultdict(list)
+    for i, o in enumerate(opts, 1):
+        x = 18 + o.hole_mm[0]
+        y = base - o.post_height_mm
+        if o.hardware_class == "free_space_m6":
+            posts[x].append((i, o))
+            _line(svg, (x, base), (x, y), "#84939d", 0.4, data_post_height_mm=o.post_height_mm)
+        half = o.vertical_clear_aperture_mm / 2
+        _line(
+            svg,
+            (x, y - half),
+            (x, y + half),
+            "#775f9c",
+            0.8,
+            data_vertical_clearance_mm=o.vertical_clearance_mm,
+        )
+        for point, rail in zip(o.beam_axes_mm, o.beam_envelopes, strict=True):
+            _element(
+                svg,
+                "circle",
+                cx=18 + point[0],
+                cy=base - point[2],
+                r=rail["radius_mm"],
+                fill="#18869c",
+                data_station=rail["node_id"],
+                data_height_mm=point[2],
+            )
+            if rail["gaussian_radius_mm"] is not None:
+                _element(
+                    svg,
+                    "circle",
+                    cx=18 + point[0],
+                    cy=base - point[2],
+                    r=rail["gaussian_radius_mm"],
+                    fill="#124155",
+                    data_gaussian_station=rail["node_id"],
+                )
+    for x, members in posts.items():
+        # Multiple rows can project to the same X in this side elevation.
+        if len(members) == 1:
+            i, o = members[0]
+            caption = f"{i} · 柱高 {o.post_height_mm:g} mm · 余量 {o.vertical_clearance_mm:.2f} mm"
+        else:
+            caption = f"{len(members)} 件共用侧视投影 · 见料表"
+        _label(svg, 0, 0, caption, 2.8, transform=f"translate({x - 2} {base - 4}) rotate(-90)")
+    for edge, a, b in _routed_points(layout):
+        x1, x2 = 18 + a[0], 18 + b[0]
+        y1, y2 = base - a[2], base - b[2]
+        exit_x = x1 + math.copysign(min(12, abs(x2 - x1) / 2), x2 - x1)
+        for index, color in ((3, "#18869c"), (4, "#124155")):
+            if a[index] is None or b[index] is None:
+                continue
+            path = [(x1, y1, a[index]), (exit_x, y2, a[index]), (x2, y2, b[index])]
+            outline = [(x, y - r) for x, y, r in path] + [(x, y + r) for x, y, r in reversed(path)]
+            _element(
+                svg,
+                "polygon",
+                points=" ".join(f"{x},{y}" for x, y in outline),
+                fill=color,
+                fill_opacity=".28",
+                stroke=color,
+                stroke_width=".15",
+                data_envelope="design" if index == 3 else "gaussian",
+                data_beam_from=edge["src_node"],
+                data_beam_to=edge["dst_node"],
+                data_z_in_mm=a[2],
+                data_z_out_mm=b[2],
+            )
     _line(svg, (12, base + 7), (112, base + 7), "#788895", 1)
     _label(svg, 115, base + 8, "100 mm")
     _label(svg, 12, base + 18, "面向光束入射方向顺时针测量快轴角")
@@ -1383,29 +1545,43 @@ def compile_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
             metrics={"logical_node_count": len(logical_ids)},
         )
         _conflict(layout, "INVALID_IMPORT", logical_ids, str(exc), "Correct the bench parameters.")
-    if layout.feasible and any(
-        c.type.value == "EOM" and c.params.get("mode") == "rf_freq" for c in bench.components
-    ):
-        from .engine import QuantumOpticsEngine
-
-        probe = QuantumOpticsEngine().simulate(bench, deterministic_counts=True)
-        provenance = probe.multidof.get("provenance", {})
-        if provenance.get("numerical_converged") is False:
-            _conflict(
-                layout,
-                "NUMERICAL_TRUNCATION",
-                logical_ids,
-                f"Frequency propagation unconverged, truncated probability {provenance['numerical_truncation_prob']:.6g}",
-                "Increase EOM freq_cutoff before export.",
-            )
-    if not layout.physical_optics and layout.feasible:
-        _conflict(
-            layout, "EMPTY_LAYOUT", logical_ids, "No physical optics.", "Place optics before export."
-        )
-    schematic = render_schematic_svg(graph, layout, sim)
-    data = dict(
-        schematic_svg=schematic, logical_node_ids=logical_ids, required_board_mm=layout.required_mm
+    mechanical = layout.feasible and bool(layout.physical_optics)
+    checks = dict(
+        numerical_converged=False,
+        numerical_truncation_prob=None,
+        completeness_residual=None,
+        topology_verified=False,
     )
+    if layout.physical_optics and any(c.type in (T.PPKTP, T.SQUEEZER) for c in bench.components):
+        trace = {}
+        try:
+            probe = QuantumOpticsEngine(intensity_cutoff=0).simulate(
+                bench, deterministic_counts=True, full_precision=True, path_trace=trace
+            )
+            checks = numerical_checks(probe, trace)
+            if not checks["numerical_converged"]:
+                _conflict(
+                    layout,
+                    "NUMERICAL_TRUNCATION",
+                    logical_ids,
+                    f"Unconverged, truncated probability {checks['numerical_truncation_prob']:.6g}",
+                    "Increase freq_cutoff or the propagation budget.",
+                )
+            elif not checks["topology_verified"]:
+                _conflict(
+                    layout,
+                    "INCOMPLETE_PORTS",
+                    logical_ids,
+                    "Port completeness failed.",
+                    "Check optical graph.",
+                )
+        except (ValueError, KeyError, TypeError, OverflowError) as exc:
+            _conflict(layout, "SIMULATION_FAILED", logical_ids, str(exc), "Check optical settings.")
+    placeholders = [o.physical_id for o in layout.physical_optics if o.hardware_class == "fiber_rf_envelope"]
+    if not layout.physical_optics and layout.feasible:
+        _conflict(layout, "EMPTY_LAYOUT", logical_ids, "No physical optics.", "Place optics before export.")
+    schematic = render_schematic_svg(graph, layout, sim)
+    data = dict(schematic_svg=schematic, logical_node_ids=logical_ids, required_board_mm=layout.required_mm)
     if layout.feasible:
         physical = render_physical_mm_blueprint_svg(layout, sim, theme)
         try:
@@ -1416,12 +1592,23 @@ def compile_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):
         except ValueError as exc:
             _conflict(layout, "EXPORT_MAPPING", logical_ids, str(exc), "Correct physical assignments.")
             data["schematic_svg"] = render_schematic_svg(graph, layout, sim)
-    return dict(
-        **data,
+    data.update(
+        **checks,
+        mechanical_clearance_verified=mechanical,
+        interface_and_calibration_ready=bool(layout.physical_optics) and not placeholders,
+        interface_status="placeholder_envelope_review_required"
+        if placeholders
+        else "catalog_ready"
+        if layout.physical_optics
+        else "unverified",
+        placeholder_ids=placeholders,
+        lab_bench_verified=False,
         physical_layout_summary=layout.model_dump(exclude={"bench"}),
         export_ok=layout.feasible,
         errors=[c.model_dump() for c in layout.conflicts],
-    ), layout
+    )
+    update_readiness(data)
+    return data, layout
 
 
 def dual_blueprint(bench, sim=None, theme="print", *, board_size_mm=None):

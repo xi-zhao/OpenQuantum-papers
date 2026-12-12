@@ -340,7 +340,13 @@ export function OpticalBenchCanvas({
 
   const roles = new Map(physicalOptics?.flatMap(o => o.logical_node_ids.map(id => [id,o.hardware_role] as const)));
   const apdMap = new Map(apds.map((a) => [a.detector_id, a]));
-  const visibleComponents = bench.components.filter(c => plane === null || (c.z ?? 0) === plane || c.params.span_z === true);
+  const exactCells = new Set(bench.components.filter(c => (c.z ?? 0) === plane).map(c => `${c.x},${c.y}`));
+  const visibleComponents = bench.components.filter(c => {
+    if (plane === null || (c.z ?? 0) === plane) return true;
+    if (exactCells.has(`${c.x},${c.y}`)) return false;
+    const levels = c.params.span_z_levels;
+    return c.params.span_z === true || (Array.isArray(levels) && levels.includes(plane));
+  });
   const compByCell = new Map(visibleComponents.map((c) => [`${c.x},${c.y}`, c]));
   const showBuildOrder = Boolean(overlays?.buildOrder && manufacturability);
   const showOpl = Boolean(overlays?.opl && manufacturability);

@@ -1,4 +1,4 @@
-# 量光孪生 · LiangGuang Twin v3.0.0
+# 量光孪生 · LiangGuang Twin v3.1.0
 
 量光孪生提供一个自由空间量子光学实验台。研究者在 Web Studio 拖放器件，Agent 通过 Python、Gymnasium、REST 或 MCP 在同一物理模型中搭建、测量并提交光路。环境记录轨迹，由数值验证器计算奖励。
 
@@ -11,6 +11,21 @@
 - **冻结基准**提供 L5 六题 × 三种策略的 18 行对照、四族设计与 L3 层析的五初始化 NumPy PPO 证据，以及六道公开论文盲测和连续腔附题。其结论限于报告给出的种子、动作集、求解预算与训练初始化。盲测验收器保留独立的探针流，冻结 PPO 实验在本次调用内固定探针，便于跨机器复核。蓝图给出仿真布局和装调参考，实际搭建仍需核对元件规格、安装间隙与现场标定。系统辨识结果随输入计数和噪声模型变化。
 
 实验组可从器件与端口约定、毫米蓝图打印和标定 CSV 开始。[实验组协作指南](docs/LAB_COLLABORATION_GUIDE.md)
+
+## v3.1.0 的实验准备状态
+
+Studio「搭建自检」、`dual_blueprint()` 和实验执行单共用四项状态。先看 `export_ok` 是否允许生成参考图，再看 `installable` 是否满足设计安装条件。八套多自由度预设都提供分段检查点、读出目标与模型预测。实测栏留空。
+
+| 字段 | 通过条件 |
+|---|---|
+| `topology_verified` | 光图有效，端口完备性残差小于 10⁻⁶，数值截断概率不超过 10⁻⁶。连续变量台使用高斯物理性检查。 |
+| `mechanical_clearance_verified` | 台幅足够、支座无碰撞、水平净宽和竖直净高均通过。 |
+| `interface_and_calibration_ready` | M6 目录设计可用。含光纤、RF 或 OPO 接口占位的方案须另核料号、接线与标定。 |
+| `lab_bench_verified` | 当前恒为 false。只有真实计数导入并核验后才有实台证据。 |
+
+`installable` 要求前三项通过、`numerical_converged` 为真且没有组态等错误。三维布局按 (x,y,z) 追踪全部分支，BOM 和毫米侧视图逐束列出高度。三维行走预设采用 250 μm 设计束腰和 0.75 mm 最小净空半径，实际高斯半径更大时按大值核算。例图覆盖 100、104、108 mm 三层和九路 APD。
+
+本版统一了整体升降光路时的相干长度处理、共模双光子的交换振幅和 APD 门控、抖动、死时间计数。Perceval 遇到未实现的源或器件会明确报错。QFP 用双输入传递矩阵核算门性能，发现任务另查拓扑与响应等价性，并以独立重装和配对区间检验增益。三项空台基准的合成测试没有确认新发现。详见[实验组协作指南](docs/LAB_COLLABORATION_GUIDE.md)。
 
 ## Studio 全自由度实验台
 
@@ -29,7 +44,7 @@
 | 偏振与时间箱超纠缠 Bell 态分析 | `dof_hyperentangled_bsm` | `md_hyperentangled_bsm` |
 | 双模压缩 EPR 与零拍测量 | `dof_cv_epr_squeezed` | `md_cv_epr_squeezed_metrology` |
 
-「任务题库」列出 27 题，可筛选 6 个多自由度挑战。「Agent 探索」提供第四个世界 `multidof_discovery`。v3.0.0 的本地物理验证套件通过 **67/67** 项，可运行 `liangguang validate --out-dir ./validation` 查阅各项参考、指标与容差。
+「任务题库」列出 27 题，可筛选 6 个多自由度挑战。「Agent 探索」提供第四个世界 `multidof_discovery`。v3.1.0 的本地物理验证套件通过 **67/67** 项，可运行 `liangguang validate --out-dir ./validation` 查阅各项参考、指标与容差。
 
 ## 光子数与零拍读出
 
@@ -43,7 +58,7 @@
 
 高斯求解使用 ℏ = 2，模式按 (x₁, p₁, x₂, p₂, …) 排列，真空方差为 1 SNU。压缩角指定短轴方向，位移为复振幅 α，每个零拍探测器按本振相位和量子效率采样。电子噪声功率以相对于真空方差的 dB 值输入，同次模拟中的各通道保留联合采样相关性。`multidof["cv"]` 包含协方差矩阵、单标准差 Wigner 椭圆与 EPR 诊断。理想相位匹配 MZI 的解析参考和实际纯态分束器输出的差分相位 QFI 分别保存在 `ideal_mzi_reference` 和 `differential_phase_qfi`。
 
-在 Studio 的「多自由度前沿实验 (v3.0)」中选择台面，或运行 `liangguang run-sheet --preset dof_franson_time_bin --out ./franson`。Franson 操作单含全时隙直方图和四组双端中央时隙设置；CGLMP 操作单列出两臂全部 36 个投影。
+在 Studio 的「多自由度前沿实验 (v3.1)」中选择台面，或运行 `liangguang run-sheet --preset dof_franson_time_bin --out ./franson`。Franson 操作单含全时隙直方图和四组双端中央时隙设置；CGLMP 操作单列出两臂全部 36 个投影。
 
 ## 多自由度 Agent 入口
 
@@ -215,7 +230,7 @@ reading = lab.step({"action_type": "measure_pilot", "params": params})
 安装发行 wheel 需要 Python 3.11 或更高版本。GUI 与冻结基准已随 wheel 分发。
 
 ```sh
-python -m pip install ./liangguang_twin-3.0.0-py3-none-any.whl
+python -m pip install ./liangguang_twin-3.1.0-py3-none-any.whl
 liangguang serve
 ```
 

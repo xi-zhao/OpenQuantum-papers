@@ -506,7 +506,8 @@ export function InspectorPanel({
                 </div>
                 <div style={{ fontSize: 11, color: '#7dd3fc', marginBottom: 8 }} className="mono">
                   {optic ? <>
-                    {optic.physical_id} · M6 孔 ({optic.hole_xy.join(', ')}) · {optic.hole_mm.join(' × ')} mm<br />
+                    {optic.physical_id} · {optic.hardware_class === 'fiber_rf_envelope' ? '接口占位' : 'M6 孔 (' + optic.hole_xy.join(', ') + ')'} · {optic.hole_mm.join(' × ')} mm<br />
+                    竖直净空余量 {optic.vertical_clearance_mm.toFixed(2)} mm<br />
                     束轴 XYZ {optic.beam_axes_mm.map(axis => '(' + axis.join(', ') + ')').join(' / ')} mm
                     {optic.walkoff_offset_mm != null && <><br />e 光横向走离 {optic.walkoff_offset_mm} mm</>}
                     {optic.narrow_strip_spec && <><br />窄条净宽 {optic.narrow_strip_spec.clear_width_mm} mm · 横调余量 {optic.narrow_strip_spec.adjustment_margin_mm.toFixed(2)} mm</>}
@@ -802,6 +803,25 @@ export function InspectorPanel({
         {/* TAB 4: PHYSICAL MANUFACTURABILITY, STEP-BY-STEP BUILD GUIDE & 1:1 BLUEPRINT */}
         {activeTab === 'lab' && (
           <>
+            {blueprint && (
+              <section className="section-block" aria-label="实验准备状态">
+                <div className="dof-pills">
+                  {([
+                    ['拓扑', blueprint.readiness.topology_verified],
+                    ['净空', blueprint.readiness.mechanical_clearance_verified],
+                    ['接口标定', blueprint.readiness.interface_and_calibration_ready],
+                    ['实台', blueprint.readiness.lab_bench_verified],
+                  ] as const).map(([label, passed]) => (
+                    <span key={label} className={passed ? 'pill pill-pass' : 'pill pill-warn'}>
+                      {label} · {passed ? '通过' : '待核'}
+                    </span>
+                  ))}
+                </div>
+                {blueprint.placeholder_ids.length > 0 && (
+                  <p>{blueprint.placeholder_ids.length} 件为设计预留占位，需按实物料号与光纤/RF接口核对。</p>
+                )}
+              </section>
+            )}
             <DualBlueprintPanel sessionId={sessionId} drawings={blueprint} error={blueprintError} sandbox={obs.tier === 'SANDBOX'} />
             {manufacturability && (
               <div className="section-block">

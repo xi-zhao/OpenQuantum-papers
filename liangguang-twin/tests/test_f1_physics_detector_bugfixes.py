@@ -177,7 +177,9 @@ def test_convergence_required_for_export(cutoff):
         assert any("unconverged" in w for w in r.warnings)
     assert prov["numerical_converged"] == r.energy_conserved == good
     assert trace["truncated"] != good
-    assert compile_experiment_run_sheet(b)["installable"] == dual_blueprint(b)["export_ok"] == good
+    sheet = compile_experiment_run_sheet(b)
+    assert sheet["export_ok"] == dual_blueprint(b)["export_ok"] == good
+    assert not sheet["installable"]  # RF interfaces still require review.
 
 
 def franson(jitter=0, dead=0):
