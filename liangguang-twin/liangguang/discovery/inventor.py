@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from liangguang.core.catalog import CORE_EQUIPMENT_TYPES
 from liangguang.core.types import BenchState, ComponentSpec, ComponentType
@@ -52,8 +52,47 @@ TargetFamily = Literal[
 ]
 
 
+class RouterTargetParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_probs: list[float] = Field(default_factory=lambda: [0.25, 0.25, 0.25, 0.25])
+
+    @model_validator(mode="after")
+    def _check_probs(self) -> RouterTargetParams:
+        if len(self.target_probs) != 4:
+            raise ValueError("target_probs must contain exactly 4 port probabilities.")
+        if any(p < 0.0 or not math.isfinite(p) for p in self.target_probs):
+            raise ValueError("target_probs values must be finite and non-negative.")
+        if abs(sum(self.target_probs) - 1.0) > 1e-4:
+            raise ValueError(f"target_probs must sum to 1.0, got {sum(self.target_probs):.6f}.")
+        return self
+
+
+class FreqGateTargetParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target_gate: Literal["hadamard"] = "hadamard"
+
+
+class CatGeneratorTargetParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    min_cat_alpha: float = Field(default=1.15, ge=0.2, le=3.0)
+
+
+class EmptyTargetParams(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+_TARGET_PARAM_MODELS: dict[TargetFamily, type[BaseModel]] = {
+    "dual_plane_3d_router": RouterTargetParams,
+    "oam_parity_sorter": EmptyTargetParams,
+    "freq_bin_gate": FreqGateTargetParams,
+    "time_bin_interferometer": EmptyTargetParams,
+    "hyperentangled_discriminator": EmptyTargetParams,
+    "nongaussian_cat_generator": CatGeneratorTargetParams,
+}
+
+
 class InventionSpec(BaseModel):
-    """Public specification for autonomous blank-bench quantum experiment synthesis."""
+    """Typed specification for candidate-topology selection and continuous multi-DOF optimization."""
 
     target_family: TargetFamily = "dual_plane_3d_router"
     inventory_profile: Literal["full_dof", "xue_13"] = "full_dof"
@@ -64,6 +103,13 @@ class InventionSpec(BaseModel):
     angle_sigma_deg: float = Field(default=0.2, ge=0.0, le=5.0)
     phase_sigma_deg: float = Field(default=0.5, ge=0.0, le=15.0)
 
+    @model_validator(mode="after")
+    def _validate_target_params(self) -> InventionSpec:
+        schema = _TARGET_PARAM_MODELS[self.target_family]
+        validated = schema.model_validate(self.target_params)
+        self.target_params = validated.model_dump()
+        return self
+
 
 INVENTION_TARGETS: list[dict[str, Any]] = [
     {
@@ -71,7 +117,8 @@ INVENTION_TARGETS: list[dict[str, Any]] = [
         "title": "三维多层 H-BD / V-BD 四端口空间路由器",
         "dof": "path_3d",
         "works_with_xue_13": True,
-        "goal_summary": "从空白台单光源自主合成二维 (y, z) 四端口均匀偏振路由网络（Z = 100 / 104 mm），总端口保真度 ≥ 0.99。",
+        "goal_summary": "在预设双层 3D 候选结构上优化波片，实现指定四端口目标分布（默认均匀 4×0.25，支持自定义 target_probs），总保真度 ≥ 0.99。",
+        "supported_target_params": ["target_probs"],
         "threshold": 0.99,
     },
     {
@@ -79,15 +126,17 @@ INVENTION_TARGETS: list[dict[str, Any]] = [
         "title": "轨道角动量 (OAM) 奇偶宇称干涉分选器",
         "dof": "oam",
         "works_with_xue_13": False,
-        "goal_summary": "从空白台自主搜索双臂道威棱镜马赫-曾德尔干涉仪并优化相对转角，实现 ℓ 偶数/奇数分选对比度 ≥ 0.99。",
+        "goal_summary": "在 MZI 与双道威棱镜候选结构上优化相对转角，实现 ℓ 偶数/奇数无条件命中率 ≥ 0.99。",
+        "supported_target_params": [],
         "threshold": 0.99,
     },
     {
         "id": "freq_bin_gate",
-        "title": "频率箱电光量子门（目标 50:50 Hadamard / 可调分束）",
+        "title": "频率箱电光量子门（Hadamard 门）",
         "dof": "freq",
         "works_with_xue_13": False,
-        "goal_summary": "从空白台自主构建 EOM(rf_freq) + 脉冲整形器 + EOM + WDM 并连续优化 RF 深度与相位，实现门保真度 ≥ 0.99。",
+        "goal_summary": "在单 EOM 与 EOM–整形器–EOM 候选结构上优化 RF 深度与相位，实现频率箱 Hadamard 门保真度 ≥ 0.99。",
+        "supported_target_params": ["target_gate"],
         "threshold": 0.99,
     },
     {
@@ -95,7 +144,8 @@ INVENTION_TARGETS: list[dict[str, Any]] = [
         "title": "时间箱相位干涉与高可见度中央时隙分析仪",
         "dof": "time",
         "works_with_xue_13": False,
-        "goal_summary": "从空白台自主构建时间箱延迟干涉拓扑并优化偏振/相位参数，实现中央时隙条纹可见度 ≥ 0.98。",
+        "goal_summary": "在时间箱候选结构上优化偏振与相位参数，实现中央时隙条纹可见度 ≥ 0.98。",
+        "supported_target_params": [],
         "threshold": 0.98,
     },
     {
@@ -103,7 +153,8 @@ INVENTION_TARGETS: list[dict[str, Any]] = [
         "title": "偏振 ⊗ 时间箱超纠缠四态 Bell 分析仪",
         "dof": "pol+time",
         "works_with_xue_13": False,
-        "goal_summary": "从空白台自主合成双臂超纠缠联合 Bell 态分析网络，实现四种 Bell 态无歧义判别准确率 ≥ 0.99。",
+        "goal_summary": "在双臂超纠缠候选分析网络上优化参数，实现四种 Bell 态每发射对无条件判别准确率 ≥ 0.99。",
+        "supported_target_params": [],
         "threshold": 0.99,
     },
     {
@@ -111,7 +162,8 @@ INVENTION_TARGETS: list[dict[str, Any]] = [
         "title": "非高斯光子减法薛定谔猫态发生器",
         "dof": "nongaussian",
         "works_with_xue_13": False,
-        "goal_summary": "从空白台自主构建 OPO 压缩源 + 弱取样分束器 + PNRD 预报 + 零拍检测并连续优化压缩量与分束比，实现 W(0,0) < -0.15 且猫态保真度 ≥ 0.97。",
+        "goal_summary": "在阈值与 PNRD 光子减法候选结构上优化压缩量与抽头比，满足 W(0,0) < -0.15、猫态保真度达标且 |α| ≥ min_cat_alpha。",
+        "supported_target_params": ["min_cat_alpha"],
         "threshold": 0.97,
     },
 ]
@@ -512,7 +564,13 @@ def _score_and_falsify(
     """Return (score_fn(bench) -> float in [0, 1], falsify_fn(bench) -> dict)."""
 
     if family == "dual_plane_3d_router":
-        target_probs = np.array([0.25, 0.25, 0.25, 0.25])
+        target_probs = np.array(
+            target_params.get("target_probs", [0.25, 0.25, 0.25, 0.25]),
+            dtype=np.float64,
+        )
+        need_z0 = bool(target_probs[0] > 0.05 or target_probs[2] > 0.05)
+        need_z1 = bool(target_probs[1] > 0.05 or target_probs[3] > 0.05)
+        required_planes = int(need_z0) + int(need_z1)
 
         def score(b: BenchState) -> float:
             sim = engine.simulate(b, deterministic_counts=True)
@@ -524,8 +582,9 @@ def _score_and_falsify(
                 return min(0.5, 0.25 * len(by_plane))
             probs = np.array([p for _, _, p in by_plane[:4]], dtype=np.float64)
             mse = float(np.sum((probs - target_probs) ** 2))
-            z_distinct = len({z for _, z, p in by_plane if p > 0.05})
-            return max(0.0, (1.0 - math.sqrt(mse)) * (1.0 if z_distinct >= 2 else 0.5))
+            z_distinct = len({z for _, z, p in by_plane[:4] if p > 0.05})
+            plane_factor = 1.0 if z_distinct >= required_planes else 0.5
+            return max(0.0, (1.0 - math.sqrt(mse)) * plane_factor)
 
         def falsify(b: BenchState) -> dict[str, Any]:
             nom = score(b)
@@ -546,17 +605,21 @@ def _score_and_falsify(
 
     if family == "oam_parity_sorter":
         def score(b: BenchState) -> float:
-            vals = []
+            vals_normal = []
+            vals_swapped = []
             for ell in (0, 1, 2, -1):
                 trial = b.model_copy(deep=True)
                 trial.components[0].params["initial_l"] = ell
                 sim = engine.simulate(trial, deterministic_counts=True)
                 p_even = next((a.exact_prob for a in sim.apds if a.detector_id == "even"), 0.0)
                 p_odd = next((a.exact_prob for a in sim.apds if a.detector_id == "odd"), 0.0)
-                vals.append(p_even if ell % 2 == 0 else p_odd)
-            # Also allow swapped port labeling (even/odd ports symmetric!)
-            vals_swap = [1.0 - v for v in vals]
-            return float(max(np.mean(vals), np.mean(vals_swap)))
+                if ell % 2 == 0:
+                    vals_normal.append(p_even)
+                    vals_swapped.append(p_odd)
+                else:
+                    vals_normal.append(p_odd)
+                    vals_swapped.append(p_even)
+            return float(max(np.mean(vals_normal), np.mean(vals_swapped)))
 
         def falsify(b: BenchState) -> dict[str, Any]:
             nom = score(b)
@@ -657,7 +720,6 @@ def _score_and_falsify(
     if family == "hyperentangled_discriminator":
         def score(b: BenchState) -> float:
             bench_use = _sync_symmetric_hyper(b)
-            # Compute coincidence signatures for all 4 Bell states and evaluate linear discriminability!
             bell_names = ("phi_plus", "phi_minus", "psi_plus", "psi_minus")
             dists: list[dict[tuple[str, str], float]] = []
             keys: set[tuple[str, str]] = set()
@@ -665,17 +727,13 @@ def _score_and_falsify(
                 trial = bench_use.model_copy(deep=True)
                 trial.components[0].params["entangled_state"] = st
                 sim = engine.simulate(trial, deterministic_counts=True)
-                d = {(c.apd_a, c.apd_b): c.exact_prob for c in sim.coincidences if c.exact_prob > 1e-12}
-                tot = sum(d.values())
-                if tot > 0:
-                    d = {k: v / tot for k, v in d.items()}
+                d = {(c.apd_a, c.apd_b): float(c.exact_prob) for c in sim.coincidences if c.exact_prob > 1e-12}
                 dists.append(d)
                 keys.update(d.keys())
             if not keys:
                 return 0.0
-            # Bayes-optimal uniform-prior 4-state discrimination accuracy: (1/4) sum_k max_s P(k | s)
-            acc = 0.25 * sum(max(d.get(k, 0.0) for d in dists) for k in keys)
-            return float(min(1.0, acc))
+            acc_uncond = 0.25 * sum(max(d.get(k, 0.0) for d in dists) for k in keys)
+            return float(min(1.0, acc_uncond))
 
         def falsify(b: BenchState) -> dict[str, Any]:
             nom = score(b)
@@ -751,21 +809,28 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
     bare_bench, raw_candidates = builders[spec.target_family](rng)
     score_fn, falsify_fn = _score_and_falsify(spec.target_family, engine, spec.target_params)
 
-    # Baseline 1: straight-through bare source (0 invented optics)
     bare_score = float(score_fn(bare_bench))
-    total_evals = 1
+    verification_evals = 1
+    opt_evals_used = 0
+    random_evals_used = 0
 
-    # Stage 1 & 2: Inventory filtering + Random baseline + Bi-level continuous optimization
     trace: list[dict[str, Any]] = []
     pruned_count = 0
     best_entry: dict[str, Any] | None = None
     best_score = -1.0
     random_best = bare_score
 
-    per_cand_evals = max(24, spec.max_evals // max(1, len(raw_candidates)))
-    for idx, cand in enumerate(raw_candidates):
+    eligible = []
+    for cand in raw_candidates:
+        inv_ok, inv_reasons = _check_inventory(cand["bench"], spec.inventory_profile, spec.max_optics)
+        eligible.append((cand, inv_ok, inv_reasons))
+
+    tunable_knob_weight = sum(len(c["knobs"]) for c, ok, _ in eligible if ok and c["knobs"])
+    fixed_remaining = sum(1 for c, ok, _ in eligible if ok and not c["knobs"])
+    opt_budget_remaining = max(0, int(spec.max_evals) - fixed_remaining)
+
+    for idx, (cand, inv_ok, inv_reasons) in enumerate(eligible):
         cand_bench: BenchState = cand["bench"]
-        inv_ok, inv_reasons = _check_inventory(cand_bench, spec.inventory_profile, spec.max_optics)
         if not inv_ok:
             pruned_count += 1
             trace.append(
@@ -780,10 +845,32 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
             )
             continue
 
-        # Random-search baseline (4 random draws on the same candidate topology)
         knobs: list[TunableKnob] = cand["knobs"]
         if knobs:
-            for _ in range(4):
+            k_w = len(knobs)
+            cand_budget = max(1, int(round(opt_budget_remaining * k_w / max(1, tunable_knob_weight))))
+            cand_budget = min(cand_budget, opt_budget_remaining)
+            tunable_knob_weight -= k_w
+        else:
+            cand_budget = 1
+
+        opt = optimize_multidof_bench(
+            cand_bench,
+            lambda b: (1.0 - float(score_fn(b))) ** 2,
+            knobs=knobs,
+            seed=spec.seed + 37 * (idx + 1),
+            restarts=2,
+            max_evals=cand_budget,
+            early_stop_loss=1e-8,
+            randomize_initial=True,
+        )
+        used = int(opt["evaluations"])
+        opt_evals_used += used
+        if knobs:
+            opt_budget_remaining = max(0, opt_budget_remaining - used)
+
+        if knobs:
+            for _ in range(used):
                 rb = cand_bench.model_copy(deep=True)
                 for k in knobs:
                     val = float(rng.uniform(k.lower, k.upper))
@@ -796,20 +883,13 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
                         else:
                             comp.params[k.param_name] = val
                 r_sc = float(score_fn(rb))
-                total_evals += 1
+                random_evals_used += 1
                 random_best = max(random_best, r_sc)
+        else:
+            r_sc = float(score_fn(cand_bench))
+            random_evals_used += 1
+            random_best = max(random_best, r_sc)
 
-        opt = optimize_multidof_bench(
-            cand_bench,
-            lambda b: 1.0 - float(score_fn(b)),
-            knobs=knobs,
-            seed=spec.seed + 37 * (idx + 1),
-            restarts=2,
-            max_evals=per_cand_evals,
-            early_stop_loss=1e-5,
-            randomize_initial=True,
-        )
-        total_evals += int(opt["evaluations"])
         win_b: BenchState = opt["bench"]
         if cand.get("tie_symmetric"):
             win_b = _sync_symmetric_hyper(win_b)
@@ -819,8 +899,9 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
                 ph1 = float(ps.params["spectral_phases_deg"].get("1", 180.0))
                 ps.params["spectral_phases_deg"] = {str(k): ph1 for k in range(1, 11)}
 
-        sc_before = max(0.0, 1.0 - float(opt["loss_before"]))
+        sc_before = max(0.0, 1.0 - math.sqrt(max(0.0, float(opt["loss_before"]))))
         sc_after = float(score_fn(win_b))
+        verification_evals += 1
         trace.append(
             {
                 "candidate": cand["name"],
@@ -828,7 +909,7 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
                 "num_components": len(win_b.components),
                 "score_before": round(sc_before, 6),
                 "score_after": round(sc_after, 6),
-                "evaluations": opt["evaluations"],
+                "evaluations": used,
                 "best_params": opt["best_params"],
             }
         )
@@ -837,11 +918,13 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
             best_entry = {"name": cand["name"], "bench": win_b, "opt": opt}
 
     if best_entry is None:
+        total_evals = verification_evals + opt_evals_used + random_evals_used
         return {
             "status": "INVENTORY_BLOCKED",
             "passed": False,
             "target_family": spec.target_family,
             "target_title": target_meta["title"],
+            "effective_target_params": dict(spec.target_params),
             "inventory_profile": spec.inventory_profile,
             "seed": spec.seed,
             "elapsed_s": round(time.perf_counter() - t0, 3),
@@ -849,6 +932,9 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
             "random_baseline_score": round(random_best, 6),
             "winning_score": 0.0,
             "threshold": target_meta["threshold"],
+            "optimization_evaluations": opt_evals_used,
+            "random_baseline_evaluations": random_evals_used,
+            "verification_evaluations": verification_evals,
             "total_evaluations": total_evals,
             "candidates_explored": len(raw_candidates),
             "candidates_pruned": pruned_count,
@@ -862,29 +948,63 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
         target_meta["goal_summary"],
     )
 
-    # Stage 3: Automatic causal negative-control falsification + lab tolerance stress test
     falsification = falsify_fn(winning_bench)
+    verification_evals += 2
+    mc_trials = 6
     robustness = evaluate_tolerance_robustness(
         winning_bench,
         score_fn,
         seed=spec.seed + 999,
-        trials=6,
+        trials=mc_trials,
         angle_sigma_deg=spec.angle_sigma_deg,
         phase_sigma_deg=spec.phase_sigma_deg,
     )
+    verification_evals += mc_trials + 1
 
-    # Stage 4: 4-Stage Physical Layout, Blueprint SVG, Commercial BOM & Run Sheet
     bp = dual_blueprint(winning_bench)
     sheet = compile_experiment_run_sheet(winning_bench)
     sim_win = engine.simulate(winning_bench, deterministic_counts=True, full_precision=True)
 
-    passed = bool(
-        best_score >= float(target_meta["threshold"])
-        and falsification["passed"]
-        and bp["export_ok"]
-        and sheet["export_ok"]
-    )
+    threshold = float(target_meta["threshold"])
+    extra_target_ok = True
+    efficiency_metrics: dict[str, float] = {}
+    if spec.target_family == "nongaussian_cat_generator":
+        ng_win = sim_win.multidof.get("nongaussian") or {}
+        min_alpha = float(spec.target_params.get("min_cat_alpha", 1.15))
+        extra_target_ok = bool(
+            ng_win.get("numerical_converged", False)
+            and float(ng_win.get("best_cat_alpha", 0.0)) >= min_alpha - 1e-3
+            and float(ng_win.get("wigner_origin") or 0.0) < -1e-4
+        )
+        efficiency_metrics["p_herald"] = round(float(ng_win.get("p_herald", 0.0)), 9)
+    elif spec.target_family == "freq_bin_gate" and sim_win.multidof.get("qfp"):
+        efficiency_metrics["subspace_success_prob"] = round(
+            float(sim_win.multidof["qfp"]["success_probability"]), 9
+        )
+    elif spec.target_family == "hyperentangled_discriminator":
+        efficiency_metrics["coincidence_efficiency"] = round(
+            float(sum(c.exact_prob for c in sim_win.coincidences)), 9
+        )
+    else:
+        efficiency_metrics["total_detected_prob"] = round(float(sim_win.total_detected_prob), 9)
 
+    nominal_passed = bool(best_score >= threshold and extra_target_ok)
+    falsification_passed = bool(falsification["passed"])
+    tolerance_passed = bool(
+        robustness["min"] >= 0.80 * threshold and robustness["mean"] >= 0.85 * threshold
+    )
+    blueprint_export_ok = bool(bp["export_ok"] and sheet["export_ok"])
+    gates = {
+        "nominal_passed": nominal_passed,
+        "falsification_passed": falsification_passed,
+        "tolerance_passed": tolerance_passed,
+        "blueprint_export_ok": blueprint_export_ok,
+        "installable": bool(sheet["installable"]),
+        "lab_bench_verified": False,
+    }
+    passed = bool(nominal_passed and falsification_passed and tolerance_passed and blueprint_export_ok)
+
+    total_evals = verification_evals + opt_evals_used + random_evals_used
     canonical_sig = json.dumps(
         {
             "spec": spec.model_dump(mode="json"),
@@ -900,9 +1020,12 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
     return {
         "status": "INVENTED_VERIFIED" if passed else "BELOW_THRESHOLD",
         "passed": passed,
+        "gates": gates,
+        "search_scope": "preset_candidate_selection_and_continuous_optimization",
         "invention_hash": inv_hash,
         "target_family": spec.target_family,
         "target_title": target_meta["title"],
+        "effective_target_params": dict(spec.target_params),
         "dof": target_meta["dof"],
         "inventory_profile": spec.inventory_profile,
         "seed": spec.seed,
@@ -911,7 +1034,11 @@ def invent_experiment(spec: InventionSpec) -> dict[str, Any]:
         "bare_baseline_score": round(bare_score, 6),
         "random_baseline_score": round(random_best, 6),
         "winning_score": round(best_score, 6),
-        "threshold": target_meta["threshold"],
+        "threshold": threshold,
+        "efficiency_metrics": efficiency_metrics,
+        "optimization_evaluations": opt_evals_used,
+        "random_baseline_evaluations": random_evals_used,
+        "verification_evaluations": verification_evals,
         "total_evaluations": total_evals,
         "candidates_explored": len(raw_candidates),
         "candidates_pruned": pruned_count,

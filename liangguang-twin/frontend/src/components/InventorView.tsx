@@ -71,13 +71,13 @@ export const InventorView: React.FC<{
       <div className="page-container">
         <div className="page-header">
           <div>
-            <h2 className="page-title">自主多自由度 AI 实验发明工作台</h2>
+            <h2 className="page-title">多自由度候选拓扑筛选与连续参数优化工作台</h2>
             <p className="page-desc">
-              从空白实验台与单光源出发，经由双层拓扑搜索、多自由度连续参数优化、自动因果负对照证伪、实验室公差蒙特卡洛压力测试与四阶段可制造性审查，一键生成论文排布蓝图与可执行实验单。
+              在每族预设候选拓扑集合上执行库存剪枝、等预算随机基线对比、连续参数优化、指定负对照检验、蒙特卡洛公差测试与四阶段可制造性审查，并导出蓝图与执行单（全部结果限于数值仿真，待实台验证）。
             </p>
           </div>
           <button className="btn btn-primary" disabled={running} onClick={() => void handleRun()}>
-            {running ? '正在空白台自主合成…' : '从空白台自主发明实验'}
+            {running ? '正在优化候选方案…' : '运行候选筛选与连续优化'}
           </button>
         </div>
 
@@ -184,18 +184,18 @@ export const InventorView: React.FC<{
                   +{(result.winning_score - result.bare_baseline_score).toFixed(3)}
                 </div>
                 <div className="kpi-sub">
-                  直通空台 {result.bare_baseline_score.toFixed(3)} · 随机搜索 {result.random_baseline_score.toFixed(3)}
+                  直通对照 {result.bare_baseline_score.toFixed(3)} · 等预算随机 ({result.random_baseline_evaluations ?? '—'} 次) {result.random_baseline_score.toFixed(3)}
                 </div>
               </div>
               <div className="kpi-cell">
-                <div className="kpi-label">因果负对照证伪降幅</div>
+                <div className="kpi-label">指定负对照降幅</div>
                 <div className="kpi-value mono">
                   {result.falsification ? `−${result.falsification.drop.toFixed(3)}` : '—'}
                 </div>
                 <div className="kpi-sub">
                   {result.falsification
                     ? result.falsification.passed
-                      ? '真物理机制已证伪确认'
+                      ? '指定负对照通过（限于模拟）'
                       : '未通过负对照'
                     : result.message || '库存受限'}
                 </div>
@@ -207,7 +207,7 @@ export const InventorView: React.FC<{
                 </div>
                 <div className="kpi-sub">
                   {result.tolerance_robustness
-                    ? `最差 ${result.tolerance_robustness.min.toFixed(4)} · ${result.total_evaluations} 次评估 (${result.elapsed_s}s)`
+                    ? `最差 ${result.tolerance_robustness.min.toFixed(4)} (${result.tolerance_robustness.trials} 次扰动) · 优化 ${result.optimization_evaluations ?? result.total_evaluations} 次 · ${result.installable ? '可安装' : '仅设计参考'}`
                     : `${result.total_evaluations} 次评估`}
                 </div>
               </div>
@@ -266,7 +266,7 @@ export const InventorView: React.FC<{
             )}
 
             <section className="panel-surface">
-              <div className="section-title">双层搜索轨迹（空白台拓扑筛选与连续优化）</div>
+              <div className="section-title">候选拓扑筛选与连续参数优化轨迹</div>
               <div style={{ overflowX: 'auto' }}>
                 <table className="data-table">
                   <thead>
