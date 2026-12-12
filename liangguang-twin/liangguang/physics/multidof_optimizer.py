@@ -197,10 +197,9 @@ def optimize_multidof_bench(
             best_x = clipped.copy()
         return val if np.isfinite(val) else 1e6
 
-    # Evaluate initial point
     loss_before = objective(x_init)
 
-    per_restart = max(16, (max_evals - 1) // max(1, restarts))
+    per_restart = max(1, (max_evals - 1) // max(1, restarts))
     for r in range(restarts):
         if evals >= max_evals or best_loss <= early_stop_loss:
             break
@@ -211,9 +210,11 @@ def optimize_multidof_bench(
                 [rng.uniform(lo, hi) for lo, hi in bounds],
                 dtype=np.float64,
             )
-            if r == 0:
+            if r == 0 and evals < max_evals:
                 loss_before = objective(start)
-        remaining = max(8, min(per_restart, max_evals - evals))
+        remaining = min(per_restart, max_evals - evals)
+        if remaining <= 0:
+            break
         minimize(
             objective,
             start,
