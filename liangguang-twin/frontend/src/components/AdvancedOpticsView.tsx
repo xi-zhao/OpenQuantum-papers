@@ -515,7 +515,7 @@ function MultiDofPublishedCalibrationCard() {
         <div>
           <strong>多自由度公开 arXiv 实测留出标定（OAM · 频率箱 · CV EPR · 非高斯猫态）</strong>
           <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
-            逐字取自 arXiv 一手原文表：Dada 2011 (1104.5087)、Lu 2018 (1712.03992)、Eberle 2013 (1305.3383)、Neergaard-Nielsen 2006 (quant-ph/0602198)
+            实验观测取自 arXiv 一手原文表，派生效率链与单模假设单独标注：Dada 2011 (1104.5087)、Lu 2018 (1712.03992)、Eberle 2013 (1305.3383)、Neergaard-Nielsen 2006 (quant-ph/0602198)
           </div>
         </div>
         <button className="btn btn-primary" disabled={loading} onClick={run}>
@@ -530,7 +530,7 @@ function MultiDofPublishedCalibrationCard() {
               <thead>
                 <tr>
                   <th>自由度 / 论文</th>
-                  <th>训练 / 留出协议</th>
+                  <th>训练 / 留出协议与假设</th>
                   <th>未标定理想孪生</th>
                   <th>标定后留出预测</th>
                   <th>公开实测基准</th>
@@ -542,9 +542,11 @@ function MultiDofPublishedCalibrationCard() {
                     <strong>OAM · Dada 2011</strong>
                     <div className="mono" style={{ fontSize: 11 }}>arXiv:1104.5087</div>
                   </td>
-                  <td>Table 5 · d=2–7 训练 → d=8–14 留出</td>
-                  <td className="mono">MAE {dada.holdout.uncalibrated_mae.toFixed(4)} · χ²/dof {dada.holdout.uncalibrated_chi2_per_dof.toFixed(1)}</td>
-                  <td className="mono" style={{ color: 'var(--status-pass)' }}>MAE {dada.holdout.calibrated_mae.toFixed(4)} · χ²/dof {dada.holdout.calibrated_chi2_per_dof.toFixed(2)}</td>
+                  <td>Table 5 · d=2–7 训练 (dof={dada.train.dof ?? 3}, χ²/dof={dada.train.calibrated_chi2_per_dof.toFixed(2)}) → d=8–14 留出（等效高斯模型）</td>
+                  <td className="mono">MAE {dada.holdout.uncalibrated_mae.toFixed(4)} · χ²/N {dada.holdout.uncalibrated_chi2_per_dof.toFixed(1)}</td>
+                  <td className="mono" style={{ color: dada.passed ? 'var(--status-pass)' : 'var(--status-fail)' }}>
+                    MAE {dada.holdout.calibrated_mae.toFixed(4)} · χ²/N {dada.holdout.calibrated_chi2_per_dof.toFixed(2)}
+                  </td>
                   <td className="mono">d=2..14 共 13 维实测</td>
                 </tr>
                 <tr>
@@ -552,9 +554,11 @@ function MultiDofPublishedCalibrationCard() {
                     <strong>频率箱 QFP · Lu 2018</strong>
                     <div className="mono" style={{ fontSize: 11 }}>arXiv:1712.03992</div>
                   </td>
-                  <td>标定 RF 调制深度 + 12.5 dB 插损链</td>
+                  <td>仅验 Hadamard（不含 Tritter）· 标定 RF 深度 + 12.5 dB 插损链</td>
                   <td className="mono">P_H={lu.observables.hadamard_success_ideal.toFixed(4)} · F={lu.observables.hadamard_fidelity_ideal.toFixed(5)}</td>
-                  <td className="mono" style={{ color: 'var(--status-pass)' }}>P_H={lu.observables.hadamard_success_calibrated.toFixed(4)} · F={lu.observables.hadamard_fidelity_calibrated.toFixed(6)}</td>
+                  <td className="mono" style={{ color: lu.passed ? 'var(--status-pass)' : 'var(--status-fail)' }}>
+                    P_H={lu.observables.hadamard_success_calibrated.toFixed(4)} · F={lu.observables.hadamard_fidelity_calibrated.toFixed(6)}
+                  </td>
                   <td className="mono">P_H=0.9739(3) · F=0.99998(3)</td>
                 </tr>
                 <tr>
@@ -562,20 +566,33 @@ function MultiDofPublishedCalibrationCard() {
                     <strong>CV EPR · Eberle 2013</strong>
                     <div className="mono" style={{ fontSize: 11 }}>arXiv:1305.3383</div>
                   </td>
-                  <td>实测效率 η={eberle.fitted_params.published_total_efficiency} 拟合 Duan → 零参数留出 Reid</td>
+                  <td>合成效率 η={eberle.fitted_params.published_total_efficiency}，反推内部压缩 {eberle.fitted_params.inferred_opo_squeezing_db} dB（对称模型）</td>
                   <td className="mono">Reid={eberle.holdout_observable.ideal_lossless.toFixed(5)}</td>
-                  <td className="mono" style={{ color: 'var(--status-pass)' }}>Reid={eberle.holdout_observable.predicted.toFixed(5)}（Δ={eberle.holdout_observable.abs_gap.toFixed(5)}）</td>
-                  <td className="mono">Reid=0.0309(2)</td>
+                  <td
+                    className="mono"
+                    style={{
+                      color: eberle.holdout_observable.within_paper_errorbar
+                        ? 'var(--status-pass)'
+                        : eberle.passed
+                          ? 'var(--status-warn)'
+                          : 'var(--status-fail)',
+                    }}
+                  >
+                    Reid={eberle.holdout_observable.predicted.toFixed(5)}（相对 {eberle.holdout_observable.rel_gap_pct.toFixed(2)}% · {eberle.holdout_observable.residual_sigma >= 0 ? '+' : ''}{eberle.holdout_observable.residual_sigma.toFixed(1)}σ）
+                  </td>
+                  <td className="mono">Reid(A|B)=0.0309(2)</td>
                 </tr>
                 <tr>
                   <td>
                     <strong>非高斯猫态 · Neergaard 2006</strong>
                     <div className="mono" style={{ fontSize: 11 }}>quant-ph/0602198</div>
                   </td>
-                  <td>Fig. 3a 标定触发本底 → Fig. 3b (η=0.64) 留出</td>
+                  <td>单模假设 2.4/3.0 dB（原文增益 1.8/2.3）· Fig. 3a 标定本底 → Fig. 3b 留出</td>
                   <td className="mono">W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_ideal.toFixed(4)}</td>
-                  <td className="mono" style={{ color: 'var(--status-pass)' }}>W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_cal.toFixed(4)} · F={nn.holdout_state_b.cat_fidelity_cal.toFixed(3)}</td>
-                  <td className="mono">W(0,0)=−0.040(14) · F=0.53</td>
+                  <td className="mono" style={{ color: nn.passed ? 'var(--status-pass)' : 'var(--status-fail)' }}>
+                    W(0,0)={nn.holdout_state_b.wigner_origin_hbar1_cal.toFixed(4)} · F(α=1.30)={nn.holdout_state_b.cat_fidelity_at_paper_alpha.toFixed(3)}（扫描最优 {nn.holdout_state_b.cat_fidelity_scan_opt.toFixed(3)}）
+                  </td>
+                  <td className="mono">W(0,0)=−0.040(14) · F(α=1.30)=0.53</td>
                 </tr>
               </tbody>
             </table>

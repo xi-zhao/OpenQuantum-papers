@@ -20,7 +20,10 @@ from liangguang.paths import published_source_dir
 from liangguang.physics.cv_gaussian import compile_and_simulate_cv_bench
 from liangguang.physics.engine import QuantumOpticsEngine
 from liangguang.physics.multidof_presets import MULTIDOF_PRESETS, epr_bench, landmark
-from liangguang.physics.nongaussian_cv import simulate_photon_subtraction
+from liangguang.physics.nongaussian_cv import (
+    _run_photon_subtraction_core,
+    qt as _ng_qt,
+)
 
 
 def _load_bundle() -> dict[str, Any]:
@@ -111,21 +114,36 @@ def calibrate_dada2011_oam_cglmp(
     ideal_preds = np.array([_cglmp_value(int(d), np.ones(int(d)), 1.0) for d in dims])
     cal_preds = np.array([predict(int(d), sigma_l, v0, bg) for d in dims])
 
-    def split_metrics(mask: np.ndarray) -> dict[str, Any]:
+    n_fitted_params = int(np.linalg.matrix_rank(fit.jac))
+
+    def split_metrics(mask: np.ndarray, fitted_k: int) -> dict[str, Any]:
         e = s_exp[mask]
         s = sigma[mask]
         p_id = ideal_preds[mask]
         p_cal = cal_preds[mask]
+        n_pts = int(len(e))
+        dof = max(1, n_pts - fitted_k)
+        chi2_id = float(np.sum(((p_id - e) / s) ** 2))
+        chi2_cal = float(np.sum(((p_cal - e) / s) ** 2))
         return {
             "dims": [int(d) for d in dims[mask]],
+            "n_points": n_pts,
+            "dof": dof,
             "uncalibrated_mae": round(float(np.mean(np.abs(p_id - e))), 5),
             "calibrated_mae": round(float(np.mean(np.abs(p_cal - e))), 5),
-            "uncalibrated_chi2_per_dof": round(float(np.mean(((p_id - e) / s) ** 2)), 3),
-            "calibrated_chi2_per_dof": round(float(np.mean(((p_cal - e) / s) ** 2)), 3),
+            "uncalibrated_chi2_per_dof": round(chi2_id / n_pts, 3),
+            "calibrated_chi2_per_dof": round(chi2_cal / dof, 3),
+            "calibrated_chi2_total": round(chi2_cal, 4),
         }
 
-    train_m = split_metrics(train_mask)
-    hold_m = split_metrics(hold_mask)
+    train_m = split_metrics(train_mask, fitted_k=n_fitted_params)
+    hold_m = split_metrics(hold_mask, fitted_k=0)
+    passed = bool(
+        fit.success
+        and hold_m["calibrated_mae"] < 0.12
+        and hold_m["calibrated_mae"] < hold_m["uncalibrated_mae"] * 0.15
+        and hold_m["calibrated_chi2_per_dof"] < 4.0
+    )
     points = [
         {
             "d": int(d),
@@ -152,6 +170,9 @@ def calibrate_dada2011_oam_cglmp(
             "dim_background_slope": round(bg, 5),
         },
         "converged": bool(fit.success),
+        "passed": passed,
+        "effective_model_note": "Effective 3-parameter Gaussian spiral model (not Dada 2011 integer-l Lorentzian gamma=7.58).",
+        "field_provenance": ds.get("field_provenance", {}),
         "train": train_m,
         "holdout": hold_m,
         "points": points,
@@ -159,7 +180,7 @@ def calibrate_dada2011_oam_cglmp(
 
 
 def calibrate_lu2018_qfp_freqbin() -> dict[str, Any]:
-    """Cross-verify Lu et al. PRL 2018 Frequency-Bin QFP Hadamard & Tritter + 12.5 dB hardware loss budget."""
+    """Cross-verify Lu et al. PRL 2018 Frequency-Bin QFP Hadamard gate + 12.5 dB hardware loss budget."""
     ds = _load_bundle()["datasets"]["lu2018_qfp_freqbin"]
     m = ds["measurements"]
 
@@ -169,13 +190,11 @@ def calibrate_lu2018_qfp_freqbin() -> dict[str, Any]:
     sim_fid = float(qfp["gate_fidelity"])
     sim_succ = float(qfp["success_probability"])
 
-    # Apply Lu et al.'s verbatim measured insertion loss budget: 2.8 (EOM1) + 4.7 (Shaper) + 2.8 (EOM2) + 2.2 (Fiber/PC) = 12.5 dB
     loss_sum_db = (
         2.0 * m["eom_loss_db_each"] + m["pulse_shaper_loss_db"] + m["fiber_and_pc_loss_db"]
     )
-    end_to_end_throughput = sim_succ * (10.0 ** (-loss_sum_db / 10.0))
+    end_to_end_throughput_ideal = sim_succ * (10.0 ** (-loss_sum_db / 10.0))
 
-    # Calibrate tiny RF modulation-depth offset to match measured P_H = 0.9739 while retaining F_H >= 0.9999
     def qfp_for_depth(depth: float) -> tuple[float, float]:
         b = MULTIDOF_PRESETS["dof_qfp_freq_hadamard"]["builder"]()
         for c in b.components:
@@ -193,6 +212,11 @@ def calibrate_lu2018_qfp_freqbin() -> dict[str, Any]:
     )
     cal_depth = float(fit.x[0])
     cal_fid, cal_succ = qfp_for_depth(cal_depth)
+    end_to_end_throughput = cal_succ * (10.0 ** (-loss_sum_db / 10.0))
+    f_gap = abs(cal_fid - m["hadamard_fidelity"])
+    p_gap = abs(cal_succ - m["hadamard_success"])
+    f_z = (cal_fid - m["hadamard_fidelity"]) / max(m["hadamard_fidelity_err"], 1e-12)
+    passed = bool(fit.success and f_gap < 0.0005 and p_gap < 0.001)
 
     return {
         "dataset_id": ds["id"],
@@ -201,35 +225,39 @@ def calibrate_lu2018_qfp_freqbin() -> dict[str, Any]:
         "citation": ds["citation"],
         "doi": ds["doi"],
         "arxiv_id": ds["arxiv_id"],
+        "validation_scope": "hadamard_only",
+        "tritter_validated": False,
+        "field_provenance": ds.get("field_provenance", {}),
         "fitted_params": {
             "nominal_rf_depth_rad": 0.8288,
             "calibrated_rf_depth_rad": round(cal_depth, 5),
             "hardware_insertion_loss_db": round(loss_sum_db, 2),
         },
         "converged": bool(fit.success),
+        "passed": passed,
         "observables": {
             "hadamard_fidelity_exp": m["hadamard_fidelity"],
             "hadamard_fidelity_err": m["hadamard_fidelity_err"],
             "hadamard_fidelity_ideal": round(sim_fid, 6),
             "hadamard_fidelity_calibrated": round(cal_fid, 6),
+            "hadamard_fidelity_z_sigma": round(f_z, 3),
             "hadamard_success_exp": m["hadamard_success"],
             "hadamard_success_err": m["hadamard_success_err"],
             "hadamard_success_ideal": round(sim_succ, 6),
             "hadamard_success_calibrated": round(cal_succ, 6),
-            "tritter_fidelity_exp": m["tritter_fidelity"],
-            "tritter_success_exp": m["tritter_success"],
+            "hadamard_theory_success_paper": m["hadamard_theory_success"],
             "end_to_end_throughput": round(end_to_end_throughput, 6),
+            "end_to_end_throughput_ideal": round(end_to_end_throughput_ideal, 6),
         },
-        "gap_pct": round(abs(cal_succ - m["hadamard_success"]) * 100.0, 4),
+        "gap_pct": round(f_gap * 100.0, 4),
     }
 
 
 def calibrate_eberle2013_cv_epr() -> dict[str, Any]:
-    """Use Eberle 2013 verbatim efficiency chain; fit squeezing to Duan 0.360, strictly predict HELD-OUT EPR-Reid 0.0309."""
+    """Use Eberle 2013 efficiency chain; fit symmetric internal squeezing to Duan 0.360, predict held-out Reid."""
     ds = _load_bundle()["datasets"]["eberle2013_cv_epr"]
     m = ds["measurements"]
 
-    # Verbatim component efficiency chain from Eberle et al. Opt. Express 2013 p. 11551
     eta_opo_avg = 0.5 * (m["eta_opo_1"] + m["eta_opo_2"])
     eta_ent_bs = m["entangling_bs_visibility"] ** 2
     eta_lock_avg = 1.0 - 0.5 * m["lock_tap_loss_one_arm"]
@@ -245,13 +273,10 @@ def calibrate_eberle2013_cv_epr() -> dict[str, Any]:
             c.params.update(quantum_efficiency=eta, electronic_noise_db=-120, n_samples=0)
         cv = compile_and_simulate_cv_bench(b).multidof["cv"]
         epr = cv["epr"]
-        # Our engine's duan_simon_normalized has threshold 2.0 (Var(X_A+X_B)/2 + Var(P_A-P_B)/2 < 2),
-        # whereas Eberle Eq. (1) uses threshold 4.0 (Var(X_A+X_B) + Var(P_A-P_B) < 4) => exact 2x factor!
         duan_eberle = 2.0 * float(epr["duan_simon_normalized"])
         reid = float(epr["reid_product"])
         return duan_eberle, reid
 
-    # Train: fit single parameter (OPO initial squeezing_db) to published Duan = 0.360 under published eta_total
     fit = least_squares(
         lambda x: np.array([simulate_epr(float(x[0]), eta_total)[0] - m["duan_inseparability"]]),
         x0=[14.0],
@@ -260,10 +285,13 @@ def calibrate_eberle2013_cv_epr() -> dict[str, Any]:
     )
     sq_db_fit = float(fit.x[0])
     duan_cal, reid_holdout_pred = simulate_epr(sq_db_fit, eta_total)
-    # Lossless ideal comparison at same squeezing
     duan_ideal, reid_ideal = simulate_epr(sq_db_fit, 1.0)
 
     reid_gap = abs(reid_holdout_pred - m["reid_epr_product"])
+    rel_gap_pct = (reid_gap / max(m["reid_epr_product"], 1e-12)) * 100.0
+    residual_sigma = (reid_holdout_pred - m["reid_epr_product"]) / max(m["reid_epr_product_err"], 1e-12)
+    within_paper_err = bool(abs(residual_sigma) <= 2.0)
+    within_eng_tol = bool(reid_gap < 0.005)
     return {
         "dataset_id": ds["id"],
         "dof": ds["dof"],
@@ -271,11 +299,14 @@ def calibrate_eberle2013_cv_epr() -> dict[str, Any]:
         "citation": ds["citation"],
         "doi": ds["doi"],
         "arxiv_id": ds["arxiv_id"],
+        "reid_direction": "symmetric_model (paper reports A|B)",
+        "field_provenance": ds.get("field_provenance", {}),
         "fitted_params": {
             "published_total_efficiency": round(eta_total, 5),
             "inferred_opo_squeezing_db": round(sq_db_fit, 3),
         },
         "converged": bool(fit.success),
+        "passed": bool(fit.success and within_eng_tol),
         "train_observable": {
             "name": "Duan 不可分判据 (阈值 < 4)",
             "experiment": m["duan_inseparability"],
@@ -290,22 +321,34 @@ def calibrate_eberle2013_cv_epr() -> dict[str, Any]:
             "ideal_lossless": round(reid_ideal, 5),
             "predicted": round(reid_holdout_pred, 5),
             "abs_gap": round(reid_gap, 5),
-            "gap_pct": round(reid_gap * 100.0, 3),
+            "rel_gap_pct": round(rel_gap_pct, 3),
+            "gap_pct": round(rel_gap_pct, 3),
+            "residual_sigma": round(residual_sigma, 3),
+            "within_paper_errorbar": within_paper_err,
+            "within_engineering_tolerance": within_eng_tol,
         },
     }
 
 
+def _fixed_alpha_odd_cat_fidelity(rho: np.ndarray, alpha_mag: float) -> float:
+    n_fock = rho.shape[0]
+    cat = (_ng_qt.coherent(n_fock, 1.0j * alpha_mag) - _ng_qt.coherent(n_fock, -1.0j * alpha_mag)).unit()
+    ket = np.asarray(cat.full(), dtype=np.complex128).ravel()
+    return float(np.clip(np.real(np.vdot(ket, rho @ ket)), 0.0, 1.0))
+
+
 def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
-    """Fit trigger false-click/mode impurity on Fig. 3a, strictly predict HELD-OUT Fig. 3b W(0,0) & cat fidelity."""
+    """Fit trigger false-click parameter on Fig. 3a, predict held-out Fig. 3b W(0,0) & fixed-alpha cat fidelity."""
     ds = _load_bundle()["datasets"]["neergaard2006_cat_state"]
     m = ds["measurements"]
+    assumptions = ds.get("model_assumptions", {})
+    tap_r = float(assumptions.get("tap_reflectivity_nominal", 0.05))
     st_a = m["state_a"]
     st_b = m["state_b"]
 
-    # Ideal prediction on held-out State b with published eta_out=0.64 only (no trigger impurity)
-    ideal_b = simulate_photon_subtraction(
+    ideal_b, _ = _run_photon_subtraction_core(
         squeezing_db=st_b["squeezing_db_nominal"],
-        tap_reflectivity=0.05,
+        tap_reflectivity=tap_r,
         subtract_photons=1,
         detector_mode="threshold",
         eta_out=st_b["eta_out"],
@@ -313,32 +356,38 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
     )
     ideal_b_w0_h1 = 2.0 * float(ideal_b["wigner_origin"])
 
-    # Fit single trigger false-click background parameter p_dark on Train State a (W_hbar1 = -0.028)
-    def eval_state(st: dict[str, Any], p_dark: float) -> dict[str, Any]:
-        res = simulate_photon_subtraction(
+    def eval_state(st: dict[str, Any], p_dark: float) -> tuple[dict[str, Any], np.ndarray]:
+        res, rho = _run_photon_subtraction_core(
             squeezing_db=st["squeezing_db_nominal"],
-            tap_reflectivity=0.05,
+            tap_reflectivity=tap_r,
             subtract_photons=1,
             detector_mode="threshold",
             eta_out=st["eta_out"],
             p_dark=p_dark,
         )
         res["wigner_origin_hbar1"] = 2.0 * float(res["wigner_origin"])
-        return res
+        assert rho is not None
+        return res, rho
 
     fit = least_squares(
-        lambda x: np.array([eval_state(st_a, float(x[0]))["wigner_origin_hbar1"] - st_a["wigner_origin_hbar1"]]),
+        lambda x: np.array([eval_state(st_a, float(x[0]))[0]["wigner_origin_hbar1"] - st_a["wigner_origin_hbar1"]]),
         x0=[0.002],
         bounds=([0.0], [0.05]),
         ftol=1e-7,
     )
     p_dark_fit = float(fit.x[0])
-    cal_a = eval_state(st_a, p_dark_fit)
-    cal_b = eval_state(st_b, p_dark_fit)
+    cal_a, rho_a = eval_state(st_a, p_dark_fit)
+    cal_b, rho_b = eval_state(st_b, p_dark_fit)
+
+    f_a_paper = _fixed_alpha_odd_cat_fidelity(rho_a, float(st_a["cat_alpha"]))
+    f_b_paper = _fixed_alpha_odd_cat_fidelity(rho_b, float(st_b["cat_alpha"]))
 
     gap_b = abs(cal_b["wigner_origin_hbar1"] - st_b["wigner_origin_hbar1"])
     ideal_gap_b = abs(ideal_b_w0_h1 - st_b["wigner_origin_hbar1"])
     within_1sigma = gap_b <= st_b["wigner_origin_hbar1_err"]
+    w_z_sigma = (cal_b["wigner_origin_hbar1"] - st_b["wigner_origin_hbar1"]) / max(
+        st_b["wigner_origin_hbar1_err"], 1e-12
+    )
 
     return {
         "dataset_id": ds["id"],
@@ -348,29 +397,41 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
         "doi": ds["doi"],
         "arxiv_id": ds["arxiv_id"],
         "convention_note": ds["convention_note"],
+        "field_provenance": ds.get("field_provenance", {}),
+        "model_assumptions": assumptions,
         "fitted_params": {
             "trigger_false_click_prob": round(p_dark_fit, 6),
             "published_eta_out_a": st_a["eta_out"],
             "published_eta_out_b": st_b["eta_out"],
         },
         "converged": bool(fit.success),
+        "passed": bool(fit.success and within_1sigma),
         "train_state_a": {
+            "paper_cat_alpha": st_a["cat_alpha"],
             "wigner_origin_hbar1_exp": st_a["wigner_origin_hbar1"],
             "wigner_origin_hbar1_err": st_a["wigner_origin_hbar1_err"],
             "wigner_origin_hbar1_cal": round(cal_a["wigner_origin_hbar1"], 5),
             "cat_fidelity_exp": st_a["cat_fidelity"],
-            "cat_fidelity_cal": round(float(cal_a["best_cat_fidelity"]), 4),
+            "cat_fidelity_at_paper_alpha": round(f_a_paper, 4),
+            "cat_fidelity_scan_opt": round(float(cal_a["best_cat_fidelity"]), 4),
+            "best_cat_alpha_scan": round(float(cal_a["best_cat_alpha"]), 4),
+            "cat_fidelity_cal": round(f_a_paper, 4),
         },
         "holdout_state_b": {
+            "paper_cat_alpha": st_b["cat_alpha"],
             "wigner_origin_hbar1_exp": st_b["wigner_origin_hbar1"],
             "wigner_origin_hbar1_err": st_b["wigner_origin_hbar1_err"],
             "wigner_origin_hbar1_ideal": round(ideal_b_w0_h1, 5),
             "wigner_origin_hbar1_cal": round(cal_b["wigner_origin_hbar1"], 5),
+            "wigner_z_sigma": round(w_z_sigma, 3),
             "ideal_abs_gap": round(ideal_gap_b, 5),
             "calibrated_abs_gap": round(gap_b, 5),
             "within_1sigma": bool(within_1sigma),
             "cat_fidelity_exp": st_b["cat_fidelity"],
-            "cat_fidelity_cal": round(float(cal_b["best_cat_fidelity"]), 4),
+            "cat_fidelity_at_paper_alpha": round(f_b_paper, 4),
+            "cat_fidelity_scan_opt": round(float(cal_b["best_cat_fidelity"]), 4),
+            "best_cat_alpha_scan": round(float(cal_b["best_cat_alpha"]), 4),
+            "cat_fidelity_cal": round(f_b_paper, 4),
         },
     }
 
