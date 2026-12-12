@@ -3,6 +3,7 @@
 import csv
 import json
 import shutil
+from datetime import timedelta
 from pathlib import Path
 
 import numpy as np
@@ -18,8 +19,20 @@ from liangguang.phase2 import (
     validate_phase2_intake,
 )
 from liangguang.phase2.adjudicate import CONFIRMED, INSTRUMENT, NULL, VIOLATION
-from liangguang.phase2.intake import BG, CONF, FIELDS, INV, PILOT, PORT, csv_text
-from liangguang.phase2.seal import MANIFEST, RECEIPT, SCHEDULE
+from liangguang.phase2.intake import (
+    BG,
+    CONF,
+    FIELDS,
+    INV,
+    MEASURED,
+    PILOT,
+    PORT,
+    SYNTH,
+    csv_text,
+    serialized,
+    timestamp,
+)
+from liangguang.phase2.seal import MANIFEST, RECEIPT, SCHEDULE, commitment
 
 
 def load(root, name):
@@ -314,3 +327,87 @@ def test_seal_recomputes_pilot_and_checks_inventory(pack):
     run_phase2_pilot(pack)
     with pytest.raises(ValueError, match="incompatible with inventory"):
         create_sealed_preregistration(pack)
+
+
+def _resign_manifest(pack, **updates):
+    sealed = json.loads((pack / MANIFEST).read_bytes())
+    sealed.update(updates)
+    digest_hex = commitment(sealed)
+    sealed["seal_sha256"] = digest_hex
+    (pack / MANIFEST).write_text(serialized(sealed))
+    (pack / RECEIPT).write_text(digest_hex + "\n")
+
+
+def _repopulate_confirmation(pack, saved_conf, sealed):
+    t0 = timestamp(sealed["sealed_at_utc"])
+    sched = load(pack, SCHEDULE)
+    by_slot = {
+        (r["rebuild_id"], r["arm_label"], r["input_label"]): r for r in saved_conf
+    }
+    rows = []
+    for idx, job in enumerate(sched):
+        row = dict(by_slot[(job["rebuild_id"], job["arm_label"], job["input_label"])])
+        row["acquisition_order"] = job["acquisition_order"]
+        row["timestamp"] = (t0 + timedelta(seconds=(idx + 1) * 100)).isoformat()
+        rows.append(row)
+    save(pack, CONF, rows)
+
+
+def test_forged_manifest_origin_and_invalid_origin_cannot_promote(pack):
+    _resign_manifest(pack, data_origin=MEASURED, dry_run_only=False)
+    r = adjudicate_phase2_confirmation(pack)
+    assert r["verdict"] == VIOLATION and "seal_tampered" in r["violations"]
+    assert r["data_origin"] == SYNTH and r["dry_run_only"] is True
+    assert r["verdict_scope"] == "dry_run_protocol_verification_only"
+
+    _resign_manifest(pack, data_origin=SYNTH, dry_run_only=False)
+    r_flag = adjudicate_phase2_confirmation(pack)
+    assert r_flag["verdict"] == VIOLATION and "seal_tampered" in r_flag["violations"]
+    assert r_flag["dry_run_only"] is True
+
+    _resign_manifest(pack, data_origin="corrupted_origin", dry_run_only=True)
+    r_bad = adjudicate_phase2_confirmation(pack)
+    assert r_bad["verdict"] == VIOLATION and "seal_tampered" in r_bad["violations"]
+    assert r_bad["dry_run_only"] is True
+    assert r_bad["verdict_scope"] != "partner_lab_confirmation"
+
+    _resign_manifest(
+        pack, data_origin=SYNTH, dry_run_only=True, required_confirmation_rebuilds=1
+    )
+    r_req = adjudicate_phase2_confirmation(pack)
+    assert r_req["verdict"] == VIOLATION and "seal_tampered" in r_req["violations"]
+
+
+def test_forged_manifest_cannot_bypass_unready_pilot_without_trusted_digest(pack):
+    saved_conf = load(pack, CONF)
+    unseal_fixture(pack)
+    rows = load(pack, PILOT)
+    for row in rows:
+        if row["split"] == "pilot_holdout":
+            row["apd_2"] = str(int(row["apd_2"]) // 2)
+    save(pack, PILOT, rows)
+    report = run_phase2_pilot(pack)
+    assert not report["pilot_gate_passed"]
+    sealed = create_sealed_preregistration(pack, allow_unready_pilot=True, seed=42)
+    _repopulate_confirmation(pack, saved_conf, sealed)
+    assert adjudicate_phase2_confirmation(pack)["verdict"] == NULL
+
+    _resign_manifest(pack, pilot_gate_overridden=False)
+    r = adjudicate_phase2_confirmation(pack)
+    assert r["verdict"] == VIOLATION and "seal_tampered" in r["violations"]
+
+
+def test_consistent_measured_pack_receives_partner_lab_confirmation(pack):
+    saved_conf = load(pack, CONF)
+    unseal_fixture(pack)
+    inv = json.loads((pack / INV).read_bytes())
+    inv.update(data_origin=MEASURED, dry_run_only=False)
+    (pack / INV).write_text(serialized(inv))
+    pr = run_phase2_pilot(pack)
+    assert pr["pilot_gate_passed"] and pr["data_origin"] == MEASURED
+    sealed = create_sealed_preregistration(pack, seed=42)
+    _repopulate_confirmation(pack, saved_conf, sealed)
+    r = adjudicate_phase2_confirmation(pack, trusted_digest=sealed["seal_sha256"])
+    assert r["verdict"] == CONFIRMED and not r["violations"]
+    assert r["data_origin"] == MEASURED and r["dry_run_only"] is False
+    assert r["verdict_scope"] == "partner_lab_confirmation"

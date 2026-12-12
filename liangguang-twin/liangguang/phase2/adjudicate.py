@@ -13,6 +13,7 @@ from .intake import (
     CONF,
     INV,
     MEASURED,
+    ORIGINS,
     SYNTH,
     atomic_write,
     digest,
@@ -229,29 +230,24 @@ def _audit(root, report, trusted_digest):
         raw = (root / MANIFEST).read_bytes()
         sealed = json.loads(raw)
         expected = commitment(sealed)
+        origin = sealed["data_origin"]
+        dry_run = sealed["dry_run_only"]
+        overridden = sealed["pilot_gate_overridden"]
         if (
             raw != serialized(sealed).encode()
             or sealed["seal_sha256"] != expected
             or (root / RECEIPT).read_bytes() != (expected + "\n").encode()
-            or trusted_digest is not None
-            and expected != trusted_digest
+            or (trusted_digest is not None and expected != trusted_digest)
+            or origin not in ORIGINS
+            or type(dry_run) is not bool
+            or dry_run != (origin != MEASURED)
+            or type(overridden) is not bool
+            or (overridden and origin != SYNTH)
         ):
             raise ValueError("manifest or receipt differs from commitment")
     except (KeyError, TypeError, AttributeError, ValueError, OSError) as exc:
         report.update(violations=["seal_tampered"], details=[str(exc)])
         return
-    report.update(
-        data_origin=sealed["data_origin"],
-        dry_run_only=sealed["data_origin"] != MEASURED,
-        verdict_scope="dry_run_protocol_verification_only"
-        if sealed["data_origin"] == SYNTH
-        else "partner_lab_confirmation",
-        seal_sha256=expected,
-        external_commitment_verified=trusted_digest is not None,
-        target_min_improvement=sealed["target_min_improvement"],
-        required_confirmation_rebuilds=sealed["required_confirmation_rebuilds"],
-        pilot_gate_overridden=sealed["pilot_gate_overridden"],
-    )
     data = validate_phase2_intake(
         root, require_confirmation=True, sealed_manifest=sealed
     )
@@ -262,11 +258,83 @@ def _audit(root, report, trusted_digest):
         if data.file_hashes.get(k) != v
     ]
     pilot_report = root / "pilot_report.json"
-    if (
-        not pilot_report.is_file()
-        or digest(pilot_report.read_bytes()) != sealed["pilot_report_sha256"]
-    ):
+    pilot_payload = None
+    if not pilot_report.is_file():
         modified.append(pilot_report.name)
+    else:
+        pilot_raw = pilot_report.read_bytes()
+        if digest(pilot_raw) != sealed["pilot_report_sha256"]:
+            modified.append(pilot_report.name)
+        else:
+            try:
+                parsed = json.loads(pilot_raw)
+                if not isinstance(parsed, dict):
+                    raise ValueError("pilot_report.json must be a JSON object")
+                pilot_payload = parsed
+            except (ValueError, TypeError):
+                modified.append(pilot_report.name)
+    mismatch = []
+    inv_origin = (
+        data.inventory.get("data_origin") if isinstance(data.inventory, dict) else None
+    )
+    if inv_origin is not None and inv_origin != origin:
+        mismatch.append(
+            f"manifest data_origin ({origin}) differs from inventory.json ({inv_origin})"
+        )
+    pilot_origin = (
+        pilot_payload.get("data_origin") if pilot_payload is not None else None
+    )
+    if pilot_payload is not None:
+        if pilot_origin != origin or pilot_payload.get("dry_run_only") is not dry_run:
+            mismatch.append(
+                f"manifest provenance differs from pilot_report.json ({pilot_origin})"
+            )
+        gate_passed = pilot_payload.get("pilot_gate_passed")
+        if type(gate_passed) is not bool or overridden != (not gate_passed):
+            mismatch.append(
+                "manifest pilot_gate_overridden disagrees with pilot_report.json"
+            )
+        if (
+            pilot_payload.get("required_confirmation_rebuilds")
+            != sealed["required_confirmation_rebuilds"]
+        ):
+            mismatch.append(
+                "manifest required_confirmation_rebuilds disagrees with pilot_report.json"
+            )
+        if pilot_payload.get("file_hashes") != sealed["pilot_file_hashes"]:
+            mismatch.append(
+                "manifest pilot_file_hashes disagrees with pilot_report.json"
+            )
+    if SYNTH in (origin, inv_origin, pilot_origin):
+        effective_origin = SYNTH
+        effective_scope = "dry_run_protocol_verification_only"
+        effective_dry_run = True
+    elif (
+        origin == MEASURED
+        and inv_origin == MEASURED
+        and pilot_origin == MEASURED
+        and not mismatch
+    ):
+        effective_origin = MEASURED
+        effective_scope = "partner_lab_confirmation"
+        effective_dry_run = False
+    else:
+        effective_origin = None
+        effective_scope = "unverified_protocol"
+        effective_dry_run = True
+    report.update(
+        data_origin=effective_origin,
+        dry_run_only=effective_dry_run,
+        verdict_scope=effective_scope,
+        seal_sha256=expected,
+        external_commitment_verified=trusted_digest is not None,
+        target_min_improvement=sealed["target_min_improvement"],
+        required_confirmation_rebuilds=sealed["required_confirmation_rebuilds"],
+        pilot_gate_overridden=overridden,
+    )
+    if mismatch:
+        report["violations"].append("seal_tampered")
+        report["details"].extend(mismatch)
     if modified:
         report["violations"].append("pilot_modified_after_seal")
         report["details"].extend(modified)
