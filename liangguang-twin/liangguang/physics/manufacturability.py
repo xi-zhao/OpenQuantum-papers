@@ -178,7 +178,11 @@ def _discrete_opl(bench, layout):
 
     width = bin_width_ps(bench)
     clock_errors = {
-        c.id: C_UM_PS * (c.params.get("delay_ps", 1000.0) - width * c.params.get("delay_bins", 1))
+        c.id: (
+            0.0
+            if "delay_ns" in c.params and int(c.params.get("delay_bins", 1)) == 0
+            else C_UM_PS * (c.params.get("delay_ps", 1000.0) - width * c.params.get("delay_bins", 1))
+        )
         for c in bench.components
         if c.type == ComponentType.DELAY_LINE
     }

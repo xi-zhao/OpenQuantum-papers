@@ -361,14 +361,31 @@ export function NonGaussianPanel({ ng }: { ng: NonGaussianCVReadout }) {
 }
 
 export function FeedForwardPanel({ ff }: { ff: FeedForwardSummary }) {
+  const ready = ff.bench_ready !== false;
   return (
     <section className="section-block">
       <div className="section-title">
         <span>主动经典前馈与因果时序</span>
-        <span className={ff.causal_on_time && ff.enabled ? 'pill ok' : 'pill warn'}>
-          {!ff.enabled ? '前馈已关闭' : ff.causal_on_time ? '准时前馈' : '超延迟因果失效'}
+        <span className={ready && ff.causal_on_time && ff.enabled ? 'pill ok' : 'pill warn'}>
+          {!ready
+            ? '光路不完整（协议门控未通过）'
+            : !ff.enabled
+              ? '前馈已关闭'
+              : ff.causal_on_time
+                ? '准时前馈（协议参照）'
+                : '超延迟因果失效'}
         </span>
       </div>
+      {ff.evaluation_scope === 'bench_gated_protocol' && (
+        <small>理想协议量子仪器参照（受台面连通性与触发信号门控，非多光子干涉直算）。</small>
+      )}
+      {!ready && ff.bench_diagnostics && ff.bench_diagnostics.length > 0 && (
+        <ul className="note-list">
+          {ff.bench_diagnostics.map((d) => (
+            <li key={d}>{d}</li>
+          ))}
+        </ul>
+      )}
       <Metric label="光纤延迟缓冲" value={ff.fiber_buffer_delay_ns} unit=" ns" />
       <Metric label="电学响应总延迟" value={ff.electronic_latency_ns} unit=" ns" />
       <Metric label="因果时间余量" value={ff.timing_margin_ns} unit=" ns" />

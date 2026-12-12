@@ -272,6 +272,11 @@ export interface FeedForwardSummary {
   rule_id: string;
   enabled: boolean;
   causal_on_time: boolean;
+  evaluation_scope?: 'ideal_protocol' | 'bench_gated_protocol';
+  bench_ready?: boolean;
+  bench_diagnostics?: string[];
+  resolved_buffer_id?: string | null;
+  stage_causal_margins_ns?: number[] | null;
   electronic_latency_ns: number;
   fiber_buffer_delay_ns: number;
   timing_margin_ns: number;
