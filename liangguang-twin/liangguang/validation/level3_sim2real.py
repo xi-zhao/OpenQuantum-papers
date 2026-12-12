@@ -510,9 +510,9 @@ def _eval_s3_8_lu2018_qfp() -> dict[str, Any]:
         "citation": "Lu et al., PRL 120, 030502 (2018) [arXiv:1712.03992]",
         "evidence_type": "published_source_data",
         "evidence_label_zh": "公开 arXiv 实测标定",
-        "source_reference_detail": "1545.04 nm 频率箱 Hadamard 门实测 F=0.99998(3)、P=0.9739(3) 与 12.5 dB 插损预算。",
+        "source_reference_detail": "1545.04 nm 频率箱 Hadamard 门实测 F=0.99998(3)、P=0.9739(3) 与 12.5 dB 插损预算（本项仅验 Hadamard，不含 Tritter）。",
         "unit": "fidelity",
-        "observable": "频率箱 Hadamard 门保真度 F_H（标定 RF 深度后）",
+        "observable": "频率箱 Hadamard 门保真度 F_H（标定 RF 深度后，不含 Tritter）",
         "hardware_profile": "rf_depth_and_12p5db_loss",
         "published_exp": obs["hadamard_fidelity_exp"],
         "published_err": obs["hadamard_fidelity_err"],
@@ -523,8 +523,9 @@ def _eval_s3_8_lu2018_qfp() -> dict[str, Any]:
         "calibrated_gap_pct": round(f_gap * 100.0, 4),
         "passed": bool(fit["converged"] and f_gap < 0.0005 and p_gap < 0.001),
         "note": (
-            f"标定 RF 调制深度 {fit['fitted_params']['calibrated_rf_depth_rad']:.5f} rad 后，"
-            f"P_H={obs['hadamard_success_calibrated']:.4f}（实测 0.9739），留出 F_H={obs['hadamard_fidelity_calibrated']:.6f}（实测 0.99998(3)）。"
+            f"仅验 Hadamard 门：标定 RF 调制深度 {fit['fitted_params']['calibrated_rf_depth_rad']:.5f} rad 后，"
+            f"P_H={obs['hadamard_success_calibrated']:.4f}（拟合 1 自由度），交叉检查 F_H={obs['hadamard_fidelity_calibrated']:.6f}"
+            f"（实测 0.99998(3)，{obs['hadamard_fidelity_z_sigma']:+.2f}σ）。"
         ),
     }
 
@@ -549,12 +550,15 @@ def _eval_s3_9_eberle2013_cv_epr() -> dict[str, Any]:
         "ideal_twin": hold["ideal_lossless"],
         "calibrated_twin_mean": hold["predicted"],
         "calibrated_twin_std": 0.0,
-        "ideal_gap_pct": round(abs(hold["ideal_lossless"] - hold["experiment"]) * 100.0, 3),
-        "calibrated_gap_pct": hold["gap_pct"],
-        "passed": bool(fit["converged"] and hold["abs_gap"] < 0.005),
+        "ideal_gap_pct": round(abs(hold["ideal_lossless"] - hold["experiment"]) / hold["experiment"] * 100.0, 3),
+        "calibrated_gap_pct": hold["rel_gap_pct"],
+        "residual_sigma": hold["residual_sigma"],
+        "within_paper_errorbar": hold["within_paper_errorbar"],
+        "passed": bool(fit["converged"] and hold["within_engineering_tolerance"]),
         "note": (
-            f"实测效率链 η={fit['fitted_params']['published_total_efficiency']:.4f}，零参数留出预测 "
-            f"EPR-Reid={hold['predicted']:.5f}（实测 0.0309(2)，偏差仅 {hold['abs_gap']:.5f}）。"
+            f"合成效率链 η={fit['fitted_params']['published_total_efficiency']:.4f}，反推等效内部压缩 "
+            f"{fit['fitted_params']['inferred_opo_squeezing_db']:.2f} dB；对称模型零参数预测 Reid={hold['predicted']:.5f}"
+            f"（论文 A|B 实测 0.0309(2)，相对偏差 {hold['rel_gap_pct']:.2f}% / {hold['residual_sigma']:+.2f}σ，通过工程容限 <0.005 但超出论文误差条）。"
         ),
     }
 
@@ -583,8 +587,9 @@ def _eval_s3_10_neergaard2006_cat() -> dict[str, Any]:
         "calibrated_gap_pct": round(hold["calibrated_abs_gap"] / (1.0 / math.pi) * 100.0, 3),
         "passed": bool(fit["converged"] and hold["within_1sigma"]),
         "note": (
-            f"Fig. 3a 标定 p_dark={fit['fitted_params']['trigger_false_click_prob']:.6f}，留出 Fig. 3b 预测 "
-            f"W(0,0)={hold['wigner_origin_hbar1_cal']:.4f}（实测 -0.040(14)，落入 1σ），猫态保真度 {hold['cat_fidelity_cal']:.4f}（实测 0.53）。"
+            f"在单模假设（2.4/3.0 dB、R=0.05）下由 Fig. 3a 标定等效本底 p_dark={fit['fitted_params']['trigger_false_click_prob']:.6f}，"
+            f"留出 Fig. 3b 预测 W(0,0)={hold['wigner_origin_hbar1_cal']:.4f}（实测 -0.040(14)，{hold['wigner_z_sigma']:+.2f}σ 落入 1σ）；"
+            f"固定论文 α=1.30 保真度 F={hold['cat_fidelity_at_paper_alpha']:.4f}（扫描最优 α={hold['best_cat_alpha_scan']:.3f} 得 {hold['cat_fidelity_scan_opt']:.4f}，实测 0.53）。"
         ),
     }
 
@@ -607,7 +612,8 @@ def run_level3_sim2real_validation() -> dict[str, Any]:
         _eval_s3_10_neergaard2006_cat(),
     ]
     passed_count = sum(1 for c in checks if c["passed"])
-    mean_gap_pct = float(np.mean([c["calibrated_gap_pct"] for c in checks if c["evidence_type"] == "published_experiment"]))
+    pub_exp_checks = [c for c in checks if c["evidence_type"] == "published_experiment"]
+    mean_gap_pct = float(np.mean([c["calibrated_gap_pct"] for c in pub_exp_checks]))
 
     # Quick self-test of collaborator lab System-ID calibrator on 3-step QW
     demo_qw = preset_quantum_walk_3step()
@@ -625,6 +631,7 @@ def run_level3_sim2real_validation() -> dict[str, Any]:
         "total_count": len(checks),
         "all_passed": passed_count == len(checks),
         "published_exp_mean_gap_pct": round(mean_gap_pct, 3),
+        "published_exp_mean_gap_members": [c["id"] for c in pub_exp_checks],
         "synthetic_system_id_holdout_tvd_pct": next(c["calibrated_gap_pct"] for c in checks
                                                   if c["evidence_type"] == "synthetic_self_benchmark"),
         "mean_sim2real_gap_pct": round(mean_gap_pct, 3),

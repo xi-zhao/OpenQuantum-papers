@@ -56,7 +56,8 @@ def test_lu2018_qfp_and_eberle2013_cv_and_neergaard2006_cat():
     assert nn["converged"] is True
     assert nn["holdout_state_b"]["within_1sigma"] is True
     assert nn["holdout_state_b"]["calibrated_abs_gap"] < nn["holdout_state_b"]["ideal_abs_gap"]
-    assert abs(nn["holdout_state_b"]["cat_fidelity_cal"] - 0.53) < 0.05
+    assert nn["holdout_state_b"]["cat_fidelity_at_paper_alpha"] == pytest.approx(0.4746, abs=0.005)
+    assert nn["holdout_state_b"]["cat_fidelity_scan_opt"] == pytest.approx(0.5503, abs=0.005)
 
 
 def test_multidof_calibration_rest_api_and_mcp(tmp_path):

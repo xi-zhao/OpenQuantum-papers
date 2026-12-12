@@ -1,6 +1,6 @@
 {
-  "schema_version": 1,
-  "provenance_note": "All experimental values and uncertainties transcribed verbatim from primary arXiv LaTeX sources fetched directly from arxiv.org/e-print.",
+  "schema_version": 2,
+  "provenance_note": "Experimental measurements and uncertainties are transcribed from primary arXiv sources; derived quantities and model_assumption inputs (such as nominal squeezing_db and tap_reflectivity where only OPO parametric gain is reported) are tagged per field in field_provenance.",
   "datasets": {
     "dada2011_oam_cglmp": {
       "id": "dada2011_oam_cglmp",
@@ -10,6 +10,14 @@
       "doi": "10.1038/nphys1996",
       "arxiv_id": "1104.5087",
       "source_tex": "combo2.tex (Tables 1, 3, 4, 5)",
+      "paper_lorentzian_gamma": 7.58,
+      "field_provenance": {
+        "table1_theory_me": "derived_theory",
+        "table3_concentrated_all_p": "measured",
+        "table4_p0_only": "measured",
+        "table5_unconcentrated_all_p": "measured",
+        "paper_lorentzian_gamma": "measured"
+      },
       "train_dims": [2, 3, 4, 5, 6, 7],
       "holdout_dims": [8, 9, 10, 11, 12, 13, 14],
       "tables": {
@@ -78,11 +86,25 @@
     "lu2018_qfp_freqbin": {
       "id": "lu2018_qfp_freqbin",
       "dof": "freq",
-      "title": "Lu et al. · 频率箱量子频率处理器 (Hadamard & Tritter)",
+      "title": "Lu et al. · 频率箱量子频率处理器 (Hadamard 门单参交叉检查)",
       "citation": "H.-H. Lu, J. M. Lukens, N. A. Peters, O. D. Odele, D. E. Leaird, A. M. Weiner, and P. Lougovski, Phys. Rev. Lett. 120, 030502 (2018)",
       "doi": "10.1103/PhysRevLett.120.030502",
       "arxiv_id": "1712.03992",
       "source_tex": "main.tex (Abstract, Results, Appendix B)",
+      "validation_scope": "hadamard_only",
+      "field_provenance": {
+        "wavelength_nm": "measured",
+        "rf_spacing_ghz": "measured",
+        "hadamard_fidelity": "measured",
+        "hadamard_success": "measured",
+        "hadamard_theory_success": "derived_theory",
+        "tritter_fidelity": "measured_unvalidated_in_s3_8",
+        "tritter_success": "measured_unvalidated_in_s3_8",
+        "total_insertion_loss_db": "measured",
+        "eom_loss_db_each": "measured",
+        "pulse_shaper_loss_db": "measured",
+        "fiber_and_pc_loss_db": "derived"
+      },
       "measurements": {
         "wavelength_nm": 1545.04,
         "rf_spacing_ghz": 25.0,
@@ -110,6 +132,20 @@
       "doi": "10.1364/OE.21.011546",
       "arxiv_id": "1305.3383",
       "source_tex": "1550sclass-arxiv.tex (Results & Conclusion)",
+      "reid_direction": "A_given_B",
+      "field_provenance": {
+        "wavelength_nm": "measured",
+        "duan_inseparability": "measured",
+        "reid_epr_product": "measured",
+        "eta_opo_1": "measured",
+        "eta_opo_2": "measured",
+        "entangling_bs_visibility": "measured",
+        "lock_tap_loss_one_arm": "measured",
+        "homodyne_visibility": "measured",
+        "photodiode_qe": "measured",
+        "propagation_loss": "measured",
+        "published_total_efficiency": "derived"
+      },
       "measurements": {
         "wavelength_nm": 1550.0,
         "duan_inseparability": 0.360,
@@ -139,6 +175,26 @@
       "arxiv_id": "quant-ph/0602198",
       "source_tex": "oddphotonsgeneration.tex (Fig. 3 & Results)",
       "convention_note": "Paper reports W(0,0) in hbar=1 (vacuum W=1/pi); LiangGuang hbar=2 uses W_hbar2 = 0.5 * W_hbar1.",
+      "field_provenance": {
+        "eta_opo": "measured",
+        "eta_prop": "measured",
+        "eta_hom": "measured",
+        "eta_detector_corrected": "measured",
+        "eta_overall_propagation": "measured",
+        "opo_parametric_gain": "measured",
+        "eta_out": "measured",
+        "wigner_origin_hbar1": "measured",
+        "cat_fidelity": "measured",
+        "cat_alpha": "measured",
+        "squeezing_db_nominal": "model_assumption",
+        "tap_reflectivity_nominal": "model_assumption"
+      },
+      "model_assumptions": {
+        "tap_reflectivity_nominal": 0.05,
+        "state_a_squeezing_db": 2.4,
+        "state_b_squeezing_db": 3.0,
+        "note": "Paper reports CW OPO parametric gains 1.8 and 2.3 and 3%-7% tap range; 2.4/3.0 dB and R=0.05 are single-mode model assumptions."
+      },
       "measurements": {
         "eta_opo": 0.86,
         "eta_prop": 0.88,
@@ -146,7 +202,8 @@
         "eta_detector_corrected": 0.85,
         "eta_overall_propagation": 0.66,
         "state_a": {
-          "label": "Fig. 3a (lower squeezing)",
+          "label": "Fig. 3a (OPO gain 1.8)",
+          "opo_parametric_gain": 1.8,
           "squeezing_db_nominal": 2.4,
           "eta_out": 0.66,
           "wigner_origin_hbar1": -0.028,
@@ -155,7 +212,8 @@
           "cat_alpha": 1.05
         },
         "state_b": {
-          "label": "Fig. 3b (higher squeezing, held-out)",
+          "label": "Fig. 3b (OPO gain 2.3, held-out)",
+          "opo_parametric_gain": 2.3,
           "squeezing_db_nominal": 3.0,
           "eta_out": 0.64,
           "wigner_origin_hbar1": -0.040,
