@@ -300,7 +300,7 @@ export interface FeedForwardSummary {
 }
 export interface NonGaussianModeCompare {
   p_herald: number;
-  wigner_origin: number;
+  wigner_origin: number | null;
   best_cat_fidelity: number;
   best_cat_alpha: number;
 }
@@ -321,9 +321,11 @@ export interface NonGaussianCVReadout {
   cat_parity: 'odd' | 'even';
   best_cat_fidelity: number;
   best_cat_alpha: number;
-  wigner_origin: number;
-  wigner_min: number;
-  wigner_max: number;
+  herald_event_defined?: boolean;
+  diagnostics?: string[];
+  wigner_origin: number | null;
+  wigner_min: number | null;
+  wigner_max: number | null;
   wigner_negativity_volume: number;
   wigner_is_nonclassical: boolean;
   wigner_grid?: {

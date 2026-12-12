@@ -208,6 +208,7 @@ class QuantumOpticsEngine:
                     seed=seed,
                     integration_time_s=integration_time_s,
                     deterministic_counts=deterministic_counts,
+                    blocked_incidence=blocked_incidence,
                 )
             else:
                 from .cv_gaussian import compile_and_simulate_cv_bench
