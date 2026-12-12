@@ -77,3 +77,66 @@ def test_level3_summary_declares_mean_gap_members():
     assert len(l3["published_exp_mean_gap_members"]) == 3
     eberle = next(c for c in l3["checks"] if c["id"] == "S3-9-Eberle2013-CV-EPR")
     assert eberle["calibrated_gap_pct"] == pytest.approx(4.529, abs=0.05)
+
+
+def test_neergaard_single_source_assumptions_and_provenance(monkeypatch):
+    import copy
+    import liangguang.physics.multidof_calibration as mc
+
+    bundle = json.loads(
+        (published_source_dir() / "multidof_published_benchmarks.json").read_text(encoding="utf-8")
+    )
+    nn = bundle["datasets"]["neergaard2006_cat_state"]
+    assert "squeezing_db_nominal" not in nn["measurements"]["state_a"]
+    assert "squeezing_db_nominal" not in nn["measurements"]["state_b"]
+    assert nn["field_provenance"]["state_b.eta_out"] == "derived_dark_corrected"
+
+    base = mc.calibrate_neergaard2006_cat_state()
+    assert base["gate_scope"] == "wigner_origin_1sigma_only"
+    assert base["holdout_state_b"]["cat_fidelity_within_tol"] is False
+
+    mutated = copy.deepcopy(bundle)
+    mutated["datasets"]["neergaard2006_cat_state"]["model_assumptions"]["state_b_squeezing_db"] = 2.0
+    monkeypatch.setattr(mc, "_load_bundle", lambda: mutated)
+    res_mut = mc.calibrate_neergaard2006_cat_state()
+    assert res_mut["model_assumptions"]["state_b_squeezing_db"] == 2.0
+    assert abs(
+        res_mut["holdout_state_b"]["wigner_origin_hbar1_cal"]
+        - base["holdout_state_b"]["wigner_origin_hbar1_cal"]
+    ) > 0.01
+
+
+def test_validation_markdown_exposes_s3_members_eberle_sigma_and_dynamic_neergaard_note(monkeypatch):
+    import copy
+    import liangguang.physics.multidof_calibration as mc
+    from liangguang.validation.level3_sim2real import _eval_s3_10_neergaard2006_cat
+    from liangguang.validation.runner import generate_markdown_report
+
+    bundle = json.loads(
+        (published_source_dir() / "multidof_published_benchmarks.json").read_text(encoding="utf-8")
+    )
+    mutated = copy.deepcopy(bundle)
+    mutated["datasets"]["neergaard2006_cat_state"]["measurements"]["state_b"]["cat_alpha"] = 4.0
+    monkeypatch.setattr(mc, "_load_bundle", lambda: mutated)
+    s10_mut = _eval_s3_10_neergaard2006_cat()
+    assert "4.00" in s10_mut["note"]
+    assert "1.30" not in s10_mut["note"]
+    assert s10_mut["gate_scope"] == "wigner_origin_1sigma_only"
+    assert s10_mut["cat_fidelity_within_tol"] is False
+
+    monkeypatch.undo()
+    l3 = run_level3_sim2real_validation()
+    md = generate_markdown_report(
+        {
+            "generated_at": "2026-12-12T00:00:00Z",
+            "elapsed_s": 0.1,
+            "all_passed": True,
+            "level1": {"qutip_version": "5.x", "passed_count": 0, "total_count": 0, "checks": []},
+            "level2": {"passed_count": 0, "total_count": 0, "papers": []},
+            "level3": l3,
+        }
+    )
+    for member_id in l3["published_exp_mean_gap_members"]:
+        assert member_id in md
+    assert "+7.0σ" in md
+    assert "仅判 W(0,0)" in md

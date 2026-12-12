@@ -118,3 +118,83 @@ def test_budget_hard_cap_equal_random_budget_and_tolerance_gate():
     assert res_tol["gates"]["tolerance_passed"] is False
     assert res_tol["passed"] is False
     assert res_tol["status"] == "BELOW_THRESHOLD"
+
+
+def test_top_level_unknown_keys_return_422_and_strict_min_cat_alpha(tmp_path):
+    client = TestClient(create_app(trajectory_dir=tmp_path / "trajs"))
+    for bad_payload in (
+        {
+            "target_family": "dual_plane_3d_router",
+            "seed": 42,
+            "max_evals": 200,
+            "target_probs": [0.7, 0.1, 0.1, 0.1],
+        },
+        {
+            "target_family": "dual_plane_3d_router",
+            "seed": 42,
+            "unregistered": 1,
+        },
+    ):
+        resp = client.post("/api/inventor/run", json=bad_payload)
+        assert resp.status_code == 422
+
+    strict_cat = inv.invent_experiment(
+        inv.InventionSpec(
+            target_family="nongaussian_cat_generator",
+            seed=42,
+            max_evals=20,
+            target_params={"min_cat_alpha": 1.45},
+        )
+    )
+    bench = BenchState.model_validate(strict_cat["bench"])
+    sim = QuantumOpticsEngine(intensity_cutoff=0).simulate(bench, deterministic_counts=True)
+    alpha = float(sim.multidof["nongaussian"]["best_cat_alpha"])
+    if alpha < 1.45:
+        assert strict_cat["passed"] is False
+        assert strict_cat["status"] == "BELOW_THRESHOLD"
+
+
+def test_cat_falsification_counts_exact_score_calls_and_honest_cli_mcp_copy(monkeypatch):
+    sim_calls = {"n": 0}
+    orig_sim = QuantumOpticsEngine.simulate
+
+    def counted_sim(self, *args, **kwargs):
+        sim_calls["n"] += 1
+        return orig_sim(self, *args, **kwargs)
+
+    eng = QuantumOpticsEngine(intensity_cutoff=0)
+    _, falsify_ng = inv._score_and_falsify("nongaussian_cat_generator", eng, {})
+    _, cands = inv._candidates_nongaussian_cat(np.random.default_rng(42))
+    monkeypatch.setattr(QuantumOpticsEngine, "simulate", counted_sim)
+    falsify_ng(cands[0]["bench"])
+    assert sim_calls["n"] == 2
+    monkeypatch.undo()
+
+    res = inv.invent_experiment(
+        inv.InventionSpec(target_family="nongaussian_cat_generator", seed=42, max_evals=20)
+    )
+    assert res["total_evaluations"] == (
+        res["optimization_evaluations"]
+        + res["random_baseline_evaluations"]
+        + res["verification_evaluations"]
+    )
+
+    from typer.testing import CliRunner
+    from liangguang.cli import app as cli_app
+    from liangguang.mcp_server.server import invent_quantum_experiment, list_invention_targets
+
+    assert "blank bench" not in (invent_quantum_experiment.__doc__ or "").lower()
+    assert "blank-bench" not in (list_invention_targets.__doc__ or "").lower()
+
+    runner = CliRunner()
+    help_out = runner.invoke(cli_app, ["invent", "--help"]).output
+    assert "blank bench" not in help_out.lower()
+
+    run_out = runner.invoke(
+        cli_app, ["invent", "--target", "freq_bin_gate", "--seed", "42", "--max-evals", "20"]
+    ).output
+    assert "installable=" in run_out
+    assert "lab_bench_verified=" in run_out
+    proto_json = str(res["bench"]["graph_metadata"]["protocol"])
+    assert "自主发明" not in proto_json
+    assert "空白台" not in proto_json

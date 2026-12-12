@@ -341,13 +341,15 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
     """Fit trigger false-click parameter on Fig. 3a, predict held-out Fig. 3b W(0,0) & fixed-alpha cat fidelity."""
     ds = _load_bundle()["datasets"]["neergaard2006_cat_state"]
     m = ds["measurements"]
-    assumptions = ds.get("model_assumptions", {})
-    tap_r = float(assumptions.get("tap_reflectivity_nominal", 0.05))
+    assumptions = ds["model_assumptions"]
+    tap_r = float(assumptions["tap_reflectivity_nominal"])
+    sq_a = float(assumptions["state_a_squeezing_db"])
+    sq_b = float(assumptions["state_b_squeezing_db"])
     st_a = m["state_a"]
     st_b = m["state_b"]
 
     ideal_b, _ = _run_photon_subtraction_core(
-        squeezing_db=st_b["squeezing_db_nominal"],
+        squeezing_db=sq_b,
         tap_reflectivity=tap_r,
         subtract_photons=1,
         detector_mode="threshold",
@@ -356,9 +358,9 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
     )
     ideal_b_w0_h1 = 2.0 * float(ideal_b["wigner_origin"])
 
-    def eval_state(st: dict[str, Any], p_dark: float) -> tuple[dict[str, Any], np.ndarray]:
+    def eval_state(st: dict[str, Any], sq_db: float, p_dark: float) -> tuple[dict[str, Any], np.ndarray]:
         res, rho = _run_photon_subtraction_core(
-            squeezing_db=st["squeezing_db_nominal"],
+            squeezing_db=sq_db,
             tap_reflectivity=tap_r,
             subtract_photons=1,
             detector_mode="threshold",
@@ -370,14 +372,14 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
         return res, rho
 
     fit = least_squares(
-        lambda x: np.array([eval_state(st_a, float(x[0]))[0]["wigner_origin_hbar1"] - st_a["wigner_origin_hbar1"]]),
+        lambda x: np.array([eval_state(st_a, sq_a, float(x[0]))[0]["wigner_origin_hbar1"] - st_a["wigner_origin_hbar1"]]),
         x0=[0.002],
         bounds=([0.0], [0.05]),
         ftol=1e-7,
     )
     p_dark_fit = float(fit.x[0])
-    cal_a, rho_a = eval_state(st_a, p_dark_fit)
-    cal_b, rho_b = eval_state(st_b, p_dark_fit)
+    cal_a, rho_a = eval_state(st_a, sq_a, p_dark_fit)
+    cal_b, rho_b = eval_state(st_b, sq_b, p_dark_fit)
 
     f_a_paper = _fixed_alpha_odd_cat_fidelity(rho_a, float(st_a["cat_alpha"]))
     f_b_paper = _fixed_alpha_odd_cat_fidelity(rho_b, float(st_b["cat_alpha"]))
@@ -388,6 +390,8 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
     w_z_sigma = (cal_b["wigner_origin_hbar1"] - st_b["wigner_origin_hbar1"]) / max(
         st_b["wigner_origin_hbar1_err"], 1e-12
     )
+    f_b_gap = abs(f_b_paper - float(st_b["cat_fidelity"]))
+    f_b_within_tol = bool(f_b_gap <= 0.03)
 
     return {
         "dataset_id": ds["id"],
@@ -399,6 +403,7 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
         "convention_note": ds["convention_note"],
         "field_provenance": ds.get("field_provenance", {}),
         "model_assumptions": assumptions,
+        "gate_scope": "wigner_origin_1sigma_only",
         "fitted_params": {
             "trigger_false_click_prob": round(p_dark_fit, 6),
             "published_eta_out_a": st_a["eta_out"],
@@ -429,6 +434,8 @@ def calibrate_neergaard2006_cat_state() -> dict[str, Any]:
             "within_1sigma": bool(within_1sigma),
             "cat_fidelity_exp": st_b["cat_fidelity"],
             "cat_fidelity_at_paper_alpha": round(f_b_paper, 4),
+            "cat_fidelity_abs_gap": round(f_b_gap, 4),
+            "cat_fidelity_within_tol": f_b_within_tol,
             "cat_fidelity_scan_opt": round(float(cal_b["best_cat_fidelity"]), 4),
             "best_cat_alpha_scan": round(float(cal_b["best_cat_alpha"]), 4),
             "cat_fidelity_cal": round(f_b_paper, 4),

@@ -218,7 +218,7 @@ def calibrate_multidof_published_data(dataset_id: str | None = None) -> str:
 
 @mcp.tool()
 def list_invention_targets() -> str:
-    """List all 6 autonomous blank-bench Multi-DOF quantum experiment invention target families."""
+    """List all 6 preset-candidate Multi-DOF quantum experiment optimization target families."""
     from liangguang.discovery.inventor import list_invention_targets as _list_targets
 
     return dof.tool_json(_list_targets())
@@ -231,7 +231,7 @@ def invent_quantum_experiment(
     seed: int = 42,
     max_evals: int = 200,
 ) -> str:
-    """Synthesize a verified Multi-DOF quantum optics experiment from a blank bench with causal falsification, tolerance stress testing, and 4-stage CAD readiness."""
+    """Select and continuously optimize a preset Multi-DOF candidate topology with causal falsification, tolerance stress testing, and CAD readiness reporting."""
     from liangguang.discovery.inventor import InventionSpec, invent_experiment
 
     spec = InventionSpec(

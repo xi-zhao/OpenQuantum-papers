@@ -445,7 +445,8 @@ def validate(
     console.print(t2)
 
     if l3:
-        t3 = Table(title=f"Level 3 · Simulation Benchmarks ({l3['passed_count']}/{l3['total_count']} · 公开实测均值残差 {l3['published_exp_mean_gap_pct']}% · 合成留出 TVD {l3['synthetic_system_id_holdout_tvd_pct']}%)")
+        members = ", ".join(l3.get("published_exp_mean_gap_members", []))
+        t3 = Table(title=f"Level 3 · Simulation Benchmarks ({l3['passed_count']}/{l3['total_count']} · 公开实测均值残差 {l3['published_exp_mean_gap_pct']}% [{members}] · 合成留出 TVD {l3['synthetic_system_id_holdout_tvd_pct']}%)")
         t3.add_column("ID", style="cyan")
         t3.add_column("Observable")
         t3.add_column("Reference")
@@ -453,13 +454,21 @@ def validate(
         t3.add_column("Gap %", justify="right")
         t3.add_column("Result", justify="center")
         for s in l3["checks"]:
+            if not s["passed"]:
+                res_cell = "[red]FAIL[/red]"
+            elif s.get("gate_scope") == "engineering_tolerance_only":
+                res_cell = f"[yellow]PASS (工程容限, {s['residual_sigma']:+.1f}σ)[/yellow]"
+            elif s.get("gate_scope") == "wigner_origin_1sigma_only":
+                res_cell = "[yellow]PASS (仅判 W(0,0))[/yellow]"
+            else:
+                res_cell = "[green]PASS[/green]"
             t3.add_row(
                 s["id"],
                 s["evidence_label_zh"] + " · " + s["observable"],
                 reference_value(s),
                 f"{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}",
                 f"{s['calibrated_gap_pct']}%",
-                "[green]PASS[/green]" if s["passed"] else "[red]FAIL[/red]",
+                res_cell,
             )
         console.print(t3)
 
@@ -631,13 +640,13 @@ def calibrate(
 @app.command()
 def invent(
     target: str = typer.Option("dual_plane_3d_router", "--target", help="Target family ID (use --list to view all 6)"),
-    list_targets: bool = typer.Option(False, "--list", help="List all 6 autonomous Multi-DOF invention targets"),
+    list_targets: bool = typer.Option(False, "--list", help="List all 6 preset-candidate Multi-DOF optimization targets"),
     inventory: str = typer.Option("full_dof", help="Inventory profile: full_dof | xue_13"),
     seed: int = typer.Option(42, min=0),
     max_evals: int = typer.Option(200, min=20),
     out: Path | None = typer.Option(None, "--out", help="Optional directory to write SVG blueprints, BOM, and Run Sheet"),
 ) -> None:
-    """Autonomously synthesize a Multi-DOF quantum optics experiment from a blank bench."""
+    """Select and continuously optimize a preset Multi-DOF candidate topology with falsification and tolerance checks."""
     from liangguang.discovery.inventor import (
         InventionSpec,
         export_invention_bundle,
@@ -646,7 +655,7 @@ def invent(
     )
 
     if list_targets:
-        t = Table(title="Autonomous Multi-DOF AI Experiment Inventor Targets")
+        t = Table(title="Preset-Candidate Multi-DOF Optimization Targets")
         t.add_column("Target ID", style="cyan")
         t.add_column("DOF")
         t.add_column("Xue-13?")
@@ -667,11 +676,14 @@ def invent(
         raise typer.BadParameter(str(exc)) from exc
 
     res = invent_experiment(spec)
+    gates = res.get("gates") or {}
     console.print(
         f"[bold cyan]{res['target_title']}[/bold cyan] ({res['target_family']}) -> "
         f"[bold {'green' if res['passed'] else 'yellow'}]{res['status']}[/bold {'green' if res['passed'] else 'yellow'}]\n"
+        f"  Scope: {res.get('search_scope', 'preset_candidate_selection_and_continuous_optimization')}\n"
         f"  Score: {res['winning_score']:.5f} (threshold {res['threshold']}, bare={res['bare_baseline_score']:.3f}, random={res['random_baseline_score']:.3f})\n"
-        f"  Evals: {res['total_evaluations']} in {res['elapsed_s']}s | Topology: {res.get('winning_topology', '—')} | Hash: {res.get('invention_hash', '—')}"
+        f"  Evals: opt={res.get('optimization_evaluations', 0)}, random={res.get('random_baseline_evaluations', 0)}, verify={res.get('verification_evaluations', 0)}, total={res['total_evaluations']} in {res['elapsed_s']}s | Topology: {res.get('winning_topology', '—')} | Hash: {res.get('invention_hash', '—')}\n"
+        f"  Gates: installable={gates.get('installable', False)} | lab_bench_verified={gates.get('lab_bench_verified', False)}"
     )
     if "falsification" in res:
         f = res["falsification"]

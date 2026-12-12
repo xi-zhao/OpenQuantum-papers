@@ -74,6 +74,7 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
         lines.append(f"| `{p['id']}` | `{yr}` | {grp} | {p['citation']} | {p['title']} | {m_str} | {status} |")
 
     if l3:
+        members = ", ".join(l3.get("published_exp_mean_gap_members", []))
         lines.extend(
             [
                 "",
@@ -81,7 +82,7 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
                 "",
                 f"## Level 3 · {l3['title']}",
                 "",
-                f"- 公开实测均值残差（绝对差的百分点） `{l3['published_exp_mean_gap_pct']}%`",
+                f"- 公开实测均值残差（绝对差的百分点） `{l3['published_exp_mean_gap_pct']}%`（成员：`{members}`；不含后续 4 项多自由度 arXiv 留出）",
                 f"- 合成 27 参自测留出 TVD `{l3['synthetic_system_id_holdout_tvd_pct']}%`",
                 "",
                 "| 编号 | 证据来源与出处 | 观测量 | 参考值 | 理想孪生 | 硬件容差孪生 | 差值 / 留出 TVD | 结论 |",
@@ -89,7 +90,14 @@ def generate_markdown_report(report: dict[str, Any]) -> str:
             ]
         )
         for s in l3["checks"]:
-            status = "**PASS**" if s["passed"] else "**FAIL**"
+            if not s["passed"]:
+                status = "**FAIL**"
+            elif s.get("gate_scope") == "engineering_tolerance_only":
+                status = f"**PASS** (工程容限; `{s['residual_sigma']:+.1f}σ`)"
+            elif s.get("gate_scope") == "wigner_origin_1sigma_only":
+                status = "**PASS** (仅判 W(0,0); F 另列)"
+            else:
+                status = "**PASS**"
             lines.append(
                 f"| `{s['id']}` | {s['evidence_label_zh']} · {s['citation']} · {s['source_reference_detail']} | {s['observable']} ({s['unit']}) | `{reference_value(s)}` "
                 f"| `{s['ideal_twin']}` | `{s['calibrated_twin_mean']} ± {s['calibrated_twin_std']}` "
