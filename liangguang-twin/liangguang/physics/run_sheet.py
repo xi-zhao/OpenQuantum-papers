@@ -144,6 +144,8 @@ def _compile(bench, board_size_mm, engine):
     graph = bench_to_optical_graph(base)
     protocol, owners, roles, changes = validate_protocol(graph)
     execution = layout.bench.model_copy(deep=True)
+    if "feedforward" in base.graph_metadata:
+        execution.graph_metadata["feedforward"] = dict(base.graph_metadata["feedforward"])
     for c in execution.components:
         c.hidden_params = dict(base.get_component(c.id).hidden_params)
     hardware = sheet["hardware"]

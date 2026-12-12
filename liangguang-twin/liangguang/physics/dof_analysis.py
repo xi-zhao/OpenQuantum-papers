@@ -26,8 +26,8 @@ from .photon_number import (
 CATALOG = {
     "pol": (
         ["pol"],
-        ["stokes", "concurrence", "chsh_exact"],
-        ["hyperentangled_bsm", "oam_parity_sorter", "3d_2d_walk"],
+        ["stokes", "concurrence", "chsh_exact", "unconditional_fidelity"],
+        ["hyperentangled_bsm", "oam_parity_sorter", "3d_2d_walk", "teleportation_ff", "entanglement_swapping_ff"],
     ),
     "spatial": (
         ["path_2d", "path_3d"],
@@ -53,8 +53,8 @@ CATALOG = {
     ),
     "cv_quadrature": (
         ["gaussian", "cv_quadrature"],
-        ["wigner_ellipse", "epr", "differential_phase_qfi"],
-        ["cv_epr_squeezed"],
+        ["wigner_ellipse", "epr", "differential_phase_qfi", "wigner_negativity_volume"],
+        ["cv_epr_squeezed", "nongaussian_cat_subtraction"],
     ),
 }
 
@@ -110,6 +110,22 @@ def capabilities():
         dofs=rows,
         presets=list(MULTIDOF_PRESETS),
         exploration_arena="multidof_discovery",
+        hybrid_protocols=[
+            dict(
+                id="feedforward",
+                name="主动经典前馈与自适应 MBQC",
+                protocols=["teleportation", "entanglement_swapping", "mbqc_cluster"],
+                endpoint="/api/physics/feedforward",
+                presets=["dof_teleportation_ff", "dof_entanglement_swapping_ff"],
+            ),
+            dict(
+                id="nongaussian_cv",
+                name="非高斯 CV-DV 混合光子学（光子减法/加法猫态）",
+                operations=["photon_subtraction", "photon_addition"],
+                endpoint="/api/physics/nongaussian-cv",
+                presets=["dof_nongaussian_cat_subtraction"],
+            ),
+        ],
     )
 
 
@@ -162,6 +178,8 @@ def readouts(sim):
             "franson_middle_slot_probs",
             "z_plane_probs",
             "completeness_residual",
+            "feedforward",
+            "nongaussian",
         )
         if k in data
     }
@@ -296,9 +314,91 @@ def photon(req):
     stats["pnrd_vs_threshold"] = detector_statistics(
         kind, req.n_photons if kind == "fock" else v, eff, req.n_photons
     )
-    if kind == "wcs":
+    if req.source_kind == "wcs":
         stats["decoy"] = analyze_decoy_state_wcs(v, v / 2, eff)
     return stats
+
+
+class FeedForwardRequest(BaseModel, extra="forbid", allow_inf_nan=False):
+    protocol: Literal["teleportation", "entanglement_swapping", "mbqc_cluster"] = "teleportation"
+    input_state: str = "D"
+    input_bloch: list[float] | None = None
+    bell_state: Literal["phi_plus", "phi_minus", "psi_plus", "psi_minus"] = "phi_plus"
+    mbqc_angles_deg: list[float] = Field(default_factory=lambda: [30.0, 45.0, 60.0])
+    electronic_latency_ns: float = Field(default=50.0, ge=0.0, le=1e6)
+    fiber_buffer_delay_ns: float = Field(default=75.0, ge=0.0, le=1e6)
+    buffer_loss_db: float | None = Field(default=None, ge=0.0, le=60.0)
+    switching_efficiency: float = Field(default=1.0, ge=0.0, le=1.0)
+    trigger_error_prob: float = Field(default=0.0, ge=0.0, le=1.0)
+    enabled: bool = True
+
+
+def feedforward_analysis(req: FeedForwardRequest) -> dict:
+    from .feedforward import FeedForwardRule, simulate_feedforward_protocol
+
+    rule = FeedForwardRule(
+        rule_id=f"ff_{req.protocol}",
+        protocol=req.protocol,
+        input_state=req.input_state,
+        input_bloch=req.input_bloch,
+        bell_state=req.bell_state,
+        mbqc_angles_deg=req.mbqc_angles_deg,
+        electronic_latency_ns=req.electronic_latency_ns,
+        fiber_buffer_delay_ns=req.fiber_buffer_delay_ns,
+        buffer_loss_db=req.buffer_loss_db,
+        switching_efficiency=req.switching_efficiency,
+        trigger_error_prob=req.trigger_error_prob,
+        enabled=req.enabled,
+    )
+    return simulate_feedforward_protocol(rule).model_dump(mode="json")
+
+
+class NonGaussianCVRequest(BaseModel, extra="forbid", allow_inf_nan=False):
+    operation: Literal["photon_subtraction", "photon_addition"] = "photon_subtraction"
+    input_kind: Literal["squeezed", "coherent", "vacuum", "thermal"] = "squeezed"
+    squeezing_db: float = Field(default=4.78, ge=0.0, le=15.0)
+    squeeze_angle_deg: float = 0.0
+    tap_reflectivity: float = Field(default=0.05, gt=0.0, lt=1.0)
+    coherent_alpha: float = Field(default=0.6, ge=0.0, le=4.0)
+    thermal_n: float = Field(default=0.5, ge=0.0, le=5.0)
+    gain_g: float = Field(default=0.15, gt=0.0, le=0.8)
+    herald_photons: int = Field(default=1, ge=1, le=2)
+    detector_mode: Literal["pnrd", "threshold"] = "pnrd"
+    eta_out: float = Field(default=1.0, gt=0.0, le=1.0)
+    eta_herald: float = Field(default=1.0, gt=0.0, le=1.0)
+    p_dark: float = Field(default=0.0, ge=0.0, le=0.5)
+    fock_cutoff: int = Field(default=32, ge=24, le=48)
+
+
+def nongaussian_cv_analysis(req: NonGaussianCVRequest) -> dict:
+    from .nongaussian_cv import simulate_photon_addition, simulate_photon_subtraction
+
+    if req.operation == "photon_addition":
+        return simulate_photon_addition(
+            input_kind=req.input_kind,
+            squeezing_db=req.squeezing_db,
+            squeeze_angle_deg=req.squeeze_angle_deg,
+            coherent_alpha=req.coherent_alpha,
+            thermal_n=req.thermal_n,
+            gain_g=req.gain_g,
+            add_photons=req.herald_photons,
+            detector_mode=req.detector_mode,
+            eta_out=req.eta_out,
+            eta_herald=req.eta_herald,
+            p_dark=req.p_dark,
+            fock_cutoff=req.fock_cutoff,
+        )
+    return simulate_photon_subtraction(
+        squeezing_db=req.squeezing_db,
+        squeeze_angle_deg=req.squeeze_angle_deg,
+        tap_reflectivity=req.tap_reflectivity,
+        subtract_photons=req.herald_photons,
+        detector_mode=req.detector_mode,
+        eta_out=req.eta_out,
+        eta_herald=req.eta_herald,
+        p_dark=req.p_dark,
+        fock_cutoff=req.fock_cutoff,
+    )
 
 
 def tool_json(value):

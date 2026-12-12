@@ -243,6 +243,130 @@ def epr_bench():
     ]
 
 
+def teleportation_ff():
+    return [
+        source(
+            2,
+            4,
+            spdc_mode="entangled",
+            entangled_state="phi_plus",
+            emit_dir="E",
+            idler_dir="S",
+            teleport_input_state="D",
+        ),
+        optic("HWP", 4, 4, id="bsm_hwp", angle_deg=22.5, transmission=1),
+        pbs(6, 4, id="bsm_pbs", orientation="/"),
+        optic("APD", 8, 4, id="bsm_h"),
+        optic("APD", 6, 2, id="bsm_v"),
+        optic("MIRROR", 2, 7, id="bob_fold", orientation="\\", reflectivity=1),
+        optic(
+            "DELAY_LINE",
+            4,
+            7,
+            id="ff_buffer",
+            pol_selective="all",
+            delay_bins=0,
+            delay_ps=0.0,
+            delay_ns=75.0,
+            phase_deg=0,
+            transmission=1,
+        ),
+        optic(
+            "EOM",
+            6,
+            7,
+            id="ff_mod",
+            mode="time_pol",
+            angle_deg=0,
+            electronic_latency_ns=50.0,
+            switching_efficiency=1.0,
+            trigger_error_prob=0.0,
+            transmission=1,
+        ),
+        pbs(8, 7, id="bob_pbs", orientation="/"),
+        optic("APD", 10, 7, id="bob_h"),
+        optic("APD", 8, 5, id="bob_v"),
+    ]
+
+
+def entanglement_swapping_ff():
+    return [
+        source(
+            2,
+            4,
+            spdc_mode="entangled",
+            entangled_state="phi_plus",
+            emit_dir="E",
+            idler_dir="S",
+        ),
+        optic("HWP", 4, 4, id="swap_hwp", angle_deg=22.5, transmission=1),
+        pbs(6, 4, id="swap_pbs", orientation="/"),
+        optic("APD", 8, 4, id="swap_h"),
+        optic("APD", 6, 2, id="swap_v"),
+        optic("MIRROR", 2, 7, id="swap_fold", orientation="\\", reflectivity=1),
+        optic(
+            "DELAY_LINE",
+            4,
+            7,
+            id="swap_buffer",
+            pol_selective="all",
+            delay_bins=0,
+            delay_ps=0.0,
+            delay_ns=75.0,
+            phase_deg=0,
+            transmission=1,
+        ),
+        optic(
+            "EOM",
+            6,
+            7,
+            id="swap_eom",
+            mode="time_pol",
+            angle_deg=0,
+            electronic_latency_ns=50.0,
+            switching_efficiency=1.0,
+            trigger_error_prob=0.0,
+            transmission=1,
+        ),
+        optic("APD", 9, 7, id="photon4"),
+    ]
+
+
+def nongaussian_cat_subtraction():
+    return [
+        optic(
+            "SQUEEZER",
+            2,
+            4,
+            id="opo",
+            squeeze_mode="single",
+            squeezing_db=4.78,
+            squeeze_angle_deg=0.0,
+            emit_dir="E",
+        ),
+        optic("BS", 6, 4, id="tap_bs", orientation="/", reflectivity=0.05, transmission_loss=0.0),
+        optic(
+            "APD",
+            6,
+            1,
+            id="herald_pnrd",
+            detector_mode="pnrd",
+            herald_photons=1,
+            quantum_efficiency=1.0,
+            dark_count_hz=0.0,
+        ),
+        optic(
+            "HOMODYNE",
+            10,
+            4,
+            id="homodyne",
+            quantum_efficiency=1.0,
+            electronic_noise_db=-120,
+            lo_phase_deg=0.0,
+        ),
+    ]
+
+
 # Operator checks are design targets. Actual tolerances come from the local
 # calibration record, not from a simulated count distribution.
 _ALIGNMENT = {
@@ -314,6 +438,48 @@ _ALIGNMENT = {
             "标定两臂开关窗口，逐一制备四种 Bell 态",
             "八端符合图",
             "四种符合模式可区分且逐态核对总质量",
+        ),
+    ],
+    teleportation_ff: [
+        (
+            "延迟缓冲因果对准",
+            "测量探测器+FPGA+普克尔盒总电学延迟，确保光纤缓冲大于电学延迟",
+            "因果余量 Δt_buf",
+            "75 ns 缓冲 ≥ 50 ns 电学延迟，欠时延对比组退化为 F = 0.50",
+        ),
+        (
+            "四分支 Pauli 前馈验证",
+            "依次输入 H/V/D/A/R/L 六基态并开启 2-bit 主动前馈，对比无前馈基线",
+            "无条件平均保真度",
+            "理想模型 F = 1.0 > 2/3 经典极限，四分支总成功率 100%",
+        ),
+    ],
+    entanglement_swapping_ff: [
+        (
+            "纠缠交换 BSM 与前馈同步",
+            "对齐两路独立 Bell 源到达时刻，标定中继 BSM 触发到光子 4 电光开关延迟",
+            "因果余量与切换效率",
+            "75 ns 光纤延迟覆盖 50 ns 电学响应",
+        ),
+        (
+            "无条件纠缠态层析",
+            "对所有四组 BSM 分支施加条件 Pauli 修正后执行外端 (1,4) 双光子层析",
+            "无条件 Concurrence",
+            "理想主动前馈 C = 1.0，无前馈或超延迟退化为 C = 0.0",
+        ),
+    ],
+    nongaussian_cat_subtraction: [
+        (
+            "弱分束与预报暗计数标定",
+            "标定 5% 弱分束比、PNRD 探测效率与预报窗口暗计数概率",
+            "预报率与数分辨纯度",
+            "单光子减法预报率约 1.52%，对比阈值 APD 混入多光子效应",
+        ),
+        (
+            "零拍层析与 Wigner 负性重构",
+            "保持输出总传输效率 η_out > 50%，多相位零拍重构二维 W(x,p) 分布",
+            "原点 Wigner 值 W(0,0)",
+            "理想无损 W(0,0) = −1/(2π) ≈ −0.1592，50% 损耗处归零",
         ),
     ],
 }
@@ -400,11 +566,55 @@ def landmark(circuit, title):
             )
             for phase in (0, 45, 90, 135)
         ]
+    elif circuit is teleportation_ff:
+        protocol["settings"] = [
+            setting("on_time_D", "准时前馈 · |D⟩（75 ns ≥ 50 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="D")}),
+            setting("on_time_R", "准时前馈 · |R⟩（75 ns ≥ 50 ns）", {"ff_buffer": dict(delay_ns=75.0), "s": dict(teleport_input_state="R")}),
+            setting("late_ff_D", "超延迟对照 · |D⟩（20 ns < 50 ns）", {"ff_buffer": dict(delay_ns=20.0), "s": dict(teleport_input_state="D")}),
+        ]
+    elif circuit is entanglement_swapping_ff:
+        protocol["settings"] = [
+            setting("on_time_swap", "准时前馈（75 ns ≥ 50 ns）", {"swap_buffer": dict(delay_ns=75.0)}),
+            setting("late_swap", "超延迟对照（20 ns < 50 ns）", {"swap_buffer": dict(delay_ns=20.0)}),
+        ]
+    elif circuit is nongaussian_cat_subtraction:
+        protocol["settings"] = [
+            setting("odd_cat_lossless", "单光子减法 · 无损奇猫态（η=1.0）", {"herald_pnrd": dict(herald_photons=1, detector_mode="pnrd"), "homodyne": dict(quantum_efficiency=1.0)}),
+            setting("odd_cat_loss_30", "单光子减法 · 30% 损耗（η=0.70）", {"herald_pnrd": dict(herald_photons=1, detector_mode="pnrd"), "homodyne": dict(quantum_efficiency=0.70)}),
+            setting("odd_cat_loss_50", "50% 损耗阈值对照（η=0.50）", {"herald_pnrd": dict(herald_photons=1, detector_mode="pnrd"), "homodyne": dict(quantum_efficiency=0.50)}),
+            setting("even_cat_2sub", "双光子减法 · 偶猫态（k=2）", {"herald_pnrd": dict(herald_photons=2, detector_mode="pnrd"), "homodyne": dict(quantum_efficiency=1.0)}),
+        ]
+    metadata = dict(protocol=protocol)
+    if circuit is teleportation_ff:
+        metadata["feedforward"] = dict(
+            rule_id="ff_teleportation",
+            protocol="teleportation",
+            trigger_detectors=["bsm_h", "bsm_v"],
+            target_component_ids=["ff_mod"],
+            electronic_latency_ns=50.0,
+            fiber_buffer_delay_ns=75.0,
+            switching_efficiency=1.0,
+            trigger_error_prob=0.0,
+            input_state="D",
+            bell_state="phi_plus",
+        )
+    elif circuit is entanglement_swapping_ff:
+        metadata["feedforward"] = dict(
+            rule_id="ff_swapping",
+            protocol="entanglement_swapping",
+            trigger_detectors=["swap_h", "swap_v"],
+            target_component_ids=["swap_eom"],
+            electronic_latency_ns=50.0,
+            fiber_buffer_delay_ns=75.0,
+            switching_efficiency=1.0,
+            trigger_error_prob=0.0,
+            bell_state="phi_plus",
+        )
     return BenchState(
         width=max(16, max(c.x for c in cs) + 2),
         height=max(9, max(c.y for c in cs) + 2),
         components=cs,
-        graph_metadata=dict(protocol=protocol),
+        graph_metadata=metadata,
     )
 
 
@@ -452,6 +662,24 @@ for key, title, en, builder in (
         "双模压缩 EPR 与零拍测量",
         "Gaussian EPR homodyne tomography",
         epr_bench,
+    ),
+    (
+        "teleportation_ff",
+        "主动前馈量子隐形传态",
+        "Active feed-forward quantum teleportation",
+        teleportation_ff,
+    ),
+    (
+        "entanglement_swapping_ff",
+        "主动前馈四光子纠缠交换",
+        "Active feed-forward entanglement swapping",
+        entanglement_swapping_ff,
+    ),
+    (
+        "nongaussian_cat_subtraction",
+        "非高斯光子减法薛定谔猫态",
+        "Heralded photon-subtracted cat state",
+        nongaussian_cat_subtraction,
     ),
 ):
     key = "dof_" + key

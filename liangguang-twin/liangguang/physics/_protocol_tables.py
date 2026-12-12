@@ -151,3 +151,44 @@ def add_protocol_tables(sheet, landmark):
             ["APD", "Z 高度 mm", "理想概率", "实测"],
             [[k, heights[k], v, ""] for k, v in obs.items() if k in heights],
         )
+    elif landmark in ("teleportation_ff", "entanglement_swapping_ff"):
+        rows = []
+        for s in settings:
+            ff = s["multidof"]["feedforward"]
+            obs[s["id"] + "_uncond_fidelity"] = ff["unconditional_fidelity"]
+            if ff.get("unconditional_concurrence") is not None:
+                obs[s["id"] + "_concurrence"] = ff["unconditional_concurrence"]
+            rows.append(
+                [
+                    s["label"],
+                    "准时" if ff["causal_on_time"] else "超延迟",
+                    f"{ff['fiber_buffer_delay_ns']:.1f} / {ff['electronic_latency_ns']:.1f} ns",
+                    f"{ff['unconditional_fidelity']:.6f}",
+                    f"{ff['no_feedforward_fidelity']:.6f}",
+                ]
+            )
+        table(
+            "主动前馈因果时序与无条件保真度",
+            ["组态", "因果状态", "缓冲 / 电学延迟", "前馈无条件 F", "无前馈基线 F"],
+            rows,
+        )
+    elif landmark == "nongaussian_cat_subtraction":
+        rows = []
+        for s in settings:
+            ng = s["multidof"]["nongaussian"]
+            obs[s["id"] + "_wigner_origin"] = ng["wigner_origin"]
+            obs[s["id"] + "_cat_fidelity"] = ng["best_cat_fidelity"]
+            rows.append(
+                [
+                    s["label"],
+                    f"{ng['p_herald']:.6f}",
+                    f"{ng['wigner_origin']:.6f}",
+                    f"{ng['wigner_negativity_volume']:.6f}",
+                    f"{ng['best_cat_fidelity']:.6f}",
+                ]
+            )
+        table(
+            "非高斯光子减法猫态 · Wigner 负性与猫态保真度",
+            ["组态", "预报概率 P_herald", "原点 W(0,0)", "Wigner 负体积 δ_W", "最优猫态保真度"],
+            rows,
+        )

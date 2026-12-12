@@ -123,19 +123,32 @@ def validate_protocol(graph):
     for s in protocol.settings:
         for nid, controls in s.device_params.items():
             allowed = {
-                "HOMODYNE": {"lo_phase_deg"},
-                "DELAY_LINE": {"phase_deg"},
-                "APD": {"time_gate_bin"},
+                "HOMODYNE": {"lo_phase_deg", "quantum_efficiency"},
+                "DELAY_LINE": {"phase_deg", "delay_ns"},
+                "APD": {"time_gate_bin", "herald_photons", "detector_mode"},
                 "SLM": {"superposition_weights"},
-                "PPKTP": {"entangled_state"},
+                "PPKTP": {"entangled_state", "teleport_input_state"},
+                "EOM": {"electronic_latency_ns", "switching_efficiency", "trigger_error_prob"},
             }
             if nid not in nodes or set(controls) - allowed.get(nodes[nid].type.value, set()):
                 raise ValueError(f"Unknown programmable control on {nid} in {s.id}.")
             for key, value in controls.items():
-                if key in ("lo_phase_deg", "phase_deg") and type(value) not in (float, int):
-                    raise ValueError(f"Expected a numeric phase on {nid}")
+                if key in ("lo_phase_deg", "phase_deg", "delay_ns", "electronic_latency_ns") and type(value) not in (float, int):
+                    raise ValueError(f"Expected a numeric phase/timing control on {nid}")
+                if key in ("delay_ns", "electronic_latency_ns") and value < 0:
+                    raise ValueError(f"Expected non-negative timing control on {nid}")
+                if key in ("quantum_efficiency", "switching_efficiency", "trigger_error_prob") and (
+                    type(value) not in (float, int) or not 0 <= value <= 1
+                ):
+                    raise ValueError(f"Expected a [0, 1] probability/efficiency control on {nid}")
                 if key == "time_gate_bin" and value is not None and type(value) is not int:
                     raise ValueError(f"Expected an integer time gate on {nid}")
+                if key == "herald_photons" and (type(value) is not int or value not in (1, 2)):
+                    raise ValueError(f"Expected herald_photons in (1, 2) on {nid}")
+                if key == "detector_mode" and value not in ("pnrd", "threshold"):
+                    raise ValueError(f"Expected detector_mode in ('pnrd', 'threshold') on {nid}")
+                if key == "teleport_input_state" and value not in ("H", "V", "D", "A", "R", "L"):
+                    raise ValueError(f"Unknown teleport_input_state on {nid}")
                 if key == "entangled_state" and value not in (
                     "psi_plus",
                     "psi_minus",

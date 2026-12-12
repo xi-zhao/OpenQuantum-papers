@@ -257,10 +257,86 @@ export interface NumberAnalysis extends PhotonStats {
   pnrd_vs_threshold: NumberCounts;
   decoy?: {Q_mu: number; Q_nu: number; Y1_lower: number};
 }
+export interface FeedForwardBranch {
+  outcome_id: string;
+  click_signature: string;
+  probability: number;
+  correction_label: string;
+  applied_actions: Record<string, Record<string, unknown>>;
+  branch_fidelity: number;
+  branch_concurrence?: number | null;
+  branch_purity: number;
+}
+export interface FeedForwardSummary {
+  protocol: string;
+  rule_id: string;
+  enabled: boolean;
+  causal_on_time: boolean;
+  electronic_latency_ns: number;
+  fiber_buffer_delay_ns: number;
+  timing_margin_ns: number;
+  buffer_length_m: number;
+  buffer_loss_db: number;
+  buffer_transmission: number;
+  switching_efficiency: number;
+  trigger_error_prob: number;
+  unconditional_fidelity: number;
+  no_feedforward_fidelity: number;
+  postselected_single_branch_prob: number;
+  unconditional_success_prob: number;
+  unconditional_concurrence?: number | null;
+  no_feedforward_concurrence?: number | null;
+  unconditional_purity: number;
+  target_bloch?: number[] | null;
+  output_bloch?: number[] | null;
+  cardinal_avg_fidelity?: number | null;
+  beats_classical_limit?: boolean | null;
+  branches: FeedForwardBranch[];
+}
+export interface NonGaussianModeCompare {
+  p_herald: number;
+  wigner_origin: number;
+  best_cat_fidelity: number;
+  best_cat_alpha: number;
+}
+export interface NonGaussianCVReadout {
+  operation: 'photon_subtraction' | 'photon_addition';
+  detector_mode: 'pnrd' | 'threshold';
+  squeezing_db: number;
+  squeeze_angle_deg: number;
+  tap_reflectivity?: number;
+  herald_photons: number;
+  eta_out: number;
+  eta_herald: number;
+  p_dark: number;
+  p_herald: number;
+  mean_photon_number: number;
+  purity: number;
+  fock_probs: Spectrum;
+  cat_parity: 'odd' | 'even';
+  best_cat_fidelity: number;
+  best_cat_alpha: number;
+  wigner_origin: number;
+  wigner_min: number;
+  wigner_max: number;
+  wigner_negativity_volume: number;
+  wigner_is_nonclassical: boolean;
+  wigner_grid?: {
+    axis: number[];
+    values: number[][];
+    convention: string;
+  };
+  pnrd_vs_threshold: Record<'pnrd' | 'threshold', NonGaussianModeCompare>;
+  fock_cutoff_used: number;
+  tail_probability: number;
+  numerical_converged: boolean;
+}
 export interface MultiReadout {
   hyperentangled_dofs?: string[];
   cv?: GaussianReadout & {ideal_mzi_reference: Record<string, Qfi>};
   photon_number?: PhotonStats & {pnrd_vs_threshold: Record<string, NumberCounts>};
+  feedforward?: FeedForwardSummary;
+  nongaussian?: NonGaussianCVReadout;
   delta_t_probs?: Spectrum;
   time_tagger?: { jittered_delta_t_probs: Spectrum }[];
   qfp?: {gate_fidelity: number; success_probability: number};
