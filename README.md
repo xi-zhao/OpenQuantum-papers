@@ -16,11 +16,13 @@ OpenQuantum 完成的六篇研究稿。从证明随机量子码的共同恢复�
 
 论文与补充材料均为英文 PDF。
 
-### QwenQPU · 把量子电路模拟编进 Qwen
+### QwenQPU: A Large Language Model with an Internal Quantum Processing Unit
 
-四个固定权重的标准 Qwen 层执行六比特量子电路的经典态矢量模拟，包括复振幅更新和测量概率读出。在同一语言模型上开启执行器，48 道固定测试的通过数从 **4/48 提升到 48/48**，与 Qiskit 参考值相比，概率的最大绝对误差为 **1.42 × 10⁻⁵**。
+Xi Zhao, Jianhong Lv, Xuejun Zhang, Wenjie Wu, Xiangxu Mu, Jingbo Wang, Ximo Wang, Yunlong Yu
 
-[论文与附录][qwenqpu] · [实现与评测数据][qwenqpu-code]
+我们用权重空间编程（WSP）将经典量子线路模拟器编入四个标准 Qwen 层。对同一模型开启内部执行器后，48 道给定线路题的通过数从 **4/48 提升到 48/48**。在另一项单比特干涉实验中，翻转一个内部振幅的符号，输出概率就从 **14.64% 变为 85.36%**，与理论预测一致。
+
+[论文与附录][qwenqpu] · [实现与评测数据][qwenqpu-code] · [模型权重](https://huggingface.co/xi-zhao/QwenQPU)
 
 ![QwenQPU 的原版横幅，右侧演示线路指令、64 个逻辑振幅地址和六比特经典模拟的概率输出。](assets/qwenqpu-banner.gif)
 
@@ -84,7 +86,7 @@ OpenQuantum 是开源量子科研 AI 平台，可在 Codex 或独立桌面应用
 
 ## 研究记录
 
-[稿件版本与验证记录][manuscript-history] · [研究档案][research-archive] · [QwenQPU 稿件源码与图件][qwenqpu-tex]
+[稿件版本与验证记录][manuscript-history] · [研究档案][research-archive] · [QwenQPU 历史版本源码与图件][qwenqpu-tex]
 
 [openquantum]: https://github.com/xi-zhao/OpenQuantum
 [openquantum-start]: https://github.com/xi-zhao/OpenQuantum#快速开始
