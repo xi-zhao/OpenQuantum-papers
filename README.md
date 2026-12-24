@@ -18,7 +18,7 @@ OpenQuantum 完成的六篇研究稿。从证明随机量子码的共同恢复�
 
 ### QwenQPU: A Large Language Model with an Internal Quantum Processing Unit
 
-Xi Zhao, Jianhong Lv, Xuejun Zhang, Wenjie Wu, Xiangxu Mu, Jingbo Wang, Ximo Wang, Yunlong Yu
+Xi Zhao, Jianhong Lv, Xuejun Zhang, Qisen Wu, Xiangxu Mu, Jingbo Wang, Ximo Wang, Yunlong Yu
 
 我们用权重空间编程（WSP）将经典量子线路模拟器编入四个标准 Qwen 层。对同一模型开启内部执行器后，48 道给定线路题的通过数从 **4/48 提升到 48/48**。在另一项单比特干涉实验中，翻转一个内部振幅的符号，输出概率就从 **14.64% 变为 85.36%**，与理论预测一致。
 
